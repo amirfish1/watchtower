@@ -6962,11 +6962,22 @@ def _write_service_file() -> Optional[Path]:
         return None
     # Keep the bundled watchtower skill in sync with every installed agent
     # harness on every install/auto-install, independent of service activation
-    # -- so re-running always refreshes it.
+    # -- so re-running always refreshes it. A host app that asks its user
+    # first (CCC) sets WT_SKIP_SKILL_SYNC=1 so writing the service never
+    # writes into ~/.claude/skills, ~/.codex/skills, ... behind that question.
+    if _skill_sync_skipped():
+        print("skills: not synced (WT_SKIP_SKILL_SYNC is set; run `wt skills sync` to add them)")
+        return _service_file()
     from . import skills_sync
     for r in skills_sync.sync():
         print(skills_sync.format_result(r))
     return _service_file()
+
+
+def _skill_sync_skipped() -> bool:
+    """True when WT_SKIP_SKILL_SYNC asks the service install not to link skills."""
+    value = (os.environ.get("WT_SKIP_SKILL_SYNC") or "").strip().lower()
+    return value in ("1", "true", "yes", "on")
 
 
 def _systemctl(systemctl_args: str) -> int:
