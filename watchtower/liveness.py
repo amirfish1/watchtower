@@ -1355,6 +1355,14 @@ def assess(item: Dict[str, Any], by_ref: Optional[Dict[str, Dict[str, Any]]] = N
                                    or item.get("status") != "in_progress" or item.get("needs_input")):
         out.update(owner="takeover", verdict="retained", reason="Same-session supervision owns recovery")
         return out
+    if (item.get("pipeline_foreign") and item.get("status") == "in_review"
+            and not item.get("needs_input")):
+        # The shared hold identifies the owner but only its sidecar knows
+        # which gate is pending and how to supervise it.
+        host = item.get("pipeline_owner_host")
+        out.update(row="review.foreign", owner="pipeline_host", verdict="remote",
+                   evidence=f"review held on {host}")
+        return out
     if (item.get("status") == "in_progress" and item.get("needs_input") and item.get("claimed_by")
             and _github(out["queue"]) and item.get("claimed_machine") == q.machine_tag()
             and callable(getattr(q._github_backend_for_project(out["queue"]), "park_expired_person_claim", None))):

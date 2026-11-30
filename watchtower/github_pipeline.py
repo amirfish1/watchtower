@@ -212,6 +212,13 @@ def overlay(item: Dict[str, Any]) -> Dict[str, Any]:
         _owner_fields(item, host)
     if host and not _mine(host):
         item["pipeline_foreign"] = True
+        if (item.get("status") == "in_progress" and item.get("claimed_by")
+                and (item.get("pipeline_hold") or {}).get("why") == "review"):
+            # The issue retains the builder claim for attribution. The shared
+            # hold shows that review has taken over. An interrupted rejection
+            # can leave the same hold on an issue that has already reopened.
+            item["issue_status"] = item["status"]
+            item["status"] = "in_review"
         _hold(item)
         return item
     data = _read_cached()
@@ -244,18 +251,23 @@ def _hold_live(hold: Dict[str, Any], issue_status: str) -> bool:
 
 def _apply(item: Dict[str, Any], entry: Dict[str, Any]) -> None:
     item.setdefault("issue_status", item.get("status"))
+    hold = entry.get("review_hold")
+    reviewing = hold and _hold_live(hold, str(item["issue_status"] or ""))
     for f in PIPELINE_FIELDS:
+        # Older review holds kept obsolete answer delivery state. Hide it on
+        # read and drop it on the next sidecar mutation.
+        if reviewing and f in ("parked", "pending_answer"):
+            continue
         if f in entry:
             item[f] = copy.deepcopy(entry[f])
     item["pipeline_gen"] = int(entry.get("gen") or 0)
     item["pipeline_retired_workers"] = list(entry.get("retired_workers") or [])
-    hold = entry.get("review_hold")
-    if hold and _hold_live(hold, str(item["issue_status"] or "")):
+    if reviewing:
         item["status"] = "in_review"
         item["closed_at"] = None
         if hold.get("resolution"):   # the close's resolution, held with the issue open
             item["resolution"] = copy.deepcopy(hold["resolution"])
-    parked = entry.get("parked")
+    parked = item.get("parked")
     if parked and str(item["issue_status"] or "") != "closed":
         item["status"] = "awaiting_answer"   # WT-32a: the claim is released while parked
         if "_issue_claim" not in item:   # the overlay can run twice on one item
@@ -502,6 +514,7 @@ def hold_review(ident: Any, resolution: Any, session_id: str, session_uuid: str,
         q._append_history(it, "in_review", by=q._by("worker", str(session_id or "")),
                           at=now, gate=stages[0])
         it["status"], it["closed_at"] = "in_review", None
+        q._clear_parked_unlocked(it)
     return mutate(ident, _do)
 
 

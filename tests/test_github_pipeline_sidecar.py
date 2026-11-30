@@ -465,6 +465,51 @@ def test_a_host_that_cannot_read_the_pipeline_cannot_claim_a_held_ticket(tmp_pat
     assert "pipeline_hold" not in _body(state) and "deferred_until" not in _body(state)
 
 
+def test_foreign_review_hold_stops_builder_recovery(tmp_path, monkeypatch):
+    _state, _config, q, ref = _setup(tmp_path, monkeypatch)
+    q.update(ref, gates=["verify"])
+    assert _closed_by_verify(q, ref)["status"] == "in_review"
+
+    from watchtower import liveness, stages
+    with _other_host(monkeypatch, q, sidecar=True):
+        item = q.get(ref)
+        now = q._iso_ts(item["updated_at"]) + 3600
+        observed = liveness.assess(item, now=now, stall=1800)
+        assert observed["row"] == "review.foreign" and not observed["action"]
+        assert item["status"] == "in_review" and item["issue_status"] == "in_progress"
+        assert item["claimed_by"] == "builder-1"
+        assert stages.desired([item]) == []
+        with pytest.raises(ValueError, match="wt verdict"):
+            q.close(ref, "builder-1", resolution="bypass")
+
+    assert q.verdict(ref, True, "checked", by="v1", expect_verify_cycle=1)["status"] == "closed"
+    with _other_host(monkeypatch, q, sidecar=True):
+        assert q.get(ref)["status"] == "closed"
+
+
+def test_foreign_host_does_not_reproject_a_rejected_review(tmp_path, monkeypatch):
+    _state, _config, q, ref = _setup(tmp_path, monkeypatch)
+    q.update(ref, gates=["verify"])
+    assert _closed_by_verify(q, ref)["status"] == "in_review"
+    backend_cls = type(q._github_backend_for_project("GHI"))
+    real = backend_cls.update_status
+
+    def interrupt_after_reopen(self, ident, status, *args, **kwargs):
+        result = real(self, ident, status, *args, **kwargs)
+        if status == "open":
+            raise RuntimeError("interrupted before review hold cleanup")
+        return result
+
+    monkeypatch.setattr(backend_cls, "update_status", interrupt_after_reopen)
+    with pytest.raises(RuntimeError, match="interrupted before review hold cleanup"):
+        q.verdict(ref, False, "failed", by="v1", expect_verify_cycle=1)
+
+    with _other_host(monkeypatch, q, sidecar=True):
+        item = q.get(ref)
+        assert item["pipeline_hold"]["why"] == "review"
+        assert item["status"] == "open" and not item["work_it"]
+
+
 def _park_in_sidecar(q, ref, **extra):
     """Write park state straight into the sidecar entry (nothing writes it yet, WT-32a)."""
     p = _sidecar(q)
@@ -475,9 +520,9 @@ def _park_in_sidecar(q, ref, **extra):
     p.write_text(json.dumps(data))
 
 
-def _claimed_gated(tmp_path, monkeypatch):
+def _claimed_gated(tmp_path, monkeypatch, gates=("plan",)):
     _state, _config, q, ref = _setup(tmp_path, monkeypatch)
-    q.update(ref, gates=["plan"])
+    q.update(ref, gates=list(gates))
     q.plan_start(ref)
     q.plan_submit(ref, "1. do it")
     q.plan_verdict(ref, True, "fine")
@@ -563,6 +608,39 @@ def test_resume_claim_binds_the_parked_worker_in_the_sidecar(tmp_path, monkeypat
     item = q.get(ref)
     assert item["status"] == "in_progress" and item["claimed_by"] == "w1"
     assert item["pending_answer"]["route"] == "resume"
+
+
+def test_gated_close_after_resume_clears_answer_before_verification(tmp_path, monkeypatch):
+    q, ref = _claimed_gated(tmp_path, monkeypatch, gates=("plan", "verify"))
+    assert _block_parks(q, ref)["status"] == "awaiting_answer"
+    q.answer(ref, "use postgres")
+    assert q.resume_claim(ref, 1)["pending_answer"]["state"] == "delivering"
+
+    held = q.close(ref, "w1", resolution="did it")
+    assert held["status"] == "in_review"
+    assert "pending_answer" not in _entry(q)
+    assert _entry(q)["last_answer_gen"] == 1
+    assert q.pa_transition(ref, 1, "delivering", "delivered", from_status="in_progress") is None
+
+
+def test_existing_review_hold_with_old_answer_can_dispatch_verifier(tmp_path, monkeypatch):
+    _state, _config, q, ref = _setup(tmp_path, monkeypatch)
+    q.update(ref, gates=["verify"])
+    assert _closed_by_verify(q, ref)["status"] == "in_review"
+    p = _sidecar(q)
+    data = json.loads(p.read_text())
+    (entry,) = data["items"].values()
+    entry["pending_answer"] = dict(_routing(), state="delivering", route="resume")
+    entry["last_answer_gen"] = 1
+    p.write_text(json.dumps(data))
+
+    from watchtower import liveness, stages
+    item = q.get(ref)
+    assert [(d["role"], d["key"]) for d in stages.desired([item])] == [("verifier", "verify:1")]
+    assert liveness.assess(item)["row"] == "review.verify"
+    assert item["resolution"]["summary"] == "did it"
+    assert item["last_answer_gen"] == 1
+    assert len([h for h in item["history"] if h["event"] == "in_review"]) == 1
 
 
 def test_concurrent_resume_has_one_winner(tmp_path, monkeypatch):

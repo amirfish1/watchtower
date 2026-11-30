@@ -6017,9 +6017,11 @@ def _github_gated_close(ident: Any, session_id: str, session_uuid: str, resoluti
     current = get(ident)
     if current is None:
         return None, []
-    if current.get("review_hold") and current.get("status") == "in_review":
+    if (current.get("status") == "in_review"
+            and (current.get("review_hold") or current.get("pipeline_foreign"))):
+        gate = current.get("gate_pending") or f"on {current.get('pipeline_owner_host')}"
         raise ValueError(f"{current.get('ref', ident)} is in review "
-                         f"({current.get('gate_pending')}); it closes through "
+                         f"({gate}); it closes through "
                          f"wt verdict / wt accept, not wt close")
     if force or not current.get("pipeline_local") or current.get("status") == "closed":
         return None, []
@@ -8980,7 +8982,7 @@ ANSWER_TRANSITIONS: Tuple[Dict[str, Any], ...] = (
     {"id": "E16", "from": _ANY_PA, "to": "none",
      "status": tuple((s, t) for s in ("open", "in_progress", "awaiting_answer")
                      for t in ("closed", "in_review")),
-     "writers": ("_clear_parked_unlocked",), "callers": ("update_status", "close")},
+     "writers": ("_clear_parked_unlocked",), "callers": ("update_status", "close", "hold_review")},
     # Any block supersedes the record (carried to the next one); a worker block
     # parks unless the plan gate is active (then open -> in_progress, R6-1).
     {"id": "E17", "from": _ANY_PA, "to": "none",

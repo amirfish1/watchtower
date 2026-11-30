@@ -48,7 +48,10 @@ copies `gates`/`plan`/`stage_session`, merges pipeline history into
   `wt edit --gate` refuses. A host without the state never builds a gated
   ticket unplanned. Every marked item carries `pipeline_owner_host` /
   `pipeline_owner_id` (`wt find --json`), and the fence error names the
-  owning host to run `wt plan show` on.
+  owning host to run `wt plan show` on. A shared review hold with a retained
+  builder claim shows as `in_review`. The foreign host leaves review
+  supervision to the owner. If rejection already removed the claim, a hold
+  awaiting cleanup still fences admission.
 - **Missing state**: meta `pipeline_host` == this host but no sidecar entry
   (lost/corrupt file) ⇒ `pipeline_missing = True`, not claimable, fail-closed
   (surfaced by `wt find`); recovery = re-run `wt edit <ref> --gate …`.
@@ -126,8 +129,10 @@ queue-config gates never gate a GitHub close) runs the `cmd:` gates first:
   gets `review_hold = {resolution, session_id, session_uuid, at}`,
   `gate_pending`, `gate_stages`, `gate_results` and, for verify,
   `verify_cycle + 1`. The overlay shows `status = in_review`, the held
-  resolution, and holds the ticket (not claimable). `wt close` on it is
-  refused (it settles through `wt verdict` / `wt accept` / `wt reject`).
+  resolution, and holds the ticket (not claimable). The handoff clears any
+  pending builder answer while retaining the answer history and generation.
+  `wt close` on it is refused (it settles through `wt verdict` / `wt accept`
+  / `wt reject`).
 - cmd gates only, all passed: an ordinary issue close; results recorded.
 
 Settling (`verdict` / `accept` / `reject`) is two steps:
@@ -178,11 +183,8 @@ CAS reopen after the sidecar write.
   exists. WT-87 retires year-2099/year-9999 wire sentinels. All active hosts
   must adopt this release; pre-WT-87 readers are unsupported. A crash between
   sidecar and issue writes can leave the issue fence one mutation behind.
-- A current `wt` on another host fails closed: the marker makes the ticket
-  `pipeline_foreign` (no claim, no stage). Its orphan sweep may still reopen
-  a held issue whose builder is gone; the owning host keeps showing it
-  in_review (the hold stays live until `final` lands), so the review still
-  settles it there.
+- A current `wt` on another host leaves a shared review hold with its
+  pipeline owner. It skips builder recovery and stage dispatch for that hold.
 - Ownership never moves between hosts (no `wt pipeline adopt` yet).
 
 ## Independent review (wt critique, 2026-10-29) and disposition
