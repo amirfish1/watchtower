@@ -322,6 +322,9 @@ def owner_rows(items, project="", *, source_warnings=None):
     return rows
 
 
+_TIMEOUT_EVIDENCE = "check exceeded 30 seconds"
+
+
 def _execute(spec):
     try:
         proc = subprocess.Popen(spec["command"], shell=True, cwd=spec["cwd"],
@@ -337,8 +340,15 @@ def _execute(spec):
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        proc.communicate()
-        return dict(status="error", real_data=False, evidence="check exceeded 30 seconds")
+        # A detached descendant may still own the write end of either pipe.
+        # A timeout receipt does not need the abandoned output.
+        proc.stdout.close()
+        proc.stderr.close()
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+        return dict(status="error", real_data=False, evidence=_TIMEOUT_EVIDENCE)
     try:
         result = json.loads(out.strip().splitlines()[-1])
         if result.get("status") not in ("pass", "fail", "pending") or not result.get("evidence"):
@@ -458,16 +468,33 @@ def run(name="", *, now=None, items=None, limit=1, workers=1):
             due.append((peers, group, spec))
             if limit is not None and len(due) >= limit:
                 break
-        for (peers, group, spec), result in _execute_all(due, workers):
+        for (peers, group, spec), result in _execute_all(due, workers, now):
             _record(peers, group, spec, dict(result, at=now), by_ref, results, q, related)
     return results
 
 
-def _execute_all(due, workers):
+def _runner_sample():
+    try:
+        load = round(os.getloadavg()[0], 2)
+    except (AttributeError, OSError):
+        load = None
+    return dict(at=round(time.time(), 3), load_1m=load)
+
+
+def _execute_all(due, workers, batch_at):
     """Yield (group, receipt) as checks finish; one slow check delays no other."""
+    from .queue import _log
+
     def timed(spec):
+        start_sample = _runner_sample()
         started = time.monotonic()
-        return dict(_execute(spec), took=round(time.monotonic() - started, 1))
+        result = dict(_execute(spec), took=round(time.monotonic() - started, 1))
+        if result["status"] == "error" and result["evidence"] == _TIMEOUT_EVIDENCE:
+            _log("WATCH_TIMEOUT", json.dumps(dict(
+                batch_at=batch_at, batch_due=len(due), workers=workers, logical_cpus=os.cpu_count(),
+                check=spec["name"], took=result["took"], started=start_sample, ended=_runner_sample(),
+            )))
+        return result
     if workers <= 1 or len(due) <= 1:
         for row in due:
             yield row, timed(row[2])

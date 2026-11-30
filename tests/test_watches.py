@@ -1,5 +1,8 @@
 """A closed ticket's future evidence is watched, never parked or reopened."""
+import io
 import json
+from pathlib import Path
+from runpy import run_path
 import shlex
 import sys
 
@@ -632,6 +635,92 @@ def test_scheduled_pass_runs_every_due_check_not_one_per_tick(env, tmp_path, mon
     receipts = {b["spec"]["name"]: b.get("last", {}) for b in watches._load()["bindings"].values()}
     assert {n for n, last in receipts.items() if last.get("status") == "pending"} == set(names)
     assert q.get(ref)["status"] == "closed"
+
+
+def test_runner_timeouts_log_batch_and_host_samples_without_changing_alerts(env, tmp_path, monkeypatch):
+    q, cli, _a, _ov, name = env
+    names = ["timed-out-one", "timed-out-two", "healthy"]
+    for check_name in names:
+        watches.register(check_name, command=f"printf {check_name}", cwd=str(tmp_path),
+                         where="test host", schedule="every minute", every=60,
+                         queue="WATCH-FAIL")
+    ref = _ticket(q, name)
+    assert cli.main(["close", ref, "--worker", "w1", "--summary", "watching", "--no-code",
+                     *[arg for check_name in names for arg in ("--watch", check_name)]]) == 0
+    timed_out = "check exceeded 30 seconds"
+    monkeypatch.setattr(watches, "_execute", lambda spec: (
+        dict(status="pass", real_data=True, evidence="healthy") if spec["name"] == "healthy"
+        else dict(status="error", real_data=False, evidence=timed_out)))
+    monkeypatch.setattr(watches.os, "getloadavg", lambda: (24.12, 13.0, 7.0))
+    monkeypatch.setattr(watches.os, "cpu_count", lambda: 10)
+    original_log = q._log
+    events = []
+
+    def log(verb, detail, queue=""):
+        if verb == "WATCH_TIMEOUT":
+            events.append(json.loads(detail))
+        return original_log(verb, detail, queue)
+
+    monkeypatch.setattr(q, "_log", log)
+    results = watches.run(now=1234, items=[q.get(ref)], workers=2, limit=None)
+
+    assert {row["status"] for row in results} == {"pass", "error"}
+    errors = [row for row in results if row["status"] == "error"]
+    assert len(errors) == 2
+    assert all(row["evidence"] == timed_out and q.get(row["failure_ref"])["status"] == "open"
+               for row in errors)
+    assert {event["check"] for event in events} == set(names[:2])
+    for event in events:
+        assert event["batch_at"] == 1234 and event["batch_due"] == 3
+        assert event["workers"] == 2 and event["logical_cpus"] == 10
+        assert event["started"]["at"] <= event["ended"]["at"]
+        assert event["started"]["load_1m"] == event["ended"]["load_1m"] == 24.12
+
+
+def test_runner_timeout_does_not_wait_for_detached_output_writers(monkeypatch, tmp_path):
+    class Process:
+        pid = 42
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+
+        def communicate(self, timeout=None):
+            if timeout is None:
+                pytest.fail("the killed check may still have a detached writer holding the pipe")
+            raise watches.subprocess.TimeoutExpired("fixture", timeout)
+
+        def wait(self, timeout):
+            assert 0 < timeout <= 1
+
+    proc = Process()
+    killed = []
+    monkeypatch.setattr(watches.subprocess, "Popen", lambda *a, **kw: proc)
+    monkeypatch.setattr(watches.os, "killpg", lambda pid, sig: killed.append((pid, sig)))
+
+    result = watches._execute(dict(command="fixture", cwd=str(tmp_path)))
+
+    assert result["status"] == "error" and result["evidence"] == "check exceeded 30 seconds"
+    assert killed == [(42, watches.signal.SIGKILL)]
+    assert proc.stdout.closed and proc.stderr.closed
+
+
+def test_timeout_telemetry_watch_requires_distinct_checks_from_one_new_batch(tmp_path):
+    script = Path(__file__).resolve().parents[1] / "scripts/watch-timeout-telemetry.py"
+    check = run_path(str(script))["check"]
+    log = tmp_path / "activity.log"
+
+    def event(name, batch):
+        sample = dict(at=batch, load_1m=10.5)
+        return "2026-11-30 18:00:00 UTC  reconciler      WATCH_TIMEOUT " + json.dumps(dict(
+            check=name, batch_at=batch, logical_cpus=8, started=sample, ended=sample,
+        )) + " [sid:test]\n"
+
+    log.write_text(event("a", 1000) + event("b", 1000) + event("a", 2000) + event("a", 2000))
+    assert check(log, 1500)["status"] == "pending"
+    with log.open("a") as stream:
+        stream.write(event("c", 2000))
+    result = check(log, 1500)
+    assert result["status"] == "pass" and result["real_data"]
+    assert "2 distinct runner timeouts" in result["evidence"]
 
 
 def test_red_watch_on_its_own_closed_failure_ticket_does_not_abort_the_pass(env, tmp_path):
