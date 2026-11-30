@@ -569,6 +569,7 @@ _STYLE = """
     .tworker { font-size: 12px; color: var(--muted); overflow: hidden;
                text-overflow: ellipsis; }
     .ttitle { font-size: 13.5px; color: var(--ink); }
+    .ticket-filer { display: block; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
     .tstatus.closed { color: var(--muted); }
     .run-btn {
       justify-self: end;
@@ -1268,6 +1269,11 @@ def _resolution_chips(res: Dict[str, Any], ref: str = "") -> str:
     return '        <div class="chips">\n          ' + "\n          ".join(chips) + "\n        </div>\n"
 
 
+def _github_filer_html(item: Dict[str, Any]) -> str:
+    filer = str(item.get("filed_by") or "")
+    return f'<span class="ticket-filer">Filed by {html.escape(filer)}</span>' if filer else ""
+
+
 def _closed_block(closed: List[Dict[str, Any]], total_closed: int) -> str:
     """The 'Closed' section: each row shows its resolution summary + chips."""
     if not closed:
@@ -1284,11 +1290,12 @@ def _closed_block(closed: List[Dict[str, Any]], total_closed: int) -> str:
         )
         res = it.get("resolution") or {}
         summary = res.get("summary", "")
+        filer_html = _github_filer_html(it)
         if summary:
-            summary_html = f'<span class="csummary">{html.escape(str(summary))}</span>'
+            summary_html = f'<span class="csummary">{html.escape(str(summary))}{filer_html}</span>'
         else:
             title = it.get("title") or it.get("note") or "(no resolution recorded)"
-            summary_html = f'<span class="csummary none">{html.escape(str(title))}</span>'
+            summary_html = f'<span class="csummary none">{html.escape(str(title))}{filer_html}</span>'
         crows.append(
             f'      <div class="crow">\n'
             f'        <div class="crow-top">\n'
@@ -1508,7 +1515,7 @@ def render_queue(
             f'        <span class="tref mono">{html.escape(display_ref(it))}</span>\n'
             f'        <span class="tstatus {status_class} mono">{html.escape(status_text)}</span>\n'
             f'        <span class="tworker mono">{worker}</span>\n'
-            f'        <span class="ttitle">{title}</span>\n'
+            f'        <span class="ttitle">{title}{_github_filer_html(it)}</span>\n'
             f'        {action}\n'
             f"      </div>"
         )

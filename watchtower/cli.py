@@ -848,13 +848,15 @@ def cmd_find(args: argparse.Namespace) -> int:
     )
     title = _oneline(item.get("title") or item.get("note") or "")
     print(f"{_display_ref(item):<14}  [{item.get('status',''):<11}] {title}")
-    filer = str(item.get("submitter") or item.get("github_author") or "")
+    filer = q.ticket_filer(item)
     if filer:
-        from . import messages
-        try:
-            forwarded = messages.ccc_forward_target(filer)
-        except Exception:
-            forwarded = None
+        forwarded = None
+        if filer == item.get("submitter"):
+            from . import messages
+            try:
+                forwarded = messages.ccc_forward_target(filer)
+            except Exception:
+                pass
         print(f"  filed_by: {filer}" + (f" -> {forwarded}" if forwarded else ""))
     print("  subscribed: " + (", ".join(q.ticket_subscribers(item)) or "none"))
     if q.group_role(item) == "parent":

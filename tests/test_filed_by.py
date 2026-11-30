@@ -6,6 +6,11 @@ second lookup; GitHub-synced tickets expose the issue author as
 
 from __future__ import annotations
 
+import argparse
+import json
+
+import pytest
+
 from test_messages import wt  # noqa: F401  (shared isolated-sandbox fixture)
 from test_github_backend import (
     _fake_issue,
@@ -73,3 +78,56 @@ def test_github_issue_author_maps_to_github_author(tmp_path, monkeypatch):
     items = q.list_items(project="GHI", fresh=True)
 
     assert items and items[0].get("github_author") == "octocat"
+    assert items[0].get("filed_by") == "octocat"
+
+
+@pytest.mark.parametrize(("body", "expected"), [
+    ("## Why flagged\n\nAuto-filed by the Becky Auditor sweeper (grade: went_bad).", "Becky auditor"),
+    ("[becky-auto-file] key=123", "Becky auditor"),
+    ("<!-- ops-fingerprint: bym-studio-digest:db failed -->", "studio digest"),
+    ("<!-- ops-fingerprint: weekly-owner-digest-run -->", "studio digest"),
+    ("Drafted by Becky for **Test Studio** (`studio-id`).", "Becky feature request mirror"),
+    ("Mentioned Auto-filed by the Becky Auditor", "unknown (via amirfish1 token)"),
+    ("> <!-- digest-finding-id: a8b806b818 -->", "unknown (via amirfish1 token)"),
+    ("<!-- ops-fingerprint: other-tool:error -->", "unknown (via amirfish1 token)"),
+])
+def test_shared_token_attribution_uses_known_body_markers(body, expected):
+    from watchtower.github_backend import _github_filed_by
+
+    assert _github_filed_by(body, "AmirFish1", "") == expected
+
+
+def test_digest_filer_reaches_cli_and_dashboard(tmp_path, monkeypatch, capsys):
+    from watchtower import cli, dashboard, github_backend
+
+    state = _install_fake_gh(tmp_path, monkeypatch)
+    config, q = _reload_isolated(tmp_path, monkeypatch)
+    config.set_backend("GHI", "github")
+    config.set_github_repo("GHI", "test-owner/test-repo")
+    issue = _fake_issue(1, "Digest finding", labels=["watchtower:GHI"])
+    issue["author"] = {"login": "amirfish1"}
+    issue["body"] = github_backend._body_with_metadata(
+        "Evidence\n\n<!-- digest-finding-id: a8b806b818 -->",
+        {"submitter": "notice-target", "history": [{
+            "event": "filed", "at": issue["createdAt"], "source": "github", "submitter": "amirfish1",
+        }]},
+    )
+    _write_fake_issues(state, [issue])
+
+    args = argparse.Namespace(ref="GHI-1", json=False, worker="")
+    assert cli.cmd_find(args) == 0
+    output = capsys.readouterr().out
+    assert "filed_by: studio digest" in output
+    assert "filed from github by studio digest" in output
+
+    args.json = True
+    assert cli.cmd_find(args) == 0
+    item = json.loads(capsys.readouterr().out)
+    assert item["filed_by"] == "studio digest"
+    assert item["github_author"] == "amirfish1"
+    assert item["submitter"] == "notice-target"
+    assert item["history"][0]["submitter"] == "amirfish1"
+
+    open_item = q.list_items(project="GHI", fresh=True)[0]
+    page = dashboard.render_queue("GHI", {"queues": []}, [open_item], closed=[item])
+    assert page.count("Filed by studio digest") == 2

@@ -1826,20 +1826,21 @@ def timeline(item: Dict[str, Any]) -> List[Dict[str, Any]]:
         return (ts, 1, 0, e.get("_idx", 0))
 
     result = sorted(events, key=_sort_key)
-    # The filer is a ticket-level field (``submitter``, or ``github_author``
-    # for GitHub-synced issues). Fold it onto the filed event so consumers
-    # rendering the stream (``wt find``, CCC's ticket detail) can show who
-    # opened the ticket without a second lookup -- older tickets and the
-    # GitHub backend recorded the filed event before this existed.
-    filer = str(item.get("submitter") or item.get("github_author") or "")
+    # Timeline consumers use the filed event's submitter as a display label.
+    # For GitHub issues, use the projected attribution even on older events.
+    filer = ticket_filer(item)
     if filer:
         for e in result:
-            if e.get("event") == "filed" and not e.get("submitter"):
+            if e.get("event") == "filed" and (item.get("filed_by") or not e.get("submitter")):
                 e["submitter"] = filer
     for e in result:
         e.pop("_synthesized", None)
         e.pop("_idx", None)
     return result
+
+
+def ticket_filer(item: Dict[str, Any]) -> str:
+    return str(item.get("filed_by") or item.get("submitter") or item.get("github_author") or "")
 
 
 # Verb shown in a push-back notification for each state transition. Kept

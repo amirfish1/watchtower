@@ -94,6 +94,22 @@ def _list_limit() -> int:
     return _LIST_LIMIT_DEFAULT
 
 _ISSUE_URL_RE = re.compile(r"/issues/(\d+)(?:\D*)?$")
+_FILER_MARKERS = (
+    ("studio digest", re.compile(
+        r"^<!--[ \t]*digest-finding-id:[ \t]*[a-f0-9]+[ \t]*-->", re.I | re.M
+    )),
+    ("studio digest", re.compile(
+        r"^<!--[ \t]*ops-fingerprint:[ \t]*(?:bym-studio-digest:|weekly-owner-digest-)[^\r\n]+-->",
+        re.I | re.M,
+    )),
+    ("Becky auditor", re.compile(
+        r"^(?:Auto-filed by the Becky Auditor\b|\[becky-auto-file\][ \t]+key=\S)",
+        re.I | re.M,
+    )),
+    ("Becky feature request mirror", re.compile(
+        r"^Drafted by Becky for \*\*[^\r\n]+\*\* \(`[^`\r\n]+`\)", re.M
+    )),
+)
 _META_START = "<!-- watchtower"
 _META_END = "-->"
 # `wt edit` fields the issue metadata never round-trips (OPS-201).
@@ -1950,6 +1966,18 @@ def _split_body_shared(body: str) -> tuple[str, Dict[str, Any]]:
     return _split_body_memo(body)
 
 
+def _github_filed_by(body: str, author: str, submitter: str) -> str:
+    """Display attribution from the filing tool's issue-body markers."""
+    for filer, marker in _FILER_MARKERS:
+        if marker.search(body):
+            return filer
+    if submitter:
+        return submitter
+    if author.casefold() == "amirfish1":
+        return "unknown (via amirfish1 token)"
+    return author
+
+
 def _split_body_uncached(body: str) -> tuple[str, Dict[str, Any]]:
     body = body or ""
     start = body.find(_META_START)
@@ -2644,6 +2672,8 @@ class GitHubIssuesBackend:
         has_comments = isinstance(comments_raw, list)
         created_at = issue.get("createdAt")
         state = str(issue.get("state") or "").upper()
+        author_raw = issue.get("author")
+        author = str((author_raw.get("login") if isinstance(author_raw, dict) else author_raw) or "")
         age_settled = (
             state == "CLOSED"
             or not self.auto_drain
@@ -2663,8 +2693,7 @@ class GitHubIssuesBackend:
                 tuple(_label_names(issue.get("labels"))),
                 tuple(_assignee_logins(issue.get("assignees"))),
                 str(issue.get("url") or ""),
-                str((issue.get("author") or {}).get("login") or "")
-                if isinstance(issue.get("author"), dict) else str(issue.get("author") or ""),
+                author,
                 created_at,
                 issue.get("closedAt"),
                 issue.get("number"),
@@ -2685,6 +2714,7 @@ class GitHubIssuesBackend:
         # copied below, so the memoized parse can be shared across queues.
         body, meta = _split_body_shared(str(issue.get("body") or ""))
         meta = _issue_metadata_for_state(meta, state)
+        submitter = str(meta.get("submitter") or "")
         text = _issue_text(body, meta.get("note"), issue.get("title"), issue.get("comments"))
         labels = _label_names(issue.get("labels"))
         assignees = _assignee_logins(issue.get("assignees"))
@@ -2783,7 +2813,7 @@ class GitHubIssuesBackend:
             "blocked_by_until_closed": [str(r) for r in meta["blocked_by_until_closed"] if r]
             if isinstance(meta.get("blocked_by_until_closed"), list) else [],
             "client_id": meta.get("client_id", ""),
-            "submitter": str(meta.get("submitter") or ""),
+            "submitter": submitter,
             "submitter_explicit": bool(meta.get("submitter_explicit", False)),
             "submitter_subscribed": bool(meta.get("submitter_subscribed", False)),
             "submitter_node": str(meta.get("submitter_node") or ""),
@@ -2806,11 +2836,10 @@ class GitHubIssuesBackend:
             "pipeline_host": str(meta.get("pipeline_host") or ""),
             "github_labels": labels,
             "github_assignees": assignees,
-            # The issue's GitHub author -- "who opened it" for synced tickets
-            # (CCC-1166). Kept separate from ``submitter`` (a wt-addressable
-            # notify target): a GitHub login is not resolvable by
-            # messages.resolve_target.
-            "github_author": str((issue.get("author") or {}).get("login") or ""),
+            # Login that posted to GitHub, display attribution, and the
+            # WatchTower notification target (submitter) can all differ.
+            "github_author": author,
+            "filed_by": _github_filed_by(body, author, submitter),
             "watchtower_label": self.queue_label,
             "watchtower_runnable": bool(queue_member),
             "no_auto_drain": no_auto_drain,
