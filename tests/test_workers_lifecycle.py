@@ -5959,6 +5959,30 @@ def test_session_active_age_flags_dead_pid_row_whose_session_still_writes(wt, tm
     assert workers.session_active_age_s(row, [row], now=now) is None  # quiet
 
 
+def test_claude_transcript_mtime_reads_live_mtimes_across_project_dirs(wt, tmp_path):
+    """OPS-1153: the indexed lookup must agree with a fresh glob: newest of every
+    project dir's copy, current mtimes (not ones cached with the index), and a
+    transcript created after the index was built is still found."""
+    import watchtower.workers as workers
+    sid = "0d5e7c1a-2b4f-4c6d-8e9f-0a1b2c3d4e5f"
+    row = {"worker_id": "ccc-x", "engine": "claude", "session_id": sid}
+    projects = tmp_path / "claude-home" / "projects"
+    older, newer = projects / "-a" / f"{sid}.jsonl", projects / "-b" / f"{sid}.jsonl"
+    for t in (older, newer):
+        t.parent.mkdir(parents=True)
+        t.write_text("{}\n")
+    (projects / "-c").mkdir()
+    now = time.time()
+    os.utime(older, (now - 300, now - 300))
+    os.utime(newer, (now - 100, now - 100))
+    assert workers._claude_transcript_mtime(row) == pytest.approx(now - 100)
+    os.utime(older, (now - 10, now - 10))  # same index, newer write
+    assert workers._claude_transcript_mtime(row) == pytest.approx(now - 10)
+    late = "9f8e7d6c-5b4a-4321-8fed-cba987654321"
+    (projects / "-c" / f"{late}.jsonl").write_text("{}\n")
+    assert workers._claude_transcript_mtime({**row, "session_id": late}) > 0
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="numeric process tokens require Linux /proc")
 def test_session_liveness_accepts_numeric_and_asctime_tokens(wt,monkeypatch):
     w=wt.workers

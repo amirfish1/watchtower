@@ -1206,10 +1206,7 @@ def _claude_transcript_mtime(w: Dict[str, Any]) -> float:
     )
     newest = 0.0
     try:
-        # glob.glob, not Path.glob: the latter lists every project dir's
-        # thousands of transcripts (~15 ms per call vs <1 ms; WT-17).
-        for path in _glob.glob(os.path.join(_glob.escape(str(claude_home / "projects")),
-                                            "*", f"{_glob.escape(session_id)}.jsonl")):
+        for path in _claude_transcript_paths(str(claude_home / "projects"), session_id):
             try:
                 newest = max(newest, os.stat(path).st_mtime)
             except OSError:
@@ -1217,6 +1214,50 @@ def _claude_transcript_mtime(w: Dict[str, Any]) -> float:
     except OSError:
         return 0.0
     return newest
+
+
+_CLAUDE_TRANSCRIPT_INDEX_TTL_S = 30.0
+_claude_transcript_index: Dict[str, Any] = {"root": None, "at": 0.0, "paths": {}}
+
+
+def _claude_transcript_paths(projects: str, session_id: str) -> List[str]:
+    """Paths of ``<projects>/*/<session_id>.jsonl``.
+
+    A per-session glob lstat()s one candidate in every project dir (850+ on
+    hermes), and ``wt status`` asks for every worker row: 220k lstat calls,
+    ~8 s of CPU, enough to time out the health watchdog on a loaded host
+    (OPS-1153). One scandir pass indexes all transcripts by session instead.
+    The index is reused for a short TTL; a session it has not seen falls
+    back to the exact glob, so a new transcript is never missed.
+    """
+    idx = _claude_transcript_index
+    now = time.monotonic()
+    if idx["root"] != projects or now - idx["at"] > _CLAUDE_TRANSCRIPT_INDEX_TTL_S:
+        paths: Dict[str, List[str]] = {}
+        try:
+            with os.scandir(projects) as dirs:
+                for d in dirs:
+                    if d.name.startswith("."):  # glob's "*" skips hidden dirs too
+                        continue
+                    try:
+                        if not d.is_dir():
+                            continue
+                        with os.scandir(d.path) as files:
+                            for f in files:
+                                if f.name.endswith(".jsonl"):
+                                    paths.setdefault(f.name[:-6], []).append(f.path)
+                    except OSError:
+                        continue
+        except OSError:
+            paths = {}
+        idx.update(root=projects, at=now, paths=paths)
+    found = idx["paths"].get(session_id)
+    if found:
+        return list(found)
+    # glob.glob, not Path.glob: the latter lists every project dir's
+    # thousands of transcripts (~15 ms per call vs <1 ms; WT-17).
+    return _glob.glob(os.path.join(_glob.escape(projects), "*",
+                                   f"{_glob.escape(session_id)}.jsonl"))
 
 
 def _claude_transcript_bytes(session_id: str) -> int:
