@@ -6058,3 +6058,73 @@ def test_spawn_goal_over_fifo_buffer_waits_for_slow_reader(wt, tmp_path):
     finally:
         t.join(10)
         os.close(rdwr)
+
+
+# ============================================ one ticket, one wake (WT-129)
+def test_dispatch_wakes_exactly_one_of_several_idle_workers(wt):
+    """WT-129: filing one ticket woke every idle worker on CCC; all but the
+    claim winner spent a model turn on an empty `wt claim`."""
+    wt.config.set_auto_drain("Q", True)
+    for _ in range(3):
+        _live_worker(wt, "Q")
+    item = wt.q.enqueue(project="Q", note="one ticket")
+
+    reason = wt.workers.dispatch_after_enqueue("Q", item["ref"])
+
+    assert reason == "nudged 1 live worker(s) — immediate pickup"
+    assert sum(_fifo_pending(fd) for fd in wt._readers) == 1
+
+
+def test_back_to_back_filings_rotate_across_idle_workers(wt):
+    """Least-recently-woken first: three filings reach three different
+    workers instead of re-waking the first one three times."""
+    wt.config.set_auto_drain("Q", True)
+    for _ in range(3):
+        _live_worker(wt, "Q")
+    reached = []
+    for i in range(3):
+        item = wt.q.enqueue(project="Q", note=f"t{i}")
+        wt.workers.dispatch_after_enqueue("Q", item["ref"])
+        hit = [j for j, fd in enumerate(wt._readers) if _fifo_pending(fd)]
+        assert len(hit) == 1
+        os.read(wt._readers[hit[0]], 65536)  # drain it
+        reached.append(hit[0])
+    assert sorted(reached) == [0, 1, 2]
+
+
+def test_notify_limit_counts_freshly_woken_idle_workers_as_told(wt):
+    a = _live_worker(wt, "Q")
+    _live_worker(wt, "Q")
+    wt.workers._stamp_woken([a["worker_id"]], 1000.0)
+
+    # depth 1, and `a` was woken 30 s ago: nobody else is woken yet.
+    assert wt.workers.notify_workers("Q", "work", limit=1, fresh_wake_s=120,
+                                     now=1030.0) == 0
+    assert [_fifo_pending(fd) for fd in wt._readers] == [False, False]
+    # Window passed without a claim: fan out to the other worker.
+    assert wt.workers.notify_workers("Q", "work", limit=1, fresh_wake_s=120,
+                                     now=1200.0) == 1
+    assert [_fifo_pending(fd) for fd in wt._readers] == [False, True]
+
+
+def test_renudge_wakes_at_most_depth_workers(wt, monkeypatch):
+    calls = []
+    monkeypatch.setattr(wt.workers, "notify_workers",
+                        lambda q, text, **kw: calls.append(kw) or 1)
+    monkeypatch.setattr(wt.workers, "_idle_renudged_at", {})
+    live = [{"worker_id": f"w{i}"} for i in range(4)]
+    wt.workers._renudge_idle_workers("Q", live, set(), now=1000.0, depth=2)
+    assert calls[-1]["limit"] == 2
+    assert calls[-1]["fresh_wake_s"] == wt.workers._IDLE_RENUDGE_S
+
+
+def test_renudge_rechecks_depth_before_delivery(wt, monkeypatch):
+    """A worker claimed the ticket while the tick ran: nobody is woken."""
+    calls = []
+    monkeypatch.setattr(wt.workers, "notify_workers",
+                        lambda q, text, **kw: calls.append(kw) or 1)
+    monkeypatch.setattr(wt.workers, "_idle_renudged_at", {})
+    live = [{"worker_id": "w0"}]
+    assert wt.workers._renudge_idle_workers(
+        "Q", live, set(), now=1000.0, depth=1, depth_fn=lambda: 0) == 0
+    assert calls == []

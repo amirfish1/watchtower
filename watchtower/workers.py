@@ -33,7 +33,7 @@ import uuid
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from . import origins, antigravity_accounts
 
@@ -1561,6 +1561,9 @@ def notify_workers(
     queue: str, text: str, max_idle_s: Optional[float] = None,
     exclude: Optional[Set[str]] = None,
     only: Optional[Set[str]] = None,
+    limit: Optional[int] = None,
+    fresh_wake_s: Optional[float] = None,
+    now: Optional[float] = None,
 ) -> int:
     """Push `text` to live workers on `queue` via their FIFO.
 
@@ -1587,11 +1590,27 @@ def notify_workers(
     most likely to be mid-response, and a mid-turn FIFO write can truncate it.
     This path is a best-effort optimization whose miss is well-defined -- the
     worker picks the work up on the next reconcile tick.
+
+    ``limit`` caps how many workers are woken, for "there is work to claim"
+    notices (WT-129): only as many workers as there are claimable tickets
+    can win a claim, and every other one spends a full model turn learning
+    the claim returned nothing. Candidates are tried least-recently-woken
+    first (``last_woken_at`` on the worker row, persisted because dispatch
+    runs in the filing process, not the daemon), so successive notices
+    rotate across idle workers instead of hammering one.
+
+    ``fresh_wake_s`` (with ``limit``) treats a candidate woken within that
+    many seconds as still holding an unanswered wake: it is not woken again
+    and it counts against ``limit``. This is the fan-out timer -- a ticket
+    another worker was told about seconds ago reaches a second worker only
+    once that window passes without a claim.
     """
     if max_idle_s is None:
         max_idle_s = RELEASE_IDLE_S
+    now = time.time() if now is None else now
     n = 0
     deferred = 0
+    candidates: List[Dict[str, Any]] = []
     for w in list_workers():
         if not w.get("alive"):
             continue
@@ -1608,11 +1627,35 @@ def notify_workers(
             or str(w.get("session_id") or "") in exclude
         ):
             continue  # never push a nudge back at whoever caused it
+        candidates.append(w)
+    if limit is not None:
+        if fresh_wake_s is not None:
+            told = {
+                str(w.get("worker_id") or "") for w in candidates
+                if now - _last_woken_s(w) < fresh_wake_s
+            }
+            limit -= len(told)
+            candidates = [w for w in candidates
+                          if str(w.get("worker_id") or "") not in told]
+        # Stable sort: ties keep roster order, so behavior without stamps
+        # (fresh workers) matches the old first-come order.
+        candidates.sort(key=_last_woken_s)
+    woken: List[str] = []
+    for w in candidates:
+        if limit is not None and n >= limit:
+            break
+        wid = str(w.get("worker_id") or "")
+        if wid and wid in woken:
+            continue  # duplicate roster row for a worker already reached
         got = _nudge_one(w, text)
         if got == "sent":
             n += 1
+            if wid:
+                woken.append(wid)
         elif got == "deferred":
             deferred += 1
+    if limit is not None and woken:
+        _stamp_woken(woken, now)
     if deferred:
         try:
             from .queue import _log
@@ -1624,6 +1667,32 @@ def notify_workers(
         except Exception:
             pass
     return n
+
+
+def _last_woken_s(w: Dict[str, Any]) -> float:
+    """Epoch seconds of the worker's last limited wake, 0 if never."""
+    try:
+        return float(w.get("last_woken_at") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _stamp_woken(worker_ids: List[str], now: float) -> None:
+    """Persist ``last_woken_at`` for wake rotation (WT-129). Best-effort: a
+    lost stamp only weakens rotation for one notice."""
+    ids = set(worker_ids)
+    try:
+        with _WorkersFileLock():
+            data = _load()
+            changed = False
+            for row in data["workers"]:
+                if str(row.get("worker_id") or "") in ids:
+                    row["last_woken_at"] = float(now)
+                    changed = True
+            if changed:
+                _save(data)
+    except Exception:
+        pass
 
 
 def _nudge_one(w: Dict[str, Any], text: str, attempt: int = 1) -> str:
@@ -3233,7 +3302,8 @@ _idle_renudged_at: Dict[str, float] = {}
 
 def _renudge_idle_workers(
     queue: str, live: List[Dict[str, Any]], not_idle_ids: Set[str],
-    now: Optional[float] = None,
+    now: Optional[float] = None, depth: Optional[int] = None,
+    depth_fn: Optional[Callable[[], int]] = None,
 ) -> int:
     """Wake idle workers when claimable work exists but nobody was told.
 
@@ -3243,7 +3313,15 @@ def _renudge_idle_workers(
     live workers idled (BYM-FUTURE-2399). The reconcile tick has already
     established claimable depth > 0, so push idle workers to `wt claim`.
     Rate-limited per queue so a worker that cannot take the work is not
-    nagged every tick."""
+    nagged every tick.
+
+    WT-129: wake at most ``depth`` workers, not every idle one -- only that
+    many can win a claim, and each loser burns a model turn on an empty
+    `wt claim`. An idle worker already woken within ``_IDLE_RENUDGE_S``
+    (by dispatch at filing, or an earlier tick) still holds that wake and
+    counts against depth; another worker is tried only once that window
+    passes without a claim. ``depth_fn`` re-reads claimable depth right
+    before delivery, since a long reconcile tick can outlive its snapshot."""
     now = time.time() if now is None else now
     if now - _idle_renudged_at.get(queue, 0.0) < _IDLE_RENUDGE_S:
         return 0
@@ -3253,6 +3331,13 @@ def _renudge_idle_workers(
     } - {""}
     if not idle:
         return 0
+    if depth_fn is not None:
+        try:
+            depth = int(depth_fn())
+        except Exception:
+            pass  # keep the tick's snapshot; a failed re-read is no veto
+    if depth is not None and depth <= 0:
+        return 0
     from . import config
     claim_filter = "".join(f" --type {t}" for t in config.claim_types(queue))
     nudge = (
@@ -3261,7 +3346,8 @@ def _renudge_idle_workers(
     )
     _idle_renudged_at[queue] = now
     try:
-        return notify_workers(queue, nudge, only=idle)
+        return notify_workers(queue, nudge, only=idle, limit=depth,
+                              fresh_wake_s=_IDLE_RENUDGE_S, now=now)
     except Exception:
         return 0
 
@@ -6680,7 +6766,12 @@ def dispatch_after_enqueue(queue: str, ref: str = "") -> str:
                     if it.get("status") == "in_progress" and it.get("claimed_by")
                 }
         with _startup_timing(queue, "notify_workers", ref):
-            delivered = notify_workers(queue, nudge, exclude=exclude)
+            # One ticket, one wake (WT-129): only one worker can claim it,
+            # and every other woken worker spends a model turn on an empty
+            # `wt claim`. Least-recently-woken goes first, so back-to-back
+            # filings spread across idle workers; the reconcile re-nudge
+            # fans out to another worker if this one has not claimed it.
+            delivered = notify_workers(queue, nudge, exclude=exclude, limit=1)
         if delivered:
             reason = f"nudged {delivered} live worker(s) — immediate pickup"
             _log("DISPATCH", f"{ref} — {reason}", queue=queue)
@@ -7557,8 +7648,12 @@ def _reconcile_once_locked(dry_run: bool = False,
         # existing worker happens to poll again on its own — leaving the ticket
         # visibly "open" but unworked for however long that takes.
         try:
-            requeued_queues = {_requeue_ref(r).rsplit("-", 1)[0]
-                               for r in result["requeued"] if _requeue_ref(r)}
+            requeued_counts: Dict[str, int] = {}
+            for r in result["requeued"]:
+                if _requeue_ref(r):
+                    qn = _requeue_ref(r).rsplit("-", 1)[0]
+                    requeued_counts[qn] = requeued_counts.get(qn, 0) + 1
+            requeued_queues = set(requeued_counts)
             for q_name in requeued_queues:
                 claim_filter = "".join(
                     f" --type {t}" for t in config.claim_types(q_name)
@@ -7568,7 +7663,8 @@ def _reconcile_once_locked(dry_run: bool = False,
                     f"worker died mid-claim. Claim it with `wt claim -q {q_name} "
                     f"--worker <your-id>{claim_filter} --json` and keep draining."
                 )
-                notify_workers(q_name, nudge)
+                # One wake per reopened ticket (WT-129), not every worker.
+                notify_workers(q_name, nudge, limit=requeued_counts[q_name])
         except Exception:
             pass
         # WT-10: reopen any legacy claim-time floor parks, then route tickets
@@ -8238,7 +8334,10 @@ def _reconcile_staffing_locked(dry_run, only_queue, result, reconcile_id, staffi
                 and not _all_workers_within_startup_grace(live)):
             # Claimable work, nobody mid-nudge: wake idle workers (a ticket
             # filed inside grace_s got no nudge at filing time).
-            _renudge_idle_workers(q_name, live, busy_ids_here | blocked_ids_here)
+            _renudge_idle_workers(
+                q_name, live, busy_ids_here | blocked_ids_here, depth=depth,
+                depth_fn=((lambda qn=q_name: _claimable_depth(qn)[0])
+                          if auto else None))
 
         if staffed < desired:
             # Never spawn more workers than unclaimed tickets. Don't assume a live
