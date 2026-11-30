@@ -197,6 +197,14 @@ Never flood. Each card, short enough that the user never opens the ticket:
   that leaves the cause in place scores low. (2) Someone opened the ticket, so
   it matters: never lower a score because "the user may not care anymore" or
   "it's rare". Score only on whether the proposal is right, cheap and safe.
+- **Time relevance 0–1** (owner, 2026-11-30) — is this message/decision still
+  worth making today? 1 = still live and time-sensitive; 0 = overtaken by
+  events. Check before scoring, never from ticket age alone: was it already
+  communicated another way (Becky chat, iMessage, a staff note), has the
+  recipient already replied or moved on, has the date/event passed (e.g. a
+  holiday post after the holiday), is the underlying fix already shipped?
+  Cite the evidence (e.g. "Joyce replied in Becky chat 11-30 08:32;
+  Thanksgiving is over → 0.1"). Low relevance → recommend dropping/closing.
 - **Blast radius: L/M/H** — how much of the product or how many users the
   bug/feature touches (one button vs a whole surface vs everything).
 - **Risk: L/M/H** — chance that making the change breaks something or is hard
