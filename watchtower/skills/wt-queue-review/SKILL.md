@@ -127,6 +127,16 @@ when it looks stale or a past rule seems to cover it. The BE-queue instruction
 to send Sonia's updates directly does not extend to BECKY. Stale-hold
 auto-answers stay allowed for everything else.
 
+**Exception: repairing records the system got wrong (owner, 2026-11-30).**
+"Money" above means moving real money (charges, refunds, Stripe), prices and
+ad spend. It does NOT cover correcting a money record that a bug broke (an
+unlinked payment, wrong credits, wrong package price). If a ticket blocks on
+"approve this repair / who clicks it", answer it yourself: (1) confirm it's a
+system bug, (2) confirm the fix is live (or send the worker to fix it first),
+(3) tell the worker to repair it with the app's own write tools as
+`BookYourMat support`, then dry-run, apply and verify (BECKY playbook §10).
+Waiting caused real harm in BECKY-3976.
+
 **B. Product / policy decision** (the worker proposes a design or policy and
 asks for approval): first check current rules and prior authorization.
 Routine reversible implementation choices within authorized scope belong to
