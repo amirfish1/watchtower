@@ -1064,11 +1064,17 @@ def _gh_hosts_file() -> Path:
 # 2026-11-05). The same operations over REST (`gh api repos/...`) spend the
 # separate core budget, so `_run_raw` translates these commands to REST below
 # the layer tests stub. `issue list` stays on gh (cached and shared).
+# A read can use the separate GraphQL budget on confirmed primary REST
+# exhaustion. Mutations and shared secondary limits keep their existing path.
 # Set WATCHTOWER_GH_ISSUE_TRANSPORT=graphql to go back to plain `gh issue`.
 
 # `@me` is gh shorthand; REST needs the login (looked up once per process).
 _REST_ME_LOGIN: Dict[str, str] = {}
 _REST_ISSUE_VERBS = frozenset({"view", "edit", "close", "reopen", "comment", "create"})
+_REST_PRIMARY_LIMIT_RE = re.compile(
+    r"(?:gh: )?API rate limit exceeded(?: for user ID [0-9]+)?\.? \(HTTP (?:403|429)\)",
+    re.IGNORECASE,
+)
 
 
 def _rest_issue_transport_enabled() -> bool:
@@ -2405,10 +2411,19 @@ class GitHubIssuesBackend:
         separately, never found by scanning argv, so an option VALUE that
         looks like a flag (a title of ``--body``) keeps its meaning.
         """
+        rest_limit = None
         if _rest_issue_transport_enabled():
             parsed = _parse_issue_argv(list(args))
             if parsed is not None:
-                return self._run_rest_issue(parsed, body)
+                proc = self._run_rest_issue(parsed, body)
+                if not (
+                    parsed["verb"] == "view"
+                    and parsed["json"]
+                    and proc.returncode
+                    and _REST_PRIMARY_LIMIT_RE.fullmatch((proc.stderr or proc.stdout or "").strip())
+                ):
+                    return proc
+                rest_limit = proc
         argv = list(args)
         extra: Dict[str, Any] = {}
         if body is not None:
@@ -2416,7 +2431,7 @@ class GitHubIssuesBackend:
             # gh reads the file as raw UTF-8; pin it instead of the locale.
             extra = {"input": body, "encoding": "utf-8"}
         try:
-            return subprocess.run(
+            proc = subprocess.run(
                 ["gh", *argv],
                 cwd=self.repo_path or None,
                 capture_output=True,
@@ -2431,7 +2446,12 @@ class GitHubIssuesBackend:
                 "GitHub backend requires the gh CLI to be installed and on PATH"
             ) from exc
         except subprocess.TimeoutExpired as exc:
+            if rest_limit is not None:
+                return rest_limit
             raise GitHubBackendError(f"gh {_render_argv(argv)} timed out") from exc
+        # Keep the observed REST limit available to the existing backoff if
+        # the alternate issue read cannot succeed either.
+        return rest_limit if rest_limit is not None and proc.returncode else proc
 
     def _gh_api(self, method: str, path: str, payload: Optional[Dict[str, Any]] = None,
                 *, paginate: bool = False) -> "subprocess.CompletedProcess[str]":
@@ -2486,9 +2506,12 @@ class GitHubIssuesBackend:
             proc = self._gh_api("GET", path)
             if proc.returncode != 0:
                 return proc
-            issue = _rest_issue_to_gh(json.loads(proc.stdout or "{}"))
+            raw_issue = json.loads(proc.stdout or "{}")
+            issue = _rest_issue_to_gh(raw_issue)
             fields = [f for f in str(p["json"] or "").split(",") if f]
-            if "comments" in fields:
+            if "comments" in fields and raw_issue.get("comments") == 0:
+                issue["comments"] = []
+            elif "comments" in fields:
                 cproc = self._gh_api("GET", f"{path}/comments?per_page=100", paginate=True)
                 if cproc.returncode != 0:
                     return cproc

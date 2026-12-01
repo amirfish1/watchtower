@@ -25,13 +25,17 @@ data = json.loads(state.read_text())
 args = sys.argv[1:]
 data["commands"].append(args)
 def save(): state.write_text(json.dumps(data))
+if args[:2] == ["issue", "view"] and os.environ.get("FAKE_GH_GRAPHQL_VIEW"):
+    save(); print(json.dumps({"number": int(args[2]), "state": "CLOSED", "comments": [{"body": "reply"}]}))
+    sys.exit(0)
 if args[:1] != ["api"]:
     save(); print("graphql path used: " + " ".join(args), file=sys.stderr); sys.exit(2)
 method = args[args.index("-X") + 1] if "-X" in args else "GET"
 path = [a for a in args[1:] if a.startswith("repos/") or a == "user"][0]
 payload = json.loads(sys.stdin.read() or "{}") if "--input" in args else {}
-if os.environ.get("FAKE_GH_RATELIMIT"):
-    save(); print("gh: API rate limit exceeded for user ID 1. (HTTP 403)", file=sys.stderr); sys.exit(1)
+if limit := os.environ.get("FAKE_GH_RATELIMIT"):
+    error = "You have exceeded a secondary rate limit." if limit == "secondary" else "API rate limit exceeded for user ID 1."
+    save(); print(f"gh: {error} (HTTP 403)", file=sys.stderr); sys.exit(1)
 if path == "user":
     save(); print(json.dumps({"login": "me-login"})); sys.exit(0)
 parts = path.split("?")[0].split("/")  # repos/o/r/issues[/N[/sub[/x]]]
@@ -50,7 +54,7 @@ if len(parts) == 4 and method == "POST":
     data["issues"].append(i); out(i)
 i = issue(parts[4])
 sub = parts[5] if len(parts) > 5 else None
-if sub is None and method == "GET": out({k: v for k, v in i.items() if k != "comments"})
+if sub is None and method == "GET": out(dict(i, comments=len(i["comments"])))
 if sub is None and method == "PATCH":
     for k in ("title", "body"):
         if k in payload: i[k] = payload[k]
@@ -148,6 +152,37 @@ def test_rest_rate_limit_is_recorded_like_graphql(rest_gh, monkeypatch):
     with pytest.raises(github_backend.GitHubBackendError):
         b._run(["issue", "view", "1", "--repo", "o/r", "--json", "state"])
     assert recorded and "rate limit" in recorded[0]
+
+
+def test_issue_view_falls_back_only_on_primary_rest_exhaustion(rest_gh, monkeypatch):
+    b, state = rest_gh
+    monkeypatch.setenv("FAKE_GH_RATELIMIT", "1")
+    monkeypatch.setenv("FAKE_GH_GRAPHQL_VIEW", "1")
+    recorded = []
+    monkeypatch.setattr(github_backend, "_record_gh_rate_limited", recorded.append)
+    view = ["issue", "view", "1", "--repo", "o/r", "--json", "number,state,comments"]
+    assert json.loads(b._run(view)) == {
+        "number": 1, "state": "CLOSED", "comments": [{"body": "reply"}],
+    }
+    assert not recorded
+
+    monkeypatch.setenv("FAKE_GH_RATELIMIT", "secondary")
+    with pytest.raises(github_backend.GitHubBackendError, match="secondary rate limit"):
+        b._run(view)
+    monkeypatch.setenv("FAKE_GH_RATELIMIT", "1")
+    with pytest.raises(github_backend.GitHubBackendError, match="API rate limit"):
+        b._run(["issue", "close", "1", "--repo", "o/r"])
+    assert sum(c[:2] == ["issue", "view"] for c in _state(state)["commands"]) == 1
+    assert len(recorded) == 2
+
+
+def test_rest_view_skips_known_empty_comments(rest_gh):
+    b, state = rest_gh
+    b._run(["issue", "create", "--repo", "o/r", "--title", "No discussion"])
+    result = json.loads(b._run(["issue", "view", "1", "--repo", "o/r", "--json", "number,comments"]))
+    assert result == {"number": 1, "comments": []}
+    commands = _state(state)["commands"]
+    assert not any("--paginate" in command for command in commands)
 
 
 def test_unknown_flags_and_list_stay_on_gh(rest_gh):
