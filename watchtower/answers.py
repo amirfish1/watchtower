@@ -30,6 +30,7 @@ from . import queue as q
 ROUTE_LEASE_S = 60.0
 MAX_DELIVERY_ATTEMPTS = 3
 ANSWER_QUEUE_TTL_S = 30 * 60.0
+LEGACY_INACTIVITY_ANSWER = "client went quiet; push and close"
 
 
 def affinity_s() -> float:
@@ -133,9 +134,14 @@ def worker_alive(worker_id: str) -> bool:
 # ---------------------------------------------------------------- prompts
 def _carried_text(pa: Dict[str, Any], item: Dict[str, Any]) -> str:
     rows = list(pa.get("carried") or []) + list(item.get("carried_answers") or [])
-    return "".join(
-        f"\nEarlier answer (superseded by your new question): {r.get('answer', '')} "
-        f"(to: {r.get('question', '')})" for r in rows)
+    lines = []
+    for row in rows:
+        question, answer = row.get("question", ""), row.get("answer", "")
+        if answer == LEGACY_INACTIVITY_ANSWER:
+            lines.append(f"\nEarlier automated intake inactivity timer (question: {question})")
+        else:
+            lines.append(f"\nEarlier answer (superseded by your new question): {answer} (to: {question})")
+    return "".join(lines)
 
 
 def ownership_check(ref: str, worker_id: str) -> str:
@@ -184,6 +190,25 @@ def answer_sender(by_kind: Any) -> str:
     return "A human"
 
 
+def client_tid_prompt(ref: str, text: str) -> str:
+    # Older intake versions submitted silence as --tid using the same sender
+    # metadata as a real client reply. Recognize the exact legacy payload.
+    if text == LEGACY_INACTIVITY_ANSWER:
+        return (
+            f"The automated intake inactivity timer fired for {ref}. "
+            "The client question is still outstanding. Restore the awaiting-client "
+            "wait for the same external contact without sending a notification."
+        )
+    return (
+        f"The client answered on ticket {ref} and indicated the conversation was done "
+        f"(Topic-Is-Done): {text}. Push verified work as appropriate and close only after "
+        f"you verify the ticket's acceptance criteria. Use `wt close {ref} --worker "
+        '<your-id> --summary "..." --commit <SHA>` (or `--no-code`). '
+        "If the client still needs to answer an open question, restore the awaiting-client "
+        "wait for the same external contact."
+    )
+
+
 def _answer_prompt(item: Dict[str, Any], pa: Dict[str, Any]) -> str:
     ref, gen, text = item["ref"], pa.get("gen"), pa.get("answer", "")
     if pa.get("auto_decision"):
@@ -197,10 +222,7 @@ def _answer_prompt(item: Dict[str, Any], pa: Dict[str, Any]) -> str:
                 f"implementation now.{comment} Implement, verify, and close with `wt close "
                 f"{ref} --worker <your-id> --summary \"...\" --commit <SHA>` (or `--no-code`).")
     if kind == "awaiting-client" and pa.get("tid"):
-        return (tag + f"The client answered on ticket {ref} and this is the end of the topic "
-                f"(Topic-Is-Done): {text}. Push anything still local, then close with "
-                f"`wt close {ref} --worker <your-id> --summary \"...\" --commit <SHA>` "
-                f"(or `--no-code`).{_carried_text(pa, item)}")
+        return tag + client_tid_prompt(ref, text) + _carried_text(pa, item)
     if kind == "awaiting-client":
         return (tag + f"The client replied on ticket {ref}: {text}. Do this turn, then park "
                 f"again with `wt block {ref} --worker <your-id> --kind awaiting-client` "
@@ -226,6 +248,10 @@ def claim_brief(item: Dict[str, Any], worker_id: str = "", session_id: str = "")
     pa = item.get("pending_answer")
     if not pa or pa.get("state") != "delivered":
         return ""
+    if (item.get("block_kind") == "awaiting-client" and pa.get("tid")
+            and pa.get("answer") == LEGACY_INACTIVITY_ANSWER):
+        return f"Prior worker asked: {pa.get('question', '')}\n" + client_tid_prompt(
+            item["ref"], pa["answer"])
     owner = ((worker_id and worker_id == pa.get("prior_worker_id"))
              or (session_id and session_id == pa.get("prior_session_id")))
     extra = _carried_text(pa, item)

@@ -6,9 +6,8 @@ Three variants:
 2. awaiting-client, ordinary continuation -- "do this turn, then park
    again with wt block --kind awaiting-client unless the topic is
    finished."
-3. awaiting-client, TID-flavored answer (--tid flag) -- "push anything
-   local, close with the last SHA (or --no-code), append your learnings
-   line, message the client only if you actually pushed something."
+3. awaiting-client, TID-flavored answer (--tid flag) requires verification
+   before closing.
 """
 from __future__ import annotations
 
@@ -103,10 +102,7 @@ def test_awaiting_client_ordinary_answer_says_park_again(wt, tmp_path, monkeypat
     assert "finish the ticket, and close it" not in captured["prompt"]
 
 
-def test_awaiting_client_tid_answer_says_push_and_close(wt, tmp_path, monkeypatch):
-    """block_kind=awaiting-client with --tid: the client said the topic is
-    done -- prompt must say push local work, close with last SHA (or
-    --no-code), append learnings, message only if something pushed."""
+def test_awaiting_client_tid_delivery_requires_verified_completion(wt, tmp_path, monkeypatch):
     cli, q, workers = wt
     claimed, worker_id = _make_blocked_ticket(q, workers, tmp_path, kind="awaiting-client")
 
@@ -118,13 +114,10 @@ def test_awaiting_client_tid_answer_says_push_and_close(wt, tmp_path, monkeypatc
     from watchtower import answer_dispatch
     answer_dispatch.reconcile()
     prompt = captured["prompt"]
-    assert "done with this topic" in prompt or "topic is done" in prompt.lower()
-    assert "push" in prompt.lower()
+    assert "The client answered" in prompt
+    assert "close only after you verify" in prompt
     assert "--no-code" in prompt
-    assert "learnings" in prompt.lower()
-    assert "only if" in prompt.lower()
-    # Must not tell it to just park again -- the topic is over.
-    assert "park again" not in prompt
+    assert "same external contact" in prompt
 
 
 def test_tid_flag_without_awaiting_client_kind_falls_back_to_default(wt, tmp_path, monkeypatch):
@@ -143,3 +136,33 @@ def test_tid_flag_without_awaiting_client_kind_falls_back_to_default(wt, tmp_pat
     from watchtower import answer_dispatch
     answer_dispatch.reconcile()
     assert "Apply it, finish the ticket, and close it" in captured["prompt"]
+
+
+def test_legacy_inactivity_answer_is_labeled_in_resume_and_handoff():
+    from watchtower import answers
+
+    item = {"ref": "BE-103", "block_kind": "awaiting-client"}
+    answer = {
+        "gen": 1, "state": "delivered", "by_kind": "human", "tid": True,
+        "answer": "client went quiet; push and close",
+        "question": "Which dates should stay closed?",
+    }
+
+    genuine_reply = {
+        "gen": 2, "answer": "Keep both dates closed", "carried": [answer],
+    }
+    for prompt in (
+        answers.answer_prompt(item, answer),
+        answers.claim_brief({**item, "pending_answer": answer}),
+    ):
+        assert "automated intake inactivity timer" in prompt
+        assert "awaiting-client" in prompt
+        assert "same external contact" in prompt
+        assert "push and close" not in prompt
+        assert "Human answered" not in prompt
+        assert "The client answered" not in prompt
+
+    next_prompt = answers.answer_prompt(item, genuine_reply)
+    assert "Keep both dates closed" in next_prompt
+    assert "Earlier automated intake inactivity timer" in next_prompt
+    assert "push and close" not in next_prompt

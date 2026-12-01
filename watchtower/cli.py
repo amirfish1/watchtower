@@ -4081,18 +4081,11 @@ def _deliver_answer(args: argparse.Namespace, item: dict, by_kind: str) -> int:
               f"next claim)")
         return 0
     block_kind = str(item.get("block_kind") or "")
+    answer_text = args.text
     if block_kind == "awaiting-client" and getattr(args, "tid", False):
-        prompt = (
-            f"The client answered on ticket {_display_ref(item)} and this is the "
-            f"end of the topic (Topic-Is-Done): {args.text}. The client is "
-            f"done with this topic. Push anything still local, then close "
-            f"with `wt close {_display_ref(item)} --worker <your-id> --summary "
-            f'"..." --commit <SHA>` (or `--no-code` if nothing changed). '
-            f"Append your learnings line to ~/.watchtower/learnings/"
-            f"<your-queue>.pending.md if this turn earned one. Message the "
-            f"client only if you "
-            f"actually pushed something."
-        )
+        prompt = answers.client_tid_prompt(_display_ref(item), args.text)
+        if args.text == answers.LEGACY_INACTIVITY_ANSWER:
+            answer_text = prompt
     elif block_kind == "awaiting-client":
         prompt = (
             f"The client replied on ticket {_display_ref(item)}: {args.text}. Do "
@@ -4119,7 +4112,7 @@ def _deliver_answer(args: argparse.Namespace, item: dict, by_kind: str) -> int:
             f"open question."
         )
     return _deliver_to_blocked_session(
-        item, args.text,
+        item, answer_text,
         prompt, args.engine, args.worker,
     )
 
