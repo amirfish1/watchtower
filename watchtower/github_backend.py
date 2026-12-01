@@ -1071,8 +1071,11 @@ def _gh_hosts_file() -> Path:
 # `@me` is gh shorthand; REST needs the login (looked up once per process).
 _REST_ME_LOGIN: Dict[str, str] = {}
 _REST_ISSUE_VERBS = frozenset({"view", "edit", "close", "reopen", "comment", "create"})
+# GitHub may append request/support details before gh's HTTP status.
 _REST_PRIMARY_LIMIT_RE = re.compile(
-    r"(?:gh: )?API rate limit exceeded(?: for user ID [0-9]+)?\.? \(HTTP (?:403|429)\)",
+    r"(?:gh: )?API rate limit exceeded(?: for user ID [0-9]+)?\.?"
+    r"(?: If you reach out to GitHub Support for help, please include the request ID\b[^\r\n]*)?"
+    r" \(HTTP (?:403|429)\)",
     re.IGNORECASE,
 )
 

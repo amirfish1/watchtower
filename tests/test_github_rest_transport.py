@@ -35,6 +35,13 @@ path = [a for a in args[1:] if a.startswith("repos/") or a == "user"][0]
 payload = json.loads(sys.stdin.read() or "{}") if "--input" in args else {}
 if limit := os.environ.get("FAKE_GH_RATELIMIT"):
     error = "You have exceeded a secondary rate limit." if limit == "secondary" else "API rate limit exceeded for user ID 1."
+    if limit == "verbose":
+        error += (
+            " If you reach out to GitHub Support for help, please include the request ID"
+            " DC1C:1EBA6E:1D8C6C:2E4B8C:6B0E2F80 and timestamp 2026-12-01 02:22:56 UTC."
+            " For more on scraping GitHub and how it may affect your rights, please review"
+            " our Terms of Service (https://docs.github.com/en/site-policy/github-terms/github-terms-of-service)"
+        )
     save(); print(f"gh: {error} (HTTP 403)", file=sys.stderr); sys.exit(1)
 if path == "user":
     save(); print(json.dumps({"login": "me-login"})); sys.exit(0)
@@ -154,9 +161,10 @@ def test_rest_rate_limit_is_recorded_like_graphql(rest_gh, monkeypatch):
     assert recorded and "rate limit" in recorded[0]
 
 
-def test_issue_view_falls_back_only_on_primary_rest_exhaustion(rest_gh, monkeypatch):
+@pytest.mark.parametrize("primary_error", ["1", "verbose"])
+def test_issue_view_falls_back_only_on_primary_rest_exhaustion(rest_gh, monkeypatch, primary_error):
     b, state = rest_gh
-    monkeypatch.setenv("FAKE_GH_RATELIMIT", "1")
+    monkeypatch.setenv("FAKE_GH_RATELIMIT", primary_error)
     monkeypatch.setenv("FAKE_GH_GRAPHQL_VIEW", "1")
     recorded = []
     monkeypatch.setattr(github_backend, "_record_gh_rate_limited", recorded.append)
@@ -169,7 +177,7 @@ def test_issue_view_falls_back_only_on_primary_rest_exhaustion(rest_gh, monkeypa
     monkeypatch.setenv("FAKE_GH_RATELIMIT", "secondary")
     with pytest.raises(github_backend.GitHubBackendError, match="secondary rate limit"):
         b._run(view)
-    monkeypatch.setenv("FAKE_GH_RATELIMIT", "1")
+    monkeypatch.setenv("FAKE_GH_RATELIMIT", primary_error)
     with pytest.raises(github_backend.GitHubBackendError, match="API rate limit"):
         b._run(["issue", "close", "1", "--repo", "o/r"])
     assert sum(c[:2] == ["issue", "view"] for c in _state(state)["commands"]) == 1
