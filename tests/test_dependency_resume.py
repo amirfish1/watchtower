@@ -62,6 +62,22 @@ def test_dependency_close_answers_and_routes(quiet):
     assert ans and ans[-1]["by"]["kind"] == "system"
 
 
+def test_dependency_wait_follows_replacement_without_answering_owner_wait(quiet):
+    wt = quiet
+    dependent, old = _waiting(wt)
+    separate, _ = _waiting(wt, wait_on="owner")
+    wt.q.update(separate, blocked_by=[old])
+    new = wt.q.enqueue(project="PK", note="replacement")["ref"]
+    wt.q.close(old, resolution={"summary": "Superseded", "superseded_by": new})
+    assert wt.answers.resume_dependency_waits() == []
+    assert wt.q.get(dependent)["needs_input"]
+    _close(wt, new)
+    assert wt.answers.resume_dependency_waits() == [f"{dependent}:{new}"]
+    assert f"dependency {new} closed" in wt.q.get(dependent)["pending_answer"]["answer"]
+    assert wt.q.get(separate)["needs_input"]
+    assert wt.answers.resume_dependency_waits() == []
+
+
 def test_second_tick_is_noop(quiet):
     wt = quiet
     a, dep = _waiting(wt)

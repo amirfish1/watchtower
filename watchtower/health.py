@@ -96,6 +96,9 @@ def _claimable_since(it: Dict[str, Any], by_ref: Dict[str, Dict[str, Any]],
             stamps.append(_fmt_iso(q._iso_ts(until)))
     for b in it.get("blocked_by") or []:
         stamps.append((by_ref.get(str(b)) or {}).get("closed_at"))
+        if q._replacement(by_ref.get(str(b)) or {}):
+            _, replacement = q._effective_blocker(str(b), by_ref)
+            stamps.append(replacement.get("closed_at"))
     for h in it.get("history") or []:
         if (isinstance(h, dict) and isinstance(h.get("at"), str)
                 and h.get("event") not in _NOT_READINESS_EVENTS):

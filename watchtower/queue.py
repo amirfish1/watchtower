@@ -82,6 +82,7 @@ from __future__ import annotations
 
 from .refs import canonical_ref, display_ref, slug_of, ticket_slug
 from .dependencies import local_snapshot as _dependency_snapshot
+from .dependencies import replacement as _replacement, supersession_ref as _supersession_ref
 
 import copy
 import json
@@ -2584,9 +2585,19 @@ def _window_from_index(db: Path, proj: str, spec: "WindowSpec", offset: int, lim
 def items_by_refs(refs: List[str]) -> Dict[str, Dict[str, Any]]:
     """Resolve only named dependencies from local stores and GitHub mirrors."""
     wanted = {canonical_ref(r) for r in refs if r}
+    out: Dict[str, Dict[str, Any]] = {}
+    while wanted:
+        found = _items_by_refs_once(wanted)
+        out.update(found)
+        wanted = {redirect for item in found.values() if (redirect := _replacement(item))}
+        wanted.difference_update(out)
+    return out
+
+
+def _items_by_refs_once(wanted: set[str]) -> Dict[str, Dict[str, Any]]:
     qualified = {ref for ref in wanted if "/" in ref}
     from .dependencies import resolve
-    out = resolve([], qualified, fresh=False) if qualified else {}
+    out = {ref: item for ref, item in resolve([], qualified, fresh=False).items() if ref in qualified}
     by_project = {}
     for ref in wanted - qualified:
         by_project.setdefault(_project_from_ident(ref), []).append(ref)
@@ -3061,6 +3072,19 @@ def _blocker_state(blocker: Dict[str, Any], *, require_closed: bool = False) -> 
     return "satisfied"
 
 
+def _effective_blocker(ref: str, by_ref: Dict[str, Dict[str, Any]]) -> Tuple[str, Dict[str, Any]]:
+    """Follow closed supersessions; a missing target or cycle stays waiting."""
+    seen = set()
+    while ref not in seen:
+        seen.add(ref)
+        item = by_ref.get(ref) or {}
+        redirect = _replacement(item)
+        if not redirect or _blocker_state(item) == "stuck":
+            return ref, item
+        ref = redirect
+    return ref, {}
+
+
 def blocker_verdict(
     it: Dict[str, Any], by_ref: Dict[str, Dict[str, Any]]
 ) -> Tuple[str, str]:
@@ -3076,9 +3100,9 @@ def blocker_verdict(
     if it.get("duplicate_of") and it.get("status") != "closed":
         waiting = str(it["duplicate_of"])
     require_closed = it.get("blocked_by_until_closed") or []
-    for ref in it.get("blocked_by") or []:
-        blocker = by_ref.get(str(ref))
-        state = _blocker_state(blocker or {}, require_closed=ref in require_closed)
+    for edge in it.get("blocked_by") or []:
+        ref, blocker = _effective_blocker(str(edge), by_ref)
+        state = _blocker_state(blocker, require_closed=edge in require_closed)
         if state == "stuck":
             if str(ref) in (it.get("blocker_escalated") or []) and not it.get("needs_input"):
                 continue
@@ -3100,9 +3124,9 @@ def waiting_on(it: Dict[str, Any], by_ref: Dict[str, Dict[str, Any]]) -> List[st
         return []
     out: List[str] = [str(it["duplicate_of"])] if it.get("duplicate_of") else []
     require_closed = it.get("blocked_by_until_closed") or []
-    for ref in it.get("blocked_by") or []:
-        blocker = by_ref.get(str(ref))
-        state = _blocker_state(blocker or {}, require_closed=ref in require_closed)
+    for edge in it.get("blocked_by") or []:
+        ref, blocker = _effective_blocker(str(edge), by_ref)
+        state = _blocker_state(blocker, require_closed=edge in require_closed)
         if state == "satisfied":
             continue
         if (
@@ -3111,7 +3135,8 @@ def waiting_on(it: Dict[str, Any], by_ref: Dict[str, Dict[str, Any]]) -> List[st
             and not it.get("needs_input")
         ):
             continue
-        out.append(str(ref))
+        if ref not in out:
+            out.append(ref)
     return out
 
 
@@ -3197,6 +3222,8 @@ def _validate_blocked_by(
             if cur not in by_ref:
                 raise ValueError(f"blocker {cur} does not exist in the dependency snapshot; retry")
             stack.extend(str(x) for x in (by_ref[cur].get("blocked_by") or []))
+            if redirect := _replacement(by_ref[cur], pending=True):
+                stack.append(redirect)
     return out
 
 
@@ -3954,6 +3981,7 @@ def _normalize_resolution(resolution: Any) -> Optional[Dict[str, Any]]:
         ("engine", 32),
         ("transcript_path", 1024),
         ("machine", 16),
+        ("superseded_by", 256),
     ):
         val = _clip(resolution.get(field, ""), max_len)
         if val:
@@ -4155,6 +4183,8 @@ def update_status(
             if not quiet:
                 _log(verb, detail, queue=item.get('project', ''))
         return item
+    replacement = _supersession_ref(resolution) if status == "closed" else ""
+    dependencies = _dependency_snapshot(refs=[replacement], transitive=True) if replacement else []
     real_sid = _coerce_session_uuid(session_uuid) or _coerce_session_uuid(session_id)
     with _FileLock(_lock_path()) as status_lock:
         if conditional is not None:
@@ -4192,6 +4222,10 @@ def update_status(
                     _group_claim_check_unlocked(data["items"], it)
                 if it.get("duplicate_of"):
                     raise ValueError(f"{it.get('ref', ident)} follows duplicate original {it['duplicate_of']}; clear the link before changing status")
+                if replacement:
+                    if group_role(it):
+                        raise ValueError(f"{it['ref']} is a plan-group member; detach it before superseding it")
+                    replacement, = _validate_blocked_by(data["items"] + dependencies, it["ref"], [replacement])
                 _group_child_change_unlocked(data["items"], it, status, group_force)
                 if status in ("open", "closed"):
                     it.pop("release_wait", None)
@@ -4241,6 +4275,10 @@ def update_status(
                     # Record HOW it was fixed — the trust-layer signal. Optional:
                     # absent resolution leaves the item without the key.
                     norm = _normalize_resolution(resolution)
+                    if replacement:
+                        norm["superseded_by"] = replacement
+                    elif isinstance(it.get("resolution"), dict):
+                        it["resolution"].pop("superseded_by", None)
                     close_machine = it.get("closed_machine") or machine_tag()
                     close_sid = real_sid or it.get("claimed_session_id") or ""
                     if norm is not None:
@@ -5802,6 +5840,7 @@ def _duplicate_proven(original: Dict[str, Any], required: List[str]) -> bool:
         return results.get(g, {}).get("passed")
 
     return bool(original.get("status") == "closed" and not original.get("gate_pending")
+                and not _replacement(original)
                 and original.get("history_resolved") is not False
                 and all(proven(g) for g in required))
 
@@ -6029,6 +6068,10 @@ def _github_gated_close(ident: Any, session_id: str, session_uuid: str, resoluti
     if not gates:
         return None, []
     norm = _normalize_resolution(resolution) or {}
+    if replacement := _supersession_ref(resolution):
+        backend = _github_backend_for_project(current["project"])
+        norm["superseded_by"] = backend.validate_supersession(current["ref"], replacement)
+        resolution = norm
     results, stages = evaluate_gates(current, str(norm.get("commit") or ""))
     failed = [r for r in results if not r["passed"]]
     if failed:
@@ -6078,6 +6121,7 @@ def close(
     ``expect_owner``). Callers that close by ref without asserting ownership
     (e.g. dedup-close) pass no ``session_id`` and are unaffected. ``force=True``
     bypasses the guard for a human deliberately force-closing someone's ticket."""
+    replacement = _supersession_ref(resolution)
     cur = get(ident)
     if isinstance(resolution, dict) and resolution.get("watches"):
         from . import watches
@@ -6085,7 +6129,10 @@ def close(
             [w["name"] for w in resolution["watches"]], (cur or {}).get("ref", str(ident))))
     if cur is not None and cur.get("duplicate_of"):
         raise ValueError(f"{cur.get('ref', ident)} follows duplicate original {cur['duplicate_of']}; clear the link before independent work")
-    if _github_backend_for_project(_project_from_ident(ident)) is None:
+    backend = _github_backend_for_project(_project_from_ident(ident))
+    if backend is None:
+        if cur is not None and replacement and group_role(cur):
+            raise ValueError(f"{cur['ref']} belongs to a plan group; settle its membership before superseding it")
         if cur is not None and group_role(cur) == "parent":
             raise ValueError(f"{cur.get('ref', ident)} is a group parent: it closes through its "
                              f"integration once every member is closed (`wt group show "
@@ -6113,13 +6160,17 @@ def close(
                 )
     hold_review, extras = "", None
     gh_results: List[Dict[str, Any]] = []
-    if _github_backend_for_project(_project_from_ident(ident)) is not None:
+    if backend is not None:
         gh, gh_results = _github_gated_close(ident, session_id, session_uuid, resolution, force)
         if gh is not None:
             return gh
     elif not force:
         current = get(ident)
         if current is not None and current.get("status") != "closed" and effective_gates(current):
+            if replacement:
+                data = _load_unlocked(readonly=True)
+                dependencies = _dependency_snapshot(refs=[replacement], transitive=True)
+                _validate_blocked_by(data["items"] + dependencies, current["ref"], [replacement])
             norm = _normalize_resolution(resolution) or {}
             results, stages = evaluate_gates(current, str(norm.get("commit") or ""))
             failed = [r for r in results if not r["passed"]]

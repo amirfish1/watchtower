@@ -92,6 +92,9 @@ def _dep_lookup(item: Dict[str, Any], w: Dict[str, Any],
                     "lives_on": str(w.get("ref_host") or answers._wait_host(item, w))}
     except Exception:  # noqa: BLE001 - classification must not fail the view
         pass
+    if q._replacement(dep):
+        evidence = {**by_ref, **q.items_by_refs([ref])}
+        ref, dep = q._effective_blocker(ref, evidence)
     return {"ref": ref, "state": q._blocker_state(dep), "item": dep}
 
 

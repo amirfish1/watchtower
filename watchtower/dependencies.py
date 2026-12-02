@@ -10,6 +10,39 @@ import time
 from .refs import canonical_ref
 
 
+def supersession_ref(resolution):
+    """A close that declares supersession must identify the replacement."""
+    fields = resolution if isinstance(resolution, dict) else {"summary": resolution}
+    ref = canonical_ref(fields.get("superseded_by"))
+    if "superseded_by" in fields:
+        from . import queue as q
+
+        host, sep, bare = ref.rpartition("/")
+        if (not q._project_from_ident(bare)
+                or (sep and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", host))):
+            raise ValueError("--superseded-by requires a replacement ticket ref")
+        return ref
+    summary = str(fields.get("summary") or "").strip()
+    declaration = re.search(
+        r"(?:^|[.!?]\s+|\n)\s*(?:partial:\s*)?"
+        r"(?:clos(?:e[ds]?|ing)(?:\s+(?:a|this|the)\s+ticket)?\s+as\s+superseded\b"
+        r"|superseded\b(?=\s+by\b|\s*[.:—–-]|\s*$))",
+        summary, re.I,
+    )
+    if declaration:
+        raise ValueError("closing as superseded requires --superseded-by REF")
+    return ""
+
+
+def replacement(item, *, pending=False):
+    """Return a stored redirect, including proposed redirects for cycle checks."""
+    statuses = ("closed", "in_review") if pending else ("closed",)
+    if item.get("status") not in statuses:
+        return ""
+    resolution = (item.get("review_hold") or {}).get("resolution") or item.get("resolution")
+    return str(resolution.get("superseded_by") or "") if isinstance(resolution, dict) else ""
+
+
 def local_host():
     return socket.gethostname().partition(".")[0].lower()
 
@@ -31,15 +64,19 @@ def local_evidence(ref, item=None):
         item = q.get(bare)
     if not item:
         return None
-    edges = []
-    for dependency in item.get("blocked_by") or []:
+
+    def qualified(dependency):
         project = q._project_from_ident(dependency)
-        edges.append(f"{host}/{dependency}" if project and config.backend(project) == "file"
-                     else dependency)
+        return f"{host}/{dependency}" if project and config.backend(project) == "file" else dependency
+
+    edges = [qualified(dependency) for dependency in item.get("blocked_by") or []]
     declined = bool(item.get("product_nack"))
     unresolved = q._blocker_state(item) == "stuck" and not declined
+    resolution = {"unresolved": ["unresolved on owning host"]} if unresolved else {}
+    if redirect := replacement(item, pending=True):
+        resolution["superseded_by"] = qualified(redirect)
     return {"ref": ref, "project": item["project"], "status": item["status"],
-            "resolution": {"unresolved": ["unresolved on owning host"]} if unresolved else None,
+            "resolution": resolution or None, "closed_at": item.get("closed_at"),
             "product_nack": declined, "blocked_by": edges}
 
 
@@ -122,6 +159,8 @@ def resolve(items, refs, *, project="", fresh=True, transitive=False):
             by_ref.pop(ref, None)
             if item is not None:
                 by_ref[ref] = item
+                if redirect := replacement(item, pending=transitive):
+                    pending.append(redirect)
                 if transitive:
                     pending.extend(item["blocked_by"])
             continue
@@ -135,9 +174,12 @@ def resolve(items, refs, *, project="", fresh=True, transitive=False):
                     by_ref.pop(ref, None)
                     if item is not None:
                         by_ref[ref] = item
-                elif owner not in loaded:
-                    by_ref.update(q._refs_index(backend.list_items(fresh=False)))
-                    loaded.add(owner)
+                else:
+                    if owner not in loaded:
+                        by_ref.update(q._refs_index(backend.list_items(fresh=False)))
+                        loaded.add(owner)
+                    if ref not in by_ref and (item := backend.cached_dependency(ref)):
+                        by_ref[ref] = item
             elif ref not in by_ref:
                 item = q.get(ref)
                 if item is not None:
@@ -150,8 +192,11 @@ def resolve(items, refs, *, project="", fresh=True, transitive=False):
                 raise
             by_ref.pop(ref, None)
         item = by_ref.get(ref)
-        if item is not None and transitive:
-            pending.extend(item.get("blocked_by") or [])
+        if item is not None:
+            if redirect := replacement(item, pending=transitive):
+                pending.append(redirect)
+            if transitive:
+                pending.extend(item.get("blocked_by") or [])
     return by_ref
 
 

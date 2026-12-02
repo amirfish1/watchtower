@@ -562,9 +562,15 @@ def resume_dependency_waits(items: Optional[List[Dict[str, Any]]] = None) -> Lis
             w = q.current_wait(it)
             if not w or w.get("on") != "dependency":
                 continue
-            dep_ref = str(w.get("ref") or "").strip().upper()
+            dep_ref = q.canonical_ref(w.get("ref"))
             dep = by_ref.get(dep_ref)
-            if dep is None or _foreign_local_ref(it, dep, w) or q._blocker_state(dep) != "satisfied":
+            if dep is None or _foreign_local_ref(it, dep, w):
+                continue
+            if q._replacement(dep):
+                from .dependencies import resolve
+
+                dep_ref, dep = q._effective_blocker(dep_ref, resolve(list(by_ref.values()), [dep_ref]))
+            if q._blocker_state(dep) != "satisfied":
                 continue
             ref = str(it.get("ref") or "")
             from . import cli as _cli

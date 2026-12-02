@@ -25,6 +25,22 @@ stuck-blocker escalation fetches its evidence before locking too. Scoped health
 and ordinary CLI listings resolve named parents without listing all queues;
 windowed listings retain their existing bounded mirror lookup.
 
+## Closing as superseded
+
+Use `wt close OLD --superseded-by REPLACEMENT --no-code --summary "…"` when
+another ticket takes over the work. Use `--commit SHA` when closing includes a
+code change. The replacement must exist and the resulting graph must be
+acyclic. The old ticket still goes through its configured close gates.
+
+Once the old ticket is closed, its dependency edges resolve through the
+replacement, including across backends. This keeps the redirect in one
+durable record and covers dependents filed before or after the close.
+`--after-close` still requires successful closure, and ordinary `--after`
+still accepts an integrated fix awaiting release. Other prerequisites and
+human waits retain their own requirements. A missing or unavailable
+replacement keeps the dependent waiting. Reopening the old ticket pauses
+the redirect, and a later ordinary close uses the old ticket's own result.
+
 ## Local tickets owned by another host
 
 Use `hostname/QUEUE-N` in `--after` or `--after-close` to target an owning

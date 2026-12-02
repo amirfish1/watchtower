@@ -65,6 +65,111 @@ def test_local_dependency_waits_then_wakes(mixed, edit):
     assert q.claim_next("downstream", project="LOCAL")["ref"] == ref
 
 
+def test_supersession_keeps_cross_backend_and_release_gates(mixed):
+    from watchtower.dependencies import local_host, resolve
+
+    q, _ = mixed
+    original = parent(q)
+    replacement = child(q)
+    strict = child(q, blocked_by_until_closed=[original])
+    ordinary = parent(q)
+    q.update(ordinary, blocked_by=[original])
+    q.update(original, gates=["review"])
+    held = q.close(original, resolution={
+        "summary": "Closed as superseded", "no_code": True, "superseded_by": replacement,
+    })
+    assert held["status"] == "in_review"
+    by_ref = resolve([], [original])
+    assert q.waiting_on(q.get(strict), by_ref) == [original]
+    q.accept(original)
+    qualified = f"{local_host()}/{replacement}"
+    assert q.get(original)["resolution"]["superseded_by"] == qualified
+    assert q.waiting_on(q.get(strict), q.items_by_refs([original])) == [qualified]
+    for ref in (strict, ordinary):
+        with pytest.raises(ValueError, match="waiting"):
+            q.claim_by_ref(ref, "downstream")
+
+    q.update_status(replacement, "awaiting_release")
+    assert q.claim_by_ref(ordinary, "ordinary")["ref"] == ordinary
+    with pytest.raises(ValueError, match="waiting"):
+        q.claim_by_ref(strict, "strict")
+    q.close(replacement, resolution="Verified release")
+    assert q.waiting_on(q.get(strict), resolve([], [original])) == []
+    assert q.claim_by_ref(strict, "strict")["ref"] == strict
+
+
+def test_supersession_validates_cycles_and_follows_a_chain(mixed):
+    from watchtower.dependencies import resolve
+
+    q, _ = mixed
+    original = child(q)
+    dependent = parent(q)
+    q.update(dependent, blocked_by=[original])
+    with pytest.raises(ValueError, match="cycle"):
+        q.close(original, resolution={"summary": "Superseded", "superseded_by": dependent})
+    assert q.get(original)["status"] == "open"
+    middle = parent(q)
+    final = child(q)
+    q.close(original, resolution={"summary": "Superseded", "superseded_by": middle})
+    with pytest.raises(ValueError, match="cycle"):
+        q.close(middle, resolution={"summary": "Superseded", "superseded_by": original})
+    with pytest.raises(ValueError, match="cycle"):
+        q.update(middle, blocked_by=[dependent])
+    q.close(middle, resolution={"summary": "Superseded", "superseded_by": final})
+    q.close(final, resolution="Work complete")
+    assert q.waiting_on(q.get(dependent), resolve([], [original])) == []
+    assert q.claim_by_ref(dependent, "downstream")["ref"] == dependent
+
+    q.reopen(original)
+    assert q.waiting_on(q.get(dependent), resolve([], [original])) == [original]
+    q.close(original, resolution=None)
+    assert not q.get(original).get("resolution", {}).get("superseded_by")
+
+
+def test_superseded_cli_requires_an_existing_replacement(mixed, capsys):
+    from watchtower.cli import main
+
+    q, _ = mixed
+    original = child(q)
+    replacement = child(q)
+    args = ["close", original, "--no-code", "--summary",
+            "Q1 superseded by Q2. Closed as superseded; Q2 is open."]
+    assert main(args) == 1
+    assert "requires --superseded-by REF" in capsys.readouterr().err
+    assert main([*args, "--superseded-by", "LOCAL-9999"]) == 1
+    assert "does not exist" in capsys.readouterr().err
+    assert main([*args, "--superseded-by", original]) == 1
+    assert "itself" in capsys.readouterr().err
+    assert q.get(original)["status"] == "open"
+    assert main([*args, "--superseded-by", f"{replacement}:old-name"]) == 0
+    assert q.get(original)["resolution"]["superseded_by"] == replacement
+    assert main(["close", replacement, "--no-code", "--summary", "Replacement accepted",
+                 "--superseded-by", ""]) == 1
+    assert main(["close", replacement, "--no-code", "--summary",
+                 "The original was closed as superseded. The replacement is complete."]) == 0
+
+
+def test_advisory_depth_follows_supersession_outside_recent_issue_view(mixed, monkeypatch):
+    import json
+    from watchtower import github_backend
+
+    q, state = mixed
+    old = parent(q)
+    replacement = child(q)
+    child(q, blocked_by=[old])
+    q.close(old, resolution={"summary": "Superseded", "superseded_by": replacement})
+    q.close(replacement, resolution="Replacement accepted")
+
+    # The persisted snapshot can retain issues filtered out of list_items.
+    issue, = json.loads(state.read_text())["issues"]
+    issue["closedAt"] = "2020-01-01T00:00:00Z"
+    backend_type = type(q._github_backend_for_project("REMOTE"))
+    monkeypatch.setattr(backend_type, "list_items", lambda *_a, **_kw: [])
+    monkeypatch.setattr(github_backend, "_read_persisted_list_cache",
+                        lambda: {"test-owner/test-repo:closed": {"data": [issue]}})
+    assert q.count_claimable(project="LOCAL") == 1
+
+
 @pytest.mark.parametrize("kind", ["unresolved", "product_nack"])
 def test_local_remote_stuck_parent_never_wakes(mixed, kind, monkeypatch):
     q, state = mixed
@@ -303,6 +408,30 @@ os.execv(sys.executable, [sys.executable, "-c",
                        env={**os.environ, **paths}, check=True, timeout=10)
 
     return q, peer, run
+
+
+def test_qualified_supersession_uses_replacement_on_the_owning_host(owning_host):
+    from watchtower.dependencies import resolve
+
+    q, peer, run = owning_host
+    original = "build-mac/OPS-1"
+    replacement = "build-mac/OPS-2"
+    run('q.enqueue(project="OPS", note="old")\n'
+        'q.enqueue(project="OPS", note="replacement")\n'
+        'q.close("OPS-1", resolution={"summary": "Superseded", "superseded_by": "OPS-2"})')
+    ref = child(q, blocked_by=[original])
+    for _ in range(2):
+        impostor = q.enqueue(project="OPS", note="other host")["ref"]
+        q.close(impostor, resolution="Unrelated work complete")
+    assert q.waiting_on(q.get(ref), resolve([], [original])) == [replacement]
+    with pytest.raises(ValueError, match="waiting"):
+        q.claim_by_ref(ref, "local")
+    run('q.close("OPS-2", resolution="Replacement verified")')
+    (peer / "offline").touch()
+    with pytest.raises(ValueError, match="waiting"):
+        q.claim_by_ref(ref, "local")
+    (peer / "offline").unlink()
+    assert q.claim_by_ref(ref, "local")["ref"] == ref
 
 
 def test_qualified_parent_attachment_and_claim_use_the_owning_store(owning_host):

@@ -871,8 +871,11 @@ def cmd_find(args: argparse.Namespace) -> int:
         print(f"  blocked_by: {', '.join(item['blocked_by'])}")
     if item.get("blocked_by_until_closed"):
         print(f"  blocked_by_until_closed: {', '.join(item['blocked_by_until_closed'])}")
+    if item.get("blocked_by"):
         try:
-            note = _waiting_note(item, q._refs_index(q.list_items()))
+            from .dependencies import resolve
+
+            note = _waiting_note(item, resolve([], item["blocked_by"]))
         except Exception:
             note = ""
         if note:
@@ -893,6 +896,8 @@ def cmd_find(args: argparse.Namespace) -> int:
     res = item.get("resolution") if item.get("status") == "closed" else None
     if res and res.get("summary"):
         print(f"  resolution: {res['summary']}")
+    if res and res.get("superseded_by"):
+        print(f"  superseded by {res['superseded_by']}")
     asmt = item.get("assessment") or {}
     if asmt:
         print(f"  assessment: {asmt.get('status')} (attempt {asmt.get('attempt', 0)})"
@@ -2348,6 +2353,8 @@ def _resolution_from_args(
         res["commit"] = args.commit
     if getattr(args, "no_code", False):
         res["no_code"] = True
+    if getattr(args, "superseded_by", None) is not None:
+        res["superseded_by"] = args.superseded_by
     if not any(res.values()):
         return None
     if engine:
@@ -2728,6 +2735,8 @@ def cmd_close(args: argparse.Namespace) -> int:
         related.feedback(args.ref, worker, args.related_feedback)
     res = item.get("resolution") or {}
     summary = res.get("summary", "")
+    if res.get("superseded_by"):
+        summary = f"{summary}\n  Superseded by {res['superseded_by']}"
     if item.get("status") == "in_review":
         pending = str(item.get("gate_pending") or "review")
         print(f"IN REVIEW: {_display_ref(item)} -- gates passed; awaiting "
@@ -8041,7 +8050,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--watch", action="append", default=[], help="registered permanent check (repeatable)")
     s.add_argument("--related-feedback", choices=["useful", "not-useful", "unavailable"], default="",
                    help="whether claim-time related work helped resolve this ticket")
-    s.add_argument("--duplicate-of", default="", metavar="REF", help="link to the original instead of running another verification (requires --no-code)")
+    disposition = s.add_mutually_exclusive_group()
+    disposition.add_argument("--duplicate-of", default="", metavar="REF", help="link to the original instead of running another verification (requires --no-code)")
+    disposition.add_argument("--superseded-by", metavar="REF",
+                             help="close as superseded and redirect dependent tickets to this replacement")
     s.add_argument("ref")
     s.add_argument("--worker", default="")
     s.add_argument("--summary", default="",

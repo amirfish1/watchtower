@@ -29,8 +29,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import github_history_archive as gha
 from .config import CATCH_ALL_LABEL
+from .dependencies import local_host, supersession_ref
 from .queue import (
-    UNCLAIMABLE_READINESS, _FileLock, _refs_index, _validate_dependency_fields,
+    UNCLAIMABLE_READINESS, _FileLock, _refs_index, _validate_blocked_by, _validate_dependency_fields,
     blocker_verdict, machine_tag,
 )
 
@@ -1887,6 +1888,7 @@ def _normalize_resolution(resolution: Any) -> Optional[Dict[str, Any]]:
         ("engine", 32),
         ("transcript_path", 1024),
         ("machine", 16),
+        ("superseded_by", 256),
     ):
         val = _clip(resolution.get(field, ""), max_len)
         if val:
@@ -1922,6 +1924,8 @@ def _resolution_comment(resolution: Optional[Dict[str, Any]]) -> str:
     if not resolution:
         return "WatchTower closed this ticket."
     lines = [f"WatchTower resolution: {resolution.get('summary', '')}".rstrip()]
+    if resolution.get("superseded_by"):
+        lines.append(f"Superseded by {resolution['superseded_by']}")
     for key, label in (
         ("caveats", "Caveats"),
         ("follow_ups", "Follow-ups"),
@@ -2797,6 +2801,7 @@ class GitHubIssuesBackend:
             "engine": meta.get("resolution_engine", ""),
             "transcript_path": meta.get("resolution_transcript_path", ""),
             "machine": meta.get("resolution_machine", ""),
+            "superseded_by": meta.get("resolution_superseded_by", ""),
         })
 
         title = str(issue.get("title") or "")
@@ -3621,6 +3626,20 @@ class GitHubIssuesBackend:
             pass
         return self._issue_to_item(issue)
 
+    def cached_dependency(self, ref: str) -> Optional[Dict[str, Any]]:
+        """Read a named dependency omitted from the recent-ticket view."""
+        number = self._issue_number(ref)
+        snapshots = _read_persisted_list_cache()
+        for state in ("open", "closed"):
+            entry = snapshots.get(f"{self.repo}:{state}") or {}
+            for issue in entry.get("data") or []:
+                if issue.get("number") == number:
+                    item = self._issue_to_item(issue)
+                    if not self.partition_by_label or item.get("watchtower_runnable"):
+                        return item
+                    return None
+        return None
+
     def _claim_lock_path(self) -> Path:
         """Per-repo advisory lock serializing claim_by_ref's read-then-write.
 
@@ -4041,6 +4060,17 @@ class GitHubIssuesBackend:
         return _validate_dependency_fields(list(by_ref.values()), ref, blocked_by,
                                            require_closed, existing_closed)
 
+    def validate_supersession(self, ref: str, replacement: str) -> str:
+        from . import config, queue as q
+
+        # A shared issue must never redirect to different local tickets on
+        # different hosts just because they share a number.
+        if "/" not in replacement and config.backend(q._project_from_ident(replacement)) == "file":
+            replacement = f"{local_host()}/{replacement}"
+        by_ref = self._blocker_index([], [replacement], transitive=True)
+        validated, = _validate_blocked_by(list(by_ref.values()), ref, [replacement])
+        return validated
+
     def _claim_candidates(
         self,
         *,
@@ -4338,7 +4368,7 @@ class GitHubIssuesBackend:
                 "resolution_caveats_ack", "resolution_follow_ups_ack",
                 "resolution_unresolved_ack",
                 "resolution_session_id", "resolution_engine",
-                "resolution_transcript_path", "resolution_machine",
+                "resolution_transcript_path", "resolution_machine", "resolution_superseded_by",
                 "needs_input", "block_question",
             ):
                 meta.pop(key, None)
@@ -4353,7 +4383,12 @@ class GitHubIssuesBackend:
             self._run(["issue", "reopen", number, *self._repo_args()], check=False)
             return self.get(ident)
 
+        replacement = supersession_ref(resolution)
         norm = _normalize_resolution(resolution)
+        if replacement:
+            norm["superseded_by"] = self.validate_supersession(item["ref"], replacement)
+        else:
+            meta.pop("resolution_superseded_by", None)
         now = _now_iso()
         meta["closed_at"] = now
         # A closed ticket isn't waiting on anyone: mirror the local backend
@@ -4393,6 +4428,8 @@ class GitHubIssuesBackend:
             meta["resolution_engine"] = norm.get("engine", "")
             meta["resolution_transcript_path"] = norm.get("transcript_path", "")
             meta["resolution_machine"] = norm.get("machine", "")
+            if replacement:
+                meta["resolution_superseded_by"] = norm["superseded_by"]
             # A (re-)close writes a fresh resolution, so acks carry over only
             # when the caller handed them back -- same as the local backend,
             # where close replaces `resolution` wholesale.
