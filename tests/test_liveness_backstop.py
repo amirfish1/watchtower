@@ -1019,6 +1019,36 @@ class _HeartbeatBackend:
         return True
 
 
+@pytest.mark.parametrize("worker,machine,activity_age,expected", [
+    (f"codex-{SID2}", "own", 30, True),
+    (f"codex-{SID}", "own", 30, False),
+    (f"codex-{SID2}", "zz9", 30, False),
+    (f"codex-{SID2}", "", 30, False),
+    (f"codex-{SID2}", "own", 180, False),  # activity predates the claim
+    (f"codex-{SID2}", "own", LATER, False),
+    (f"codex-{SID2}", "own", -10, False),
+])
+def test_native_codex_claim_heartbeat(lv, monkeypatch, worker, machine, activity_age, expected):
+    now = time.time() + LATER
+    item, blocked, reopened = _gh_legacy(
+        lv, monkeypatch, wid=worker, claimed_at=_iso(now - 120),
+        claimed_machine=lv.q.machine_tag() if machine == "own" else machine,
+    )
+    backend = _HeartbeatBackend()
+    monkeypatch.setattr(lv.q, "_github_backend_for_project", lambda project: backend)
+    monkeypatch.setenv("CODEX_HOME", str(lv.tmp / "codex"))
+    monkeypatch.setenv("WATCHTOWER_CODEX_THREAD_REGISTRY", str(lv.tmp / "codex-registry.json"))
+    rollout = lv.tmp / "codex/sessions/2026/10/29" / f"rollout-{SID2}.jsonl"
+    rollout.parent.mkdir(parents=True)
+    rollout.write_text('{"type":"response_item"}\n')
+    os.utime(rollout, (now - activity_age, now - activity_age))
+
+    assert (_owner(lv, item, now).verdict == "alive") is expected
+    lv.liveness.sweep(now=now)
+    assert backend.calls == ([("GH-1", worker, SID2)] if expected else [])
+    assert blocked == [] and reopened == []
+
+
 def test_owning_host_renews_heartbeat_only_while_locally_alive(lv, monkeypatch):
     now = time.time() + LATER
     item, blocked, _ = _gh_legacy(lv, monkeypatch)

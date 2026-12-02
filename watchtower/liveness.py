@@ -792,8 +792,10 @@ def _bound_session_working(item: Dict[str, Any], ctx: ResolverContext) -> str:
     claim and working now, else ''. The binding is the claim's own
     (``claimed_by``, ``claimed_session_id``) pair: a hosted Codex thread whose
     registry entry names that worker (it outlives its ``codex exec`` PID), or a
-    WT worker record carrying both. Working = that session's transcript was
-    written within RECENT_SESSION_S, so a quiet session still reaches recovery.
+    WT worker record carrying both. A direct Codex GitHub claimant can also
+    bind itself as ``codex-<thread id>`` without a WT record. Its rollout must
+    have been written since the claim. Working requires activity within
+    RECENT_SESSION_S, so a quiet session still reaches recovery.
     A claim held on another host is never proven from here (WT-38)."""
     wid = str(item.get("claimed_by") or "")
     sid = str(item.get("claimed_session_id") or "")
@@ -804,18 +806,28 @@ def _bound_session_working(item: Dict[str, Any], ctx: ResolverContext) -> str:
         return ""
     if session_process_live(item, ctx):
         return "session_process"
+    claimed_at = 0.0
     if q._hosted_codex_thread_owns_worker(wid, sid):
         source, engine = "hosted_codex_thread", "codex"
     else:
         rec = next((w for w in reversed(ctx.rows())
                     if str(w.get("worker_id") or "") == wid
                     and str(w.get("session_id") or "") == sid), None)
-        if not rec:
+        if rec:
+            source, engine = "wt_record_session", str(rec.get("engine") or "claude")
+        elif (machine and wid == f"codex-{sid}" and q._SESSION_ID_RE.fullmatch(sid)
+              and _github(str(item.get("project") or ""))):
+            claimed_at = q._iso_ts(item.get("claimed_at"))
+            if not claimed_at:
+                return ""
+            source, engine = "native_codex_rollout", "codex"
+        else:
             return ""
-        source, engine = "wt_record_session", str(rec.get("engine") or "claude")
     try:
         mt = _transcript_mtime(engine, sid)
     except Exception:  # noqa: BLE001 - a failed probe is not proof of life
+        return ""
+    if claimed_at and not claimed_at <= mt <= ctx.now:
         return ""
     return source if mt and ctx.now - mt < RECENT_SESSION_S else ""
 
