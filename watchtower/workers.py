@@ -7621,6 +7621,12 @@ def _reconcile_once_locked(dry_run: bool = False,
                 from .queue import _log
                 _log("RELEASE_OBSERVER_ERROR", str(exc)[:200])
             try:
+                from . import landing_rechecks as _landing_rechecks
+                result["landing_rechecks"] = _landing_rechecks.reconcile()
+            except Exception as exc:
+                from .queue import _log
+                _log("LANDING_OBSERVER_ERROR", str(exc)[:200])
+            try:
                 from . import watches as _watches
                 _watches.schedule()
             except Exception as exc:

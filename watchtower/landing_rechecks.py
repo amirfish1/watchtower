@@ -1,0 +1,197 @@
+"""Recheck active waits when a configured checkout's integration branch advances."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import time
+
+from . import config, queue as q, storage, watches
+
+_REF = re.compile(r"(?<![\w/-])[A-Z][A-Z0-9_]*(?:-[A-Z0-9_]+)*?-\d+(?!\w)")
+_SHA = re.compile(r"(?<![\w-])[0-9a-fA-F]{7,40}(?![\w-])")
+_FULL_SHA = re.compile(r"[0-9a-f]{40}")
+_REVIEW_QUEUE = "REPO-FIXER"
+_REMOTE_REFS = tuple(f"refs/remotes/origin/{name}" for name in ("HEAD", "main", "master", "next"))
+_LAST_SCAN = float("-inf")
+
+
+def _git(repo, *args):
+    # Scan only operator-configured checkouts and already-fetched objects.
+    # In partial clones an ordinary object read can start a network process.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1", GIT_TERMINAL_PROMPT="0")
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo, "-c", "protocol.allow=never", *args],
+            capture_output=True, text=True, errors="replace", env=env, timeout=3,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _heads(repo):
+    output = _git(repo, "for-each-ref", "--format=%(refname) %(objectname) %(symref)",
+                  *_REMOTE_REFS)
+    if output is None:
+        return {}
+    heads = {}
+    for line in output.splitlines():
+        ref, sha, *target = line.split()
+        branch = target[0] if target else ref
+        if (ref in _REMOTE_REFS and branch.startswith("refs/remotes/origin/")
+                and _FULL_SHA.fullmatch(sha)):
+            heads[branch] = sha
+    return heads
+
+
+def _landed(repo, old, tip):
+    if not _FULL_SHA.fullmatch(old):
+        return None
+    output = _git(repo, "log", "-z", "--format=%H%x00%B", tip, "--not", old)
+    if output is None:
+        return None
+    fields = output.removesuffix("\0").split("\0") if output else []
+    return list(zip(fields[::2], fields[1::2]))
+
+
+def _citations(item):
+    wait = q.current_wait(item) or {}
+    prose = "\n".join(str(item.get(key) or "") for key in
+                       ("title", "note", "text", "block_question", "progress"))
+    refs = set(_REF.findall(prose))
+    refs.update(item.get("blocked_by") or [])
+    refs.update(filter(None, (item.get("ref"), wait.get("ref"), wait.get("root"))))
+    # Include a verified commit supplied at block time, even if the question
+    # cites no SHA in prose.
+    shas = {sha.lower() for sha in _SHA.findall(prose)}
+    commit = item.get("block_commit") or ""
+    if _SHA.fullmatch(commit):
+        shas.add(commit.lower())
+    return refs, shas
+
+
+def _episode(item):
+    if item.get("needs_input"):
+        wait = q.current_wait(item) or {}
+        return ("question", item.get("blocked_at"), wait.get("revision"), item.get("block_question"))
+    deps = tuple(sorted(item.get("blocked_by") or []))
+    return ("dependency", *deps) if deps else ()
+
+
+def _blocked(item):
+    return (item.get("status") in {"open", "in_progress", q.PARKED_STATUS}
+            and bool(_episode(item)) and not config.ticket_is_archived(item))
+
+
+def _matches(refs, shas, cited_refs, cited_shas):
+    return bool(refs & cited_refs or any(
+        sha == prefix or (len(sha) == 40 and sha.startswith(prefix))
+        for sha in shas for prefix in cited_shas
+    ))
+
+
+def _record(item, repo, branch, sha, refs, shas):
+    ref = item["ref"]
+    current = q.get(ref)
+    if not current or not _blocked(current) or _episode(current) != _episode(item):
+        return None
+    if not _matches(refs, shas, *_citations(current)):
+        return None
+    signature = (ref, _episode(current), sha)
+    key = hashlib.sha256(json.dumps(signature).encode()).hexdigest()
+    job = q.enqueue(
+        project=_REVIEW_QUEUE, source="landing-recheck", placement=q.machine_placement(),
+        dedupe_key=f"landing-recheck:{key}",
+        title=f"Recheck {ref} after {sha[:12]} landed",
+        note=(
+            f"WatchTower observed {sha} newly reachable from {branch} in the configured checkout {repo}. "
+            f"Re-read {ref} and its current wait before acting. A ticket citation or Git reachability "
+            "is a lead. Fetch the integration branch, verify the actual change and any required live "
+            "acceptance, and check whether the exact wait has become moot. Record the evidence on "
+            f"{ref} and close or unblock it through the normal guarded command if all acceptance and "
+            "approval requirements are satisfied. Preserve any still-required human decision, "
+            "separate action, active claim, or review gate. If a Q tag is present, preserve its "
+            "identity and distinguish obsolete from answered by the owner. Verify the resulting state."
+        ),
+    )
+    note = (f"Integration recheck {job['ref']}: {sha} reached {branch}. "
+            "The review will check shipped behavior and whether the current wait is still needed.")
+    if not any(h.get("event") == "comment" and h.get("text") == note
+               for h in current.get("history") or []):
+        if not q.comment(ref, note, by="system"):
+            raise ValueError(f"could not record landing recheck on {ref}")
+    return job["ref"]
+
+
+def reconcile(*, store=None, force=False):
+    """Observe remote-tracking changes without fetching or touching working trees."""
+    global _LAST_SCAN
+    now = time.monotonic()
+    if not force and now - _LAST_SCAN < 60:
+        return []
+    _LAST_SCAN = now
+    queues = config.all_queues()
+    review = queues.get(_REVIEW_QUEUE, {})
+    if review.get("backend") == "github" or not review.get("auto_drain"):
+        return []
+    repos = {
+        str(Path(cfg["repo_path"]).expanduser().resolve())
+        for cfg in queues.values()
+        if isinstance(cfg, dict) and cfg.get("repo_path")
+    }
+    if not repos:
+        return []
+
+    path = store or storage.data_dir() / "landing-heads.json"
+    with storage.file_lock(path.with_suffix(".lock")):
+        before = json.loads(path.read_text()) if path.exists() else {}
+        after = {}
+        changes = {}
+        for repo in sorted(repos):
+            old_heads = before.get(repo, {})
+            heads = _heads(repo)
+            after[repo] = dict(old_heads)
+            for branch, tip in heads.items():
+                old = old_heads.get(branch)
+                if old and old != tip:
+                    landed = _landed(repo, old, tip)
+                    if landed is None:
+                        continue
+                    for sha, message in landed:
+                        if _FULL_SHA.fullmatch(sha):
+                            changes.setdefault((repo, sha), (branch, message))
+                after[repo][branch] = tip
+
+        jobs = []
+        if changes:
+            items, coverage = watches.inventory(open_only=True)
+            jobs = _recheck(changes, items)
+            # An unavailable open issue snapshot cannot establish that there
+            # was nothing to recheck. Replay once the poller catches up.
+            if any(source["missing"] or source["stale"] for source in coverage):
+                return sorted(set(jobs))
+        if after != before:
+            with storage.atomic_destination(path) as tmp:
+                tmp.write_text(json.dumps(after, indent=2) + "\n")
+    return sorted(set(jobs))
+
+
+def _recheck(changes, items):
+    blocked = [(item, *_citations(item)) for item in items if _blocked(item)]
+    jobs = []
+    for (repo, sha), (branch, message) in changes.items():
+        refs = set(_REF.findall(message))
+        shas = {sha, *(cited.lower() for cited in _SHA.findall(message))}
+        for item, cited_refs, cited_shas in blocked:
+            if not _matches(refs, shas, cited_refs, cited_shas):
+                continue
+            job = _record(item, repo, branch.removeprefix("refs/remotes/"), sha, refs, shas)
+            if job:
+                jobs.append(job)
+    return jobs

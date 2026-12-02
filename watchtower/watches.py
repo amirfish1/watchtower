@@ -43,7 +43,7 @@ def _lock():
     return storage.file_lock(_path().with_suffix(".lock"))
 
 
-def inventory():
+def inventory(*, open_only=False):
     """Read current raw metadata without usage conversion or network calls.
 
     The daemon's existing poller owns GitHub freshness. Missing/stale coverage
@@ -54,13 +54,14 @@ def inventory():
     github = {p: cfg for p, cfg in projects.items()
               if isinstance(cfg, dict) and cfg.get("backend") == "github"}
     items = {it["ref"]: it for it in q._load_unlocked(readonly=True)["items"]
-             if it.get("project") not in github}
+             if it.get("project") not in github
+             and (not open_only or it.get("status") != "closed")}
     cache = gh._read_persisted_list_cache()
     coverage = []
     for project, cfg in github.items():
         repo = cfg.get("github_repo") or ""
         labels = config.github_queues_for_repo(repo)
-        for state in ("open", "closed"):
+        for state in (("open",) if open_only else ("open", "closed")):
             entry = cache.get(f"{repo}:{state}") or {}
             age = time.time()-float(entry.get("at") or 0)
             coverage.append(dict(source=f"{repo}:{state}", missing="data" not in entry,
@@ -73,7 +74,7 @@ def inventory():
                             continue
                     elif config.queue_label(project) not in names:
                         continue
-                _body, meta = gh._split_body(str(raw.get("body") or ""))
+                body, meta = gh._split_body(str(raw.get("body") or ""))
                 issue_state = str(raw.get("state") or "").upper()
                 meta = gh._issue_metadata_for_state(meta, issue_state)
                 ref = f"{project}-{raw['number']}"
@@ -87,6 +88,8 @@ def inventory():
                                   resolution={"watches": meta.get("resolution_watches") or []})
                 # Local parking/review owns claim release even while GitHub
                 # retains the original claim metadata and in-progress label.
+                if open_only:
+                    item["text"] = body
                 items[ref] = github_pipeline.overlay(item)
     return list(items.values()), coverage
 

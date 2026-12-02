@@ -100,3 +100,23 @@ Group integration uses the parked release commit as the child's commit proof;
 it still requires the containing integration commit and the group's gates.
 The dashboard completion fraction includes parked release work, while actual
 closed-ticket history and release-wait inventory keep their distinct statuses.
+
+## Rechecking waits after a commit lands (WT-132)
+
+The WatchTower reconciler tracks changes to `origin/HEAD`, `origin/main`,
+`origin/master`, and `origin/next` in locally configured queue checkouts.
+The first successful read establishes a baseline. Existing repository sync
+must fetch the remote refs. The observer reads local Git objects and saves
+its branch positions in `landing-heads.json` in the WatchTower data directory.
+
+A newly reachable commit's hash and message citations are matched against
+current blocked tickets, including ticket-backed owner questions. For each
+matching block generation and commit, the observer files one `REPO-FIXER`
+recheck and leaves a system comment linking it from the original ticket.
+It reads GitHub's existing open-issue snapshots and retries when coverage is
+missing or stale. The local `REPO-FIXER` queue must have auto-drain enabled.
+
+The review checks the exact patch, current wait, and required live acceptance
+before resolving the original via the normal commands. Git reachability
+establishes integration. A live check supplies shipping evidence, and any
+independent human decision or required gate remains in effect.
