@@ -132,7 +132,8 @@ snapshots; candidates are suggestions, never proof that a feature shipped.
 An error or partial coverage is an evidence gap, not "nothing related".
 
 1. Run `wt related REF --triage --json` to have Jev classify candidates as
-   `already-shipped`, `earlier-attempt`, `in-progress`, or `unrelated`.
+   `already-shipped`, `completed-precursor`, `earlier-attempt`, `in-progress`,
+   or `unrelated`.
    On hermes, use the configured Bitwarden reader through WatchTower:
    `env -u TYPESAFE_API_KEY -u JEV_API_KEY wt related REF --triage --worker ID --json`.
    `wt-jev-key` is WatchTower's credential reader. Running it directly prints
@@ -149,7 +150,10 @@ An error or partial coverage is an evidence gap, not "nothing related".
    behavior, then resolve instead of rebuilding. Same bug recurring after a
    closed repair: say "fix in OTHER did not hold", read that attempt first,
    and treat the ticket as deep (confirmation sets its depth). Related active
-   work: coordinate or use a dependency; do not duplicate it.
+   work: coordinate or use a dependency; do not duplicate it. For a successful
+   prior step followed by a distinct ticket, use `completed-precursor`. To
+   correct a saved link, pass `--replace-kind OLD` alongside the verified new
+   kind and evidence.
 4. Three confirmed tickets for the same job within seven days mean "this job
    is fragile; fix the design, not the latest error". The owner view supplies
    one line per confirmed job to the decision desk morning digest.

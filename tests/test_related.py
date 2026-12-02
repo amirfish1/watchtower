@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from watchtower import related, related_cli, queue as q, config, github_backend as gh
+from watchtower import cli, related, related_cli, queue as q, config, github_backend as gh
 
 
 def iso(ts):
@@ -99,7 +99,7 @@ def test_confirmation_works_with_search_index_writer_and_does_not_duplicate(caps
     args = argparse.Namespace(refresh_github=False, feedback_report=False,
                               ref=a['ref'], confirm=b['ref'], kind='in-progress',
                               evidence='Verified shared voucher recovery work',
-                              worker='w', json=True)
+                              worker='w', json=True, replace_kind='')
     with related.connect() as writer:
         writer.execute('BEGIN IMMEDIATE')
         writer.execute("INSERT OR REPLACE INTO meta VALUES('held-writer','1')")
@@ -170,6 +170,68 @@ def test_confirm_repeat_is_durable_deep_and_idempotent():
     assert saved["depth"] == "deep"
     assert related.links(saved)[0]["ref"] == "B-1"
     assert related.confirm(saved, b, "earlier-attempt", "evidence", "w") == "Link already recorded"
+
+
+def test_completed_precursor_cli_keeps_quick_depth(capsys):
+    earlier = q.enqueue(project="A", note="origin/next landing recheck")
+    q.close(earlier["ref"], resolution="Verified the origin/next landing.")
+    later = q.enqueue(project="A", note="origin/main landing recheck")
+
+    assert cli.main(["related", later["ref"], "--confirm", earlier["ref"],
+                     "--kind", "completed-precursor", "--evidence",
+                     "The earlier recheck passed for origin/next. This is a new origin/main landing.",
+                     "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "confirmation": f"Confirmed completed-precursor: {earlier['ref']}"}
+    assert q.get(later["ref"]).get("depth", "quick") == "quick"
+    assert cli.main(["related", later["ref"], "--json"]) == 0
+    [link] = json.loads(capsys.readouterr().out)["links"]
+    assert (link["ref"], link["kind"], link["warning"]) == (
+        earlier["ref"], "completed-precursor", "")
+
+
+def test_correction_replaces_only_the_named_kind_and_removes_fragile_job(capsys):
+    earlier = q.enqueue(project="A", note="origin/next landing recheck")
+    later = q.enqueue(project="A", note="origin/main landing recheck")
+    recurrence = q.enqueue(project="A", note="A later failure")
+    q.close(earlier["ref"], resolution="Verified the origin/next landing.")
+    earlier = q.get(earlier["ref"])
+    assert "did not hold" in related.confirm(later, earlier, "earlier-attempt", "Old assessment", "w")
+    related.confirm(q.get(later["ref"]), earlier, "already-shipped", "Independent link", "w")
+    related.confirm(recurrence, q.get(later["ref"]), "earlier-attempt", "Recurrence evidence", "w")
+    assert len(related.fragile_jobs(q.list_items())) == 1
+    q.update(later["ref"], depth="quick")
+    q.close(later["ref"], resolution="Verified the origin/main landing.")
+
+    correction = ["related", later["ref"], "--confirm", earlier["ref"], "--kind",
+                  "completed-precursor", "--replace-kind", "earlier-attempt",
+                  "--evidence", "The successful earlier landing was on origin/next.", "--json"]
+    assert cli.main(correction) == 0
+    assert "Replaced earlier-attempt" in json.loads(capsys.readouterr().out)["confirmation"]
+    assert cli.main(correction) == 0
+    assert json.loads(capsys.readouterr().out)["confirmation"] == "Link already recorded"
+    saved = q.get(later["ref"])
+    assert saved["status"] == "closed"
+    assert saved.get("depth", "quick") == "quick"
+    assert any("did not hold" in event.get("text", "") for event in saved["history"])
+    assert {link["kind"] for link in related.links(saved)} == {"already-shipped", "completed-precursor"}
+    assert related.fragile_jobs(q.list_items()) == []
+
+
+def test_correction_replays_github_comments_and_history_in_event_order():
+    old = related.LINK_MARKER + json.dumps(dict(ref="B-1", kind="earlier-attempt",
+                                                warning="Earlier repair did not hold"))
+    correction = related.LINK_MARKER + json.dumps(dict(ref="B-1", kind="completed-precursor",
+                                                       replaces_kind="earlier-attempt"))
+    earlier = iso(time.time() - 10)
+    later = iso(time.time())
+    ticket = item("A-1", "follow-on",
+                  history=[{"at": later, "text": correction}],
+                  comments=[{"createdAt": earlier, "body": old},
+                            {"createdAt": later, "body": correction}])
+
+    assert [link["kind"] for link in related.links(ticket)] == ["completed-precursor"]
+    assert "did not hold" not in related.full_text(ticket)
 
 
 def test_fragile_jobs_only_confirmed_same_job_three_in_seven_days():

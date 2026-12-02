@@ -96,11 +96,20 @@ batch. Triage returns probabilities and usage, and never confirms a link.
 No security decision, automatic close or deployment claim follows a judgment.
 
 `--confirm OTHER --kind KIND --evidence TEXT --worker ID` appends a durable
-`RELATED_LINK` comment. Confirming a closed bug's `earlier-attempt` sets the
-current ticket to deep and records "fix in OTHER did not hold". Three connected
+`RELATED_LINK` comment. Use `completed-precursor` for verified earlier work
+that succeeded and led to a distinct follow-on, such as two branch landings.
+Confirming a closed bug's `earlier-attempt` sets the current ticket to deep and
+records "fix in OTHER did not hold". Three connected
 confirmed same-job filings within seven days produce one fragile-job line in
 `wt owner-view --json` warnings, which the existing decision desk morning
 digest renders. Generic similarity alone creates no fragile-job alert.
+
+To correct a link, use `wt related REF --confirm OTHER --replace-kind OLD
+--kind NEW --evidence TEXT --worker ID`. The replacement becomes the active
+link in `wt related REF` while the old record stays in ticket history. Correcting
+a repeat link removes it from fragile-job detection. If the old warning
+raised the ticket's depth, check whether deep work is still warranted before
+changing depth separately.
 
 `wt close ... --related-feedback useful|not-useful|unavailable` records durable
 feedback only after the close is accepted. `wt related --feedback-report

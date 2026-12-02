@@ -23,7 +23,7 @@ from . import storage
 from .refs import canonical_ref
 
 DAY = 86400
-KINDS = ("already-shipped", "earlier-attempt", "in-progress", "unrelated")
+KINDS = ("already-shipped", "completed-precursor", "earlier-attempt", "in-progress", "unrelated")
 LINK_MARKER = "RELATED_LINK "
 FEEDBACK_MARKER = "RELATED_FEEDBACK "
 STOP = set("""a about after again all also am an and any are as at be because been before
@@ -62,9 +62,9 @@ def _strings(value):
 def full_text(item):
     """All authored prose, without actor IDs, machine state or duplicate labels."""
     parts = [str(item.get(k) or "") for k in ("title", "note", "text", "description")]
-    parts += _strings(item.get("comments")) + _strings(item.get("resolution"))
-    parts += [s for h in item.get("history") or [] for s in _strings(h)
-              if not s.startswith((LINK_MARKER, FEEDBACK_MARKER))]
+    parts += _strings(item.get("resolution"))
+    activity = _strings(item.get("comments")) + _strings(item.get("history"))
+    parts += [s for s in activity if not s.startswith((LINK_MARKER, FEEDBACK_MARKER))]
     return "\n\n".join(dict.fromkeys(p for p in parts if p))
 
 
@@ -398,7 +398,8 @@ def triage(item, hits):
         return dict(answers={}, usage={})
     criteria = {
         "already-shipped": "Candidate resolution appears to deliver the requested feature; verify deployment and behavior.",
-        "earlier-attempt": "Candidate describes the same bug or recurring job failing, including a past attempted repair.",
+        "completed-precursor": "Candidate completed an earlier step successfully; the current ticket is a distinct follow-on.",
+        "earlier-attempt": "Candidate describes the same bug or job failure; use for a closed repair when the same failure recurred.",
         "in-progress": "Candidate is active work overlapping this request or an actionable dependency.",
         "unrelated": "Different problem, or merely shares generic vocabulary; insufficient evidence of a useful relationship.",
     }
@@ -449,40 +450,62 @@ def triage(item, hits):
 
 
 def links(item):
-    out = []
+    active = {}
     texts = [(h.get("text", ""), h.get("at")) for h in item.get("history") or []]
     texts += [(h.get("body", ""), h.get("createdAt")) for h in
               (item.get("comments") or item.get("_github_comments") or []) if isinstance(h, dict)]
-    for text, at in texts:
-        for line in text.splitlines():
+    # GitHub may expose an older entry only in comments and a later correction
+    # in metadata history. Replay both in timestamp order.
+    for text, at in sorted(texts, key=lambda entry: instant(entry[1])):
+        for line in (text or "").splitlines():
             if line.startswith(LINK_MARKER):
                 try:
                     value = json.loads(line[len(LINK_MARKER):])
-                    if value.get("kind") in KINDS and value.get("ref"):
-                        out.append(dict(value, at=at))
-                except (ValueError, TypeError):
-                    pass
-    return out
+                except ValueError:
+                    continue
+                if not isinstance(value, dict) or value.get("kind") not in KINDS:
+                    continue
+                ref = value.get("ref")
+                if not isinstance(ref, str) or not ref:
+                    continue
+                previous = value.get("replaces_kind")
+                if previous in KINDS:
+                    active.pop((ref, previous), None)
+                active[ref, value["kind"]] = dict(value, at=at)
+    return list(active.values())
 
 
-def confirm(item, other, kind, evidence, worker):
+def confirm(item, other, kind, evidence, worker, *, replace_kind=""):
     from . import queue as q
     if kind not in KINDS or kind == "unrelated" or not evidence.strip():
         raise ValueError("confirmation needs a related kind and specific verification evidence")
     if item["ref"] == other["ref"]:
         raise ValueError("a ticket cannot link to itself")
-    if any(v["ref"] == other["ref"] and v["kind"] == kind for v in links(item)):
+    ref = other["ref"]
+    current = {link["kind"]: link for link in links(item) if link["ref"] == ref}
+    if not replace_kind and kind in current:
         return "Link already recorded"
+    if replace_kind:
+        if replace_kind not in KINDS or replace_kind in (kind, "unrelated"):
+            raise ValueError("replacement needs a different, previously recorded related kind")
+        if replace_kind not in current:
+            if current.get(kind, {}).get("replaces_kind") == replace_kind:
+                return "Link already recorded"
+            raise ValueError(f"No {replace_kind} link to {ref} to replace")
     repeat = kind == "earlier-attempt" and other.get("status") == "closed"
-    warning = f"fix in {other['ref']} did not hold; read it first and treat this as deep" if repeat else ""
+    warning = f"fix in {ref} did not hold; read it first and treat this as deep" if repeat else ""
     if repeat:
         q.update(item["ref"], depth="deep")
-    value = dict(ref=other["ref"], kind=kind, evidence=evidence, worker=worker,
+    value = dict(ref=ref, kind=kind, evidence=evidence, worker=worker,
                  warning=warning, related_created_at=other.get("created_at"))
+    if replace_kind:
+        value["replaces_kind"] = replace_kind
     saved = q.comment(item["ref"], LINK_MARKER + json.dumps(value), by="worker", session_id=worker)
     if not saved:
         raise ValueError("ticket disappeared; confirmation was not saved")
-    return warning or f"Confirmed {kind}: {other['ref']}"
+    if replace_kind and not warning:
+        return f"Replaced {replace_kind} with {kind}: {ref}"
+    return warning or f"Confirmed {kind}: {ref}"
 
 
 def fragile_jobs(items, *, now=None):

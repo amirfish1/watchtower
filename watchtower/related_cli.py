@@ -8,6 +8,9 @@ from . import related
 
 def render(result):
     lines = ["Related work (local snapshots; verify before acting):"]
+    for link in result.get("links", []):
+        warning = f" ({link['warning']})" if link.get("warning") else ""
+        lines.append(f"  Confirmed {link['kind']}: {link['ref']}{warning}")
     for h in result.get("hits", []):
         judgment = h.get("judgment") or {}
         label = f"; Jev: {judgment['choice']}" if judgment else ""
@@ -44,6 +47,8 @@ def claim_context(item, worker):
 
 def command(args):
     try:
+        if args.replace_kind and not args.confirm:
+            raise ValueError("--replace-kind requires --confirm")
         if args.refresh_github:
             from . import related_snapshots
             result = {"refreshed": related_snapshots.hydrate(repo=args.repo)}
@@ -59,10 +64,12 @@ def command(args):
             if args.confirm:
                 other = related.get_cached(args.confirm)
                 worker = args.worker or "worker"
-                message = related.confirm(item, other, args.kind, args.evidence, worker)
+                message = related.confirm(item, other, args.kind, args.evidence, worker,
+                                          replace_kind=args.replace_kind)
                 result = {"confirmation": message}
             else:
                 result = related.lookup(item, limit=args.limit)
+                result["links"] = related.links(item)
                 if args.triage:
                     result["triage"] = related.triage(item, result["hits"])
                 result["commits"] = related.commit_hits(item)
@@ -88,6 +95,8 @@ def add_parser(sub):
     s.add_argument("--triage", action="store_true", help="ask Jev to classify candidates; needs TYPESAFE_API_KEY")
     s.add_argument("--confirm", default="", metavar="REF", help="record an evidence-backed link on this ticket")
     s.add_argument("--kind", choices=related.KINDS, default="")
+    s.add_argument("--replace-kind", choices=related.KINDS, default="",
+                   help="replace this recorded kind for --confirm REF, retaining the audit history")
     s.add_argument("--evidence", default="", help="what you verified; model judgments alone are not evidence")
     s.add_argument("--worker", default="")
     s.add_argument("--feedback-report", action="store_true", help="report useful/not-useful close feedback")
