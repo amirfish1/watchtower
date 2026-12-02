@@ -3441,6 +3441,16 @@ def _wait_target_hint(args: argparse.Namespace, item: dict) -> str:
     return ""
 
 
+def cmd_landing_check(args: argparse.Namespace) -> int:
+    from . import landing
+    try:
+        print(landing.inspect(args.base, args.head, args.ticket))
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"error: cannot check branch landing: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_block(args: argparse.Namespace) -> int:
     """A worker parks a ticket that needs a human decision (WT-28). Stays
     in_progress, bound to its session; flagged needs_input with a question.
@@ -7413,6 +7423,7 @@ COMMAND_SECTIONS: List[Tuple[str, str]] = [
     ("Worker protocol", "close"),
     ("Worker protocol", "unresolved-ack"),
     ("Worker protocol", "block"),
+    ("Worker protocol", "landing-check"),
     ("Worker protocol", "wait-on"),
     ("Worker protocol", "defer"),
 ]
@@ -7441,6 +7452,7 @@ COMMAND_HELP: Dict[str, str] = {
     "close": "close a ticket (record how you fixed it)",
     "unresolved-ack": "acknowledge a closed ticket's caveat/unresolved chips (no history rewrite)",
     "block": "park a ticket that needs a human decision",
+    "landing-check": "look for Git patch and rewritten landing evidence (read-only)",
     "defer": "retired: work, close with a permanent check, or record a real gate",
     "wait-on": "say who a blocked ticket waits on: owner or named external human; work dependencies use edit --after",
     "owner-view": "blocked tickets by who they really wait on, grouped by root (any backend, read-only)",
@@ -8299,7 +8311,19 @@ def build_parser() -> argparse.ArgumentParser:
     _add_redundant_queue_flag(s)
     s.set_defaults(func=cmd_reopen)
 
-    s = sub.add_parser("block")
+    s = sub.add_parser("landing-check", help=COMMAND_HELP["landing-check"])
+    s.add_argument("base", help="fresh release ref, e.g. origin/next (fetch first)")
+    s.add_argument("head", help="branch or commit whose landing you want to check")
+    s.add_argument("--ticket", default="", help="related ticket ref to search in commit messages")
+    s.set_defaults(func=cmd_landing_check)
+
+    s = sub.add_parser(
+        "block",
+        epilog="For an apparently unmerged branch, fetch the release ref and run "
+               "wt landing-check BASE HEAD --ticket REF in the repo before blocking. "
+               "Review any candidate with git range-diff and record the remaining "
+               "human decision and its evidence in --progress.",
+    )
     s.add_argument("ref")
     s.add_argument("--worker", default="", help="your session/worker id")
     s.add_argument("--question", default="", help="the specific decision you need")

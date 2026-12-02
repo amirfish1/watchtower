@@ -411,6 +411,18 @@ wt await-release REF --worker ID --commit SHA --release-branch origin/BRANCH \
 
 ### Say who a block waits on
 
+Before asking someone to decide what to do with an apparently unmerged branch,
+fetch the release branch and run `wt landing-check BASE HEAD --ticket REF` in
+the affected repository. Use the ticket associated with the change, if known.
+For example, `wt landing-check origin/next feat/ux-71 --ticket BYM-UX-71`.
+The check starts with ancestry and `git cherry`, searches commit messages on
+the target branch by ticket ref and subject, and runs `git range-diff` on
+potential matches. Inspect the candidate and the current target code yourself.
+A source fix and its tests can land under a new SHA while a review note stays
+behind. A similar subject or patch can also hide substantive differences.
+Record which changes remain and the Git evidence in `--progress` if a real
+human decision is still needed. Preserve any independent approval requirement.
+
 The dashboard paints a blocked ticket red ("needs you") unless the block says
 otherwise, so name the actor whenever the owner is not the one who must act:
 
