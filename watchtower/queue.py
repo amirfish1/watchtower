@@ -2858,6 +2858,32 @@ def get(ident: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
+_REF_SHAPED = _re.compile(r"^[A-Za-z][A-Za-z0-9_]*-\d+(?::.*)?$")
+_EXTERNAL_ID = _re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9]+)+$")
+
+
+def find_by_external_id(token: str) -> List[Dict[str, Any]]:
+    """Local tickets naming ``token`` (an outside system's id such as
+    REQ-93cccf) as a whole word in their text, note or comments.
+
+    Only for tokens that are not ticket refs: a ref-shaped miss stays a miss.
+    Filers make their ids findable by writing them into the ticket.
+    """
+    token = str(token or "").strip()
+    if not _EXTERNAL_ID.match(token) or _REF_SHAPED.match(token):
+        return []
+    word = _re.compile(r"(?<![\w-])" + _re.escape(token) + r"(?![\w-])")
+    hits = []
+    for it in _load_unlocked(readonly=True).get("items", []):
+        texts = [it.get("text"), it.get("note")]
+        texts += [h.get("text") for h in it.get("history") or [] if isinstance(h, dict) and h.get("event") == "comment"]
+        if any(isinstance(t, str) and word.search(t) for t in texts):
+            import copy
+            from . import usage
+            hits.append(usage.attach(copy.deepcopy(it)))
+    return hits
+
+
 def update(ident: Any, **fields: Any) -> Optional[Dict[str, Any]]:
     """Patch arbitrary fields on an item. Used for triage edits (priority,
     readiness, value, etc.).

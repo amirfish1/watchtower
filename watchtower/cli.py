@@ -828,8 +828,17 @@ def cmd_find(args: argparse.Namespace) -> int:
         return 0
     item = q.get(args.ref)
     if not item:
-        print(f"not found: {_display_ref(args.ref)}", file=sys.stderr)
-        return 1
+        # Not a ticket ref: an outside id (REQ-93cccf) the filer wrote into
+        # the ticket text or a comment.
+        hits = q.find_by_external_id(args.ref)
+        if len(hits) > 1:
+            print(f"{args.ref} is named in {len(hits)} tickets: "
+                  + ", ".join(_display_ref(h) for h in hits), file=sys.stderr)
+            return 1
+        if not hits:
+            print(f"not found: {_display_ref(args.ref)}", file=sys.stderr)
+            return 1
+        item = hits[0]
     caller_worker, caller_session = _caller_identity(args)
     item_with_timeline = _mark_self(
         _with_timeline(item), caller_worker, caller_session
