@@ -452,11 +452,12 @@ def _legacy_ci_keys(items):
     """Reuse existing actionable alerts whose keys predate incident deduplication."""
     keys = {}
     for item in items:
-        old_key = item.get("dedupe_key", "")
+        old_key = item.get("dedupe_key") or ""
         if item.get("source") != "wt-watch" or item.get("duplicate_of") or not old_key.startswith("watch:"):
             continue
-        _, marker, filed = item.get("note", "").partition("\nEvidence: ")
-        if not marker or not filed.startswith("{") or "/actions/runs/" not in filed:
+        header, marker, filed = item.get("note", "").partition("\nEvidence: ")
+        if (not marker or header.endswith("\nReal data: False") or not filed.startswith("{")
+                or "/actions/runs/" not in filed):
             continue
         try:
             evidence = ast.literal_eval(filed.removesuffix(_FAILURE_FOOTER))
@@ -610,11 +611,14 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
                 dedupe_key = previous_key
         origins = ", ".join(original["ref"] for _, _, original in group)
         names = ", ".join(dict.fromkeys(b["spec"]["name"] for _, b, _ in group))
+        evidence_quality = ""
+        if result.get("real_data") is not True and _hosted_ci_key(result["evidence"]):
+            evidence_quality = "Real data: False\n"
         failure = q.enqueue(project=spec["queue"], source="wt-watch",
                             dedupe_key=dedupe_key, dedupe_while_active=predecessor,
                             title=f"Watch {spec['name']} failed ({spec['origin']})",
                             note=f"Originals: {origins}\nCheck: {names}\n"
-                                 f"Command: {spec['command']}\nWhere: {spec['where']}\n"
+                                 f"Command: {spec['command']}\nWhere: {spec['where']}\n{evidence_quality}"
                                  f"Evidence: {result['evidence']}{_FAILURE_FOOTER}")
         if incident_key:
             failure = _record_ci_contributors(q, failure, group)

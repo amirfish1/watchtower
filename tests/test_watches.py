@@ -696,6 +696,7 @@ def test_hosted_ci_incidents_share_alerts_across_repair_pins(env, tmp_path, lega
     # An unusable receipt falls back to the watch's own failure episode.
     receipts[first_name].write_text(json.dumps(dict(status="fail", real_data=False, evidence=evidence)))
     assert run(first_name)[first_name]["failure_ref"] not in {incident, retry, narrower}
+    assert report(evidence) == incident
 
 
 def test_hosted_ci_key_uses_repository_run_attempt_and_scope():
