@@ -220,14 +220,19 @@ class _DelegateHandler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", 0) or 0)
         body = json.loads(self.rfile.read(n) or b"{}")
         self.server.requests.append((self.path, body))
+        if self.path == "/api/commit-compact/offer":
+            # CCC's commit-compaction trial declines; queued replies stay
+            # for the delivery the test is about.
+            self._respond((200, {"ok": True, "taken": False}))
+            return
         self._respond()
 
     def do_GET(self):
         self.server.requests.append((self.path, None))
         self._respond()
 
-    def _respond(self):
-        status, payload = (
+    def _respond(self, fixed=None):
+        status, payload = fixed or (
             self.server.responses.pop(0)
             if self.server.responses else (200, {"ok": True})
         )
@@ -525,7 +530,9 @@ def test_delegate_delivery_payload(wt, delegate, monkeypatch):
     _disable_resume(wt, monkeypatch)
     res = wt.messages.send(SID_B, "over http", mode="steer")
     assert res["ok"] is True and res["transport"] == "delegate"
-    path, body = srv.requests[0]
+    # A Claude target is first offered to CCC's commit-compaction trial.
+    assert srv.requests[0][0] == "/api/commit-compact/offer"
+    path, body = srv.requests[1]
     assert path == "/api/inject-input"
     assert body == {"session_id": SID_B, "text": "over http", "mode": "steer",
                     "origin": "wt", "engine": "claude"}

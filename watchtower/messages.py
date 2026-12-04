@@ -2179,6 +2179,37 @@ def _deliver_notify(
             "error": "; ".join(errors)}
 
 
+_COMMIT_COMPACT_OFFER_TIMEOUT_S = 10.0
+
+
+def _offer_commit_compact(resolved: Dict[str, Any], text: str) -> Optional[Dict[str, Any]]:
+    """Let CCC's commit-compaction trial take a Claude message first.
+
+    CCC (preview flag ``commit_compact``, off by default) compacts a worker
+    whose last turn committed with a large context before delivering the
+    next message, and only accepts when it can own delivery safely. Returns
+    a delivery result when CCC took the message, else None (deliver as
+    usual). Any error also means None: the trial must never cost a message.
+    """
+    if resolved.get("engine") != "claude":
+        return None
+    base = _delegate_base()
+    sid = str(resolved.get("session_id") or "")
+    if not base or not sid:
+        return None
+    try:
+        data = _post_json(
+            base + "/api/commit-compact/offer",
+            {"session_id": sid, "text": text},
+            timeout_s=_COMMIT_COMPACT_OFFER_TIMEOUT_S,
+        )
+    except Exception:  # noqa: BLE001 - old CCC, CCC down, timeout: deliver as usual
+        return None
+    if isinstance(data, dict) and data.get("taken") is True:
+        return {"ok": True, "transport": "commit_compact"}
+    return None
+
+
 def _deliver_unreceipted(
     resolved: Dict[str, Any], text: str, mode: str = "send",
     *, force_queue: bool = False, prefer_uds: bool = False,
@@ -2206,6 +2237,9 @@ def _deliver_unreceipted(
             resolved, text, mode, force_queue=force_queue,
             delegate_timeout_s=delegate_timeout_s,
         )
+    taken = _offer_commit_compact(resolved, text)
+    if taken is not None:
+        return taken
     if prefer_uds:
         r = _deliver_uds(resolved, text)
         if r.get("ok"):
