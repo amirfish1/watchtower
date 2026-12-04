@@ -4252,35 +4252,51 @@ class GitHubIssuesBackend:
             # run's claim and close stamps instead of inheriting them (WT-42).
             for key in (*_CLAIM_META_KEYS, "closed_at"):
                 meta.pop(key, None)
-            meta.update({
+            claim = {
                 "claimed_by": str(session_id),
                 "claimed_machine": machine_tag(),
                 "claimed_at": _now_iso(),
-            })
+            }
             if session_uuid:
-                meta["claimed_session_id"] = str(session_uuid)
+                claim["claimed_session_id"] = str(session_uuid)
+            meta.update(claim)
             from .github_pipeline import PIPELINE_PROTO
             # Tells gating hosts this claimant honors the plan hold (OPS-203).
             self._usage_history(meta, number, "claim", session_id=str(session_uuid or ""),
                                 worker=str(session_id), pipeline=PIPELINE_PROTO,
                                 hist_proto=gha.HIST_PROTO)
             self._ensure_labels()
-            self._edit_body(item, body, meta,
-                            "--add-assignee", self.assignee,
-                            "--add-label", self.in_progress_label)
-            # Trust the persisted body, not our intent: a claim another host
-            # overwrote (or never landed) must fail, not report
-            # claimed_by_you (WT-20). claim_next moves to the next candidate.
-            claimed = self.get(ref)
+            write_error = None
+            try:
+                self._edit_body(item, body, meta,
+                                "--add-assignee", self.assignee,
+                                "--add-label", self.in_progress_label)
+            except GitHubBackendError as exc:
+                # gh can save the body before the label or assignee fails.
+                # Re-read the issue under the lock without retrying the write.
+                write_error = exc
+            try:
+                claimed = self.get(ref)
+            except GitHubBackendError as exc:
+                lookup = f"wt find {item['ref']} --worker {session_id} --json"
+                detail = f"{write_error}; verification failed: {exc}" if write_error else str(exc)
+                raise GitHubBackendError(
+                    f"{item['ref']} claim for {session_id} could not be verified. "
+                    f"Run `{lookup}` to check claimed_by_you before claiming again. {detail}"
+                ) from exc
+            # Verify this attempt's body and current status. A label or an
+            # assignee alone cannot establish ownership (WT-20).
             persisted = (_split_body_shared(claimed.get("_github_body") or "")[1]
                          if claimed else {})
-            if str(persisted.get("claimed_by") or "") != str(session_id):
+            if (not claimed or claimed.get("status") != "in_progress"
+                    or any(persisted.get(key) != value for key, value in claim.items())):
+                if write_error is not None:
+                    raise write_error
                 raise ValueError(
                     f"{ref} claim did not persist (claimed_by="
                     f"{persisted.get('claimed_by') or 'none'}); not claimed")
-            claimed["claimed_by"] = str(session_id)
-            claimed["claimed_machine"] = meta.get("claimed_machine")
-            claimed["status"] = "in_progress"
+            if write_error is not None:
+                _invalidate_list_cache(self.repo)
             return claimed
 
     @_serialized_body_write

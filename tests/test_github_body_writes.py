@@ -53,6 +53,7 @@ def test_comment_racing_a_claim_keeps_the_claim(tmp_path, monkeypatch):
 # tests play that writer by rewriting the fake gh state between our edit and
 # our verification re-read, from a body it read before our write.
 import json  # noqa: E402
+import subprocess  # noqa: E402
 
 import pytest  # noqa: E402
 
@@ -88,6 +89,46 @@ def _setup(tmp_path, monkeypatch):
     _drainable(config)
     ref = q.enqueue(project="GHI", note="race")["ref"]
     return state, q, ref, q._github_backend_for_project("GHI")
+
+
+@pytest.mark.parametrize("outcome", ["persisted", "rejected", "unconfirmed"])
+def test_claim_cli_reconciles_a_failed_github_edit(tmp_path, monkeypatch, capsys, outcome):
+    from watchtower import cli, github_backend as gb
+
+    _, q, ref, backend = _setup(tmp_path, monkeypatch)
+    next_ref = q.enqueue(project="GHI", note="second ticket")["ref"]
+    real_run = type(backend)._run_raw
+    edit_attempts = []
+
+    def run(self, args, *, body=None):
+        if args[:2] == ["issue", "edit"] and "--add-assignee" in args:
+            edit_attempts.append(args[2])
+            if outcome != "rejected":
+                # gh saved the body before failing the label/assignee update.
+                real_run(self, args[:args.index("--add-assignee")], body=body).check_returncode()
+            return subprocess.CompletedProcess(args, 1, "", "HTTP 403 API rate limit exceeded")
+        if outcome == "unconfirmed" and edit_attempts and args[:2] == ["issue", "view"]:
+            return subprocess.CompletedProcess(args, 1, "", "HTTP 503 Service unavailable")
+        return real_run(self, args, body=body)
+
+    monkeypatch.setattr(type(backend), "_run_raw", run)
+    claim = ["claim", "-q", "GHI", "--worker", "worker-1", "--json"]
+    if outcome == "persisted":
+        assert cli.main(claim) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["ref"] == ref
+        assert result["status"] == "in_progress"
+        assert result["claimed_by_you"] is True
+    else:
+        with pytest.raises(gb.GitHubBackendError, match="HTTP 403") as error:
+            cli.main(claim)
+        if outcome == "unconfirmed":
+            assert f"wt find {ref} --worker worker-1 --json" in str(error.value)
+
+    monkeypatch.setattr(type(backend), "_run_raw", real_run)
+    assert edit_attempts == [str(q.get(ref)["number"])]
+    assert q.get(ref)["status"] == ("open" if outcome == "rejected" else "in_progress")
+    assert q.get(next_ref)["status"] == "open"
 
 
 def test_cross_host_stale_write_after_claim_is_reapplied(tmp_path, monkeypatch):
