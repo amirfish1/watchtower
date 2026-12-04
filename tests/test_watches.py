@@ -614,6 +614,107 @@ def test_identically_executing_watches_run_once_and_file_one_ticket(env, tmp_pat
     assert {r["status"] for r in results} == {"pending"}
 
 
+@pytest.mark.parametrize("legacy_alert", [False, True])
+def test_hosted_ci_incidents_share_alerts_across_repair_pins(env, tmp_path, legacy_alert):
+    q, cli, *_ = env
+    evidence = dict(url="https://github.com/amirfish1/BYM-Finie/actions/runs/47331347667",
+                    sha="85cae8f594588de17856a412300b92be9f577306", attempt=1,
+                    conclusion="failure", checks={
+                        "serial-tests": "failure", "unit-tests": "failure", "test": "failure",
+                        "BookYourMat typecheck": "success", "BookYourMat full tsc (incl. tests)": "success",
+                        "lint": "success", "build": "success",
+                        "BookYourMat e2e smoke (booking flows)": "success",
+                        "BookYourMat security retest (real credential retirement)": "success",
+                    })
+    watches_by_pin = {
+        "bymops-4163-hosted-next-ci": "8797a0510b784c3b36a8dbfb5e24e272c4bbf2a4",
+        "bymops-4059-hosted-next-ci": "e92cbecbcb2c3ec038e9495ac1f0804096a5aa31",
+    }
+    origins, receipts = {}, {}
+    for name, pin in watches_by_pin.items():
+        receipt = receipts[name] = tmp_path / f"{pin}.json"
+        receipt.write_text(json.dumps(dict(status="fail", real_data=True, evidence=evidence)))
+        command = shlex.join([sys.executable, "-c", "from pathlib import Path; import sys; "
+                              "print(Path(sys.argv[1]).read_text())", str(receipt)])
+        watches.register(name, command=command, cwd=str(tmp_path), where="test host",
+                         schedule="every minute", queue="WATCH-FAIL", every=60)
+        ref = origins[name] = _ticket(q, env[4])
+        assert cli.main(["close", ref, "--worker", "w1", "--no-code", "--summary", "Watching",
+                         "--watch", name]) == 0
+
+    first_name, other_name = watches_by_pin
+
+    def alerts():
+        return q.list_items(project="WATCH-FAIL")
+
+    def run(name=""):
+        return {r["check"]: r for r in watches.run(
+            name, items=[*(q.get(ref) for ref in origins.values()), *alerts()], limit=None)}
+
+    if legacy_alert:
+        old = q.enqueue(project="WATCH-FAIL", source="wt-watch", title="Existing hosted CI alert",
+                        dedupe_key=f"watch:{origins[first_name]}:{first_name}:0",
+                        note=f"Command: old check\nEvidence: {evidence}{watches._FAILURE_FOOTER}")
+        assert q.close(old["ref"], resolution="Already investigated")
+
+    # The cohorts execute in separate scheduler calls. Each keeps its own
+    # failure receipt and the incident records both contributions exactly once.
+    first = run(first_name)[first_name]
+    incident = first["failure_ref"]
+    if legacy_alert:
+        assert incident == old["ref"]
+    assert run(other_name)[other_name]["failure_ref"] == incident
+    assert run(first_name)[first_name]["failure_ref"] == incident
+    assert run(other_name)[other_name]["failure_ref"] == incident
+    assert [ticket["ref"] for ticket in alerts()] == [incident]
+    saved = q.get(incident)
+    assert {event["text"] for event in saved["history"]
+            if event.get("text", "").startswith("Hosted CI watch observations: ")} == {
+                f"Hosted CI watch observations: {name} ({ref})" for name, ref in origins.items()
+            }
+    assert sum(event.get("text", "").startswith("Hosted CI watch observations: ")
+               for event in saved["history"]) == 2
+    for name, ref in origins.items():
+        last = watches._load()["bindings"][f"{ref}:{name}"]["last"]
+        assert last["real_data"] is True and last["evidence"] == evidence
+        assert last["failure_ref"] == incident
+
+    # A new attempt and different check coverage are distinct incidents even
+    # while the first alert is actionable. The other pin keeps its old receipt.
+    def report(value):
+        receipts[first_name].write_text(json.dumps(dict(status="fail", real_data=True, evidence=value)))
+        return run(first_name)[first_name]["failure_ref"]
+
+    retry = report(dict(evidence, attempt=2))
+    narrower = report(dict(evidence, checks={"unit-tests": "failure"}))
+    assert len({incident, retry, narrower}) == 3
+    assert run(other_name)[other_name]["failure_ref"] == incident
+    if not legacy_alert:
+        assert q.close(incident, resolution="Investigated")
+    assert report(evidence) == incident
+
+    # An unusable receipt falls back to the watch's own failure episode.
+    receipts[first_name].write_text(json.dumps(dict(status="fail", real_data=False, evidence=evidence)))
+    assert run(first_name)[first_name]["failure_ref"] not in {incident, retry, narrower}
+
+
+def test_hosted_ci_key_uses_repository_run_attempt_and_scope():
+    evidence = dict(url="https://github.com/owner/repo/actions/runs/123", attempt=1,
+                    conclusion="failure", checks={"test": "failure", "lint": "success"})
+    key = watches._hosted_ci_key(evidence)
+    assert key
+    assert watches._hosted_ci_key(dict(evidence, url=evidence["url"].replace("owner/repo", "Owner/Repo"),
+                                      checks={"lint": None, "test": "failure"})) == key
+    for changed in (dict(url=evidence["url"].replace("owner/repo", "owner/other")),
+                    dict(url=evidence["url"].replace("/123", "/124")), dict(attempt=2),
+                    dict(checks={"test": "failure"})):
+        assert watches._hosted_ci_key(dict(evidence, **changed)) not in ("", key)
+    assert watches._hosted_ci_key(dict(url=evidence["url"], attempt=1, cloud_job="failure",
+                                      cloud_unit_tests="failure", test_jobs=evidence["checks"])) not in ("", key)
+    assert not watches._hosted_ci_key(dict(evidence, attempt=True))
+    assert not watches._hosted_ci_key(dict(evidence, checks={}))
+
+
 def test_scheduled_pass_runs_every_due_check_not_one_per_tick(env, tmp_path, monkeypatch):
     """Regression for OPS-1087: one check per daemon tick starved 15-minute watches."""
     q, cli, _a, _ov, name = env

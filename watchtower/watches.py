@@ -6,6 +6,7 @@ The scheduler runs checks; no result reopens the original ticket.
 """
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import hashlib
 import json
@@ -419,6 +420,62 @@ def _execution_key(spec):
     return tuple(spec.get(k) for k in ("command", "cwd", "where", "queue", "every"))
 
 
+_ACTIONS_RUN = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/actions/runs/([1-9][0-9]*)",
+                          re.ASCII)
+_CI_INCIDENT_PREFIX = "watch-ci:"
+
+
+def _hosted_ci_key(evidence):
+    """Identify hosted CI receipts by repository, run, attempt and check coverage."""
+    if not isinstance(evidence, dict):
+        return ""
+    url, attempt = evidence.get("url"), evidence.get("attempt")
+    run = _ACTIONS_RUN.fullmatch(url) if isinstance(url, str) else None
+    if not run or type(attempt) is not int or attempt < 1:
+        return ""
+    # The hosted CI producer reports either full job coverage or the
+    # narrower Cloud unit-tests receipt plus the hosted test jobs.
+    if "conclusion" in evidence:
+        scope, checks = "full-ci", evidence.get("checks")
+    elif {"cloud_job", "cloud_unit_tests"} <= evidence.keys():
+        scope, checks = "cloud-and-tests", evidence.get("test_jobs")
+    else:
+        return ""
+    if not isinstance(checks, dict) or not checks or not all(
+            isinstance(check, str) and check.strip() for check in checks):
+        return ""
+    identity = (run[1].lower(), run[2], attempt, scope, sorted(checks))
+    return _CI_INCIDENT_PREFIX + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def _legacy_ci_keys(items):
+    """Reuse existing actionable alerts whose keys predate incident deduplication."""
+    keys = {}
+    for item in items:
+        old_key = item.get("dedupe_key", "")
+        if item.get("source") != "wt-watch" or item.get("duplicate_of") or not old_key.startswith("watch:"):
+            continue
+        _, marker, filed = item.get("note", "").partition("\nEvidence: ")
+        if not marker or not filed.startswith("{") or "/actions/runs/" not in filed:
+            continue
+        try:
+            evidence = ast.literal_eval(filed.removesuffix(_FAILURE_FOOTER))
+        except (SyntaxError, ValueError):
+            continue  # Legacy ticket notes can be clipped.
+        if incident := _hosted_ci_key(evidence):
+            keys.setdefault((item["project"], incident), old_key)
+    return keys
+
+
+def _record_ci_contributors(q, failure, group):
+    contributors = sorted({(bound["spec"]["name"], original["ref"]) for _, bound, original in group})
+    text = "Hosted CI watch observations: " + ", ".join(f"{name} ({ref})" for name, ref in contributors)
+    if any(event.get("event") == "comment" and event.get("text") == text
+           for event in failure.get("history", [])):
+        return failure
+    return q.comment(failure["ref"], text, by="system") or failure
+
+
 # Checks run in parallel subprocesses; queue and registry writes stay serial.
 SCHEDULER_WORKERS = 4
 
@@ -471,8 +528,15 @@ def run(name="", *, now=None, items=None, limit=1, workers=1):
             due.append((peers, group, spec))
             if limit is not None and len(due) >= limit:
                 break
+        legacy_ci_keys = None
         for (peers, group, spec), result in _execute_all(due, workers, now):
-            _record(peers, group, spec, dict(result, at=now), by_ref, results, q, related)
+            incident = ""
+            if result["status"] == "fail" and result.get("real_data") is True:
+                incident = _hosted_ci_key(result["evidence"])
+            if incident and legacy_ci_keys is None:
+                legacy_ci_keys = _legacy_ci_keys(items)
+            incident_key = legacy_ci_keys.get((spec["queue"], incident), incident) if incident else ""
+            _record(peers, group, spec, dict(result, at=now), by_ref, results, q, related, incident_key)
     return results
 
 
@@ -509,7 +573,7 @@ def _execute_all(due, workers, batch_at):
             yield futures[future], future.result()
 
 
-def _record(peers, group, spec, result, by_ref, results, q, related):
+def _record(peers, group, spec, result, by_ref, results, q, related, incident_key):
     _, representative, _ = max(peers, key=lambda row: (
         row[1].get("episode", 0), row[1].get("last", {}).get("at", 0)))
     episode = representative.get("episode", 0)
@@ -528,7 +592,14 @@ def _record(peers, group, spec, result, by_ref, results, q, related):
         previous_key = (previous or {}).get("dedupe_key", "")
         # Older registration replacements advanced the episode but
         # could leave the previous revision's failure ref in place.
-        if previous_key.endswith(f":{episode}"):
+        if incident_key:
+            dedupe_key = incident_key
+            # Keep the execution group's next generic alert off any legacy
+            # key it previously used or just adopted for a hosted incident.
+            if any(key.startswith("watch:") and key.endswith(f":{episode}")
+                   for key in (previous_key, incident_key)):
+                episode += 1
+        elif previous_key.startswith("watch:") and previous_key.endswith(f":{episode}"):
             # A closed alert covered only the evidence it filed; a check
             # that stays red must still surface materially new evidence.
             if (pending_after_failure and _new_failure_evidence(previous, result["evidence"])) or (
@@ -545,6 +616,8 @@ def _record(peers, group, spec, result, by_ref, results, q, related):
                             note=f"Originals: {origins}\nCheck: {names}\n"
                                  f"Command: {spec['command']}\nWhere: {spec['where']}\n"
                                  f"Evidence: {result['evidence']}{_FAILURE_FOOTER}")
+        if incident_key:
+            failure = _record_ci_contributors(q, failure, group)
         if failure["ref"] != failure_ref:
             if predecessor:
                 episode += 1
@@ -572,9 +645,9 @@ def _record(peers, group, spec, result, by_ref, results, q, related):
         _save(current)
     if failure:
         # A failure ticket closed with this same watch is one of its origins.
-        for _, _, original in (row for row in group if row[2]["ref"] != failure["ref"]):
+        for _, bound, original in (row for row in group if row[2]["ref"] != failure["ref"]):
             related.confirm(failure, original, "earlier-attempt",
-                            f"Registered check {spec['name']} failed: {result['evidence']}", "watchtower-watch")
+                            f"Registered check {bound['spec']['name']} failed: {result['evidence']}", "watchtower-watch")
 
 
 _runner = None
