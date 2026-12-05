@@ -357,6 +357,65 @@ def test_permanent_audit_cannot_pass_without_current_claim_liveness(wt_env,monke
     assert namespace['audit']()['status']==expected
 
 
+@pytest.mark.parametrize('heartbeat_age,store_idle,route,expected', [
+    (60, 3600, 'none', 'pass'),
+    (2100, 2100, 'none', 'pending'),
+    (3600, 3600, 'none', 'fail'),
+    (3600, 3600, 'open', 'pending'),
+    (3600, 3600, 'recently-closed', 'pending'),
+    (3600, 3600, 'closed', 'fail'),
+    (3600, 3600, 'exhausted', 'fail'),
+    (3600, 3600, 'prior-claim', 'fail'),
+    (None, 3600, 'none', 'pending'),
+    (None, 8000, 'none', 'fail'),
+])
+def test_audit_foreign_claim_follows_backstop_recovery(
+    wt_env, monkeypatch, heartbeat_age, store_idle, route, expected,
+):
+    import runpy
+    from datetime import datetime, timezone
+    from pathlib import Path
+    from watchtower import liveness, watches
+
+    now = 1_800_000_000
+
+    def ago(seconds):
+        return datetime.fromtimestamp(now - seconds, tz=timezone.utc).isoformat()
+
+    item = dict(
+        ref='AUDIT-1', project='AUDIT', status='in_progress',
+        claimed_by='worker', claimed_machine='owning-host',
+        claimed_session_id='session', claimed_at=ago(9000), updated_at=ago(store_idle),
+    )
+    if heartbeat_age is not None:
+        item['claim_heartbeat'] = dict(
+            machine='owning-host', claimed_by='worker', session_id='session',
+            at=ago(heartbeat_age),
+        )
+    items = [item]
+    if route != 'none':
+        generation = dict(item, claimed_session_id='previous') if route == 'prior-claim' else item
+        route_key = liveness._owner_route_key(generation)
+        route_count = liveness.OWNER_ROUTE_MAX if route == 'exhausted' else 1
+        for number in range(1, route_count + 1):
+            items.append(dict(
+                ref=f'OPS-{number}', project='OPS', dedupe_key=f'{route_key}#{number}',
+                status='open' if route in ('open', 'prior-claim') else 'closed',
+                closed_at=ago(300 if route == 'recently-closed' else 2500),
+            ))
+
+    monkeypatch.setattr(liveness.time, 'time', lambda: now)
+    monkeypatch.setattr(liveness, 'stall_s', lambda: 1800)
+    monkeypatch.setattr(watches, 'inventory', lambda: (items, []))
+    audit = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/audit-no-parking.py'))['audit']
+    result = audit()
+
+    assert result['status'] == expected
+    if expected == 'pending':
+        assert result['evidence']['violations'] == []
+        assert result['evidence']['foreign_claims_pending'][0]['ref'] == item['ref']
+
+
 @pytest.mark.parametrize('question,expected', [
     ('Choose whether to release the unstaffed work?', 'pass'),
     ('Await coordinator completion', 'fail'),
