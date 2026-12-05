@@ -34,6 +34,16 @@ def hermetic_persistent_storage(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolated_watch_scheduler(monkeypatch):
+    """Keep reconcile's background scheduler from outliving test storage."""
+    from watchtower import watches
+
+    schedule = watches.schedule
+    monkeypatch.setattr(watches, "schedule", lambda: None)
+    return schedule
+
+
+@pytest.fixture(autouse=True)
 def hermetic_config_paths(tmp_path, monkeypatch):
     """A host's real ~/.watchtower/queue-config.json must never be an input.
 

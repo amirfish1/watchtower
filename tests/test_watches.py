@@ -716,7 +716,9 @@ def test_hosted_ci_key_uses_repository_run_attempt_and_scope():
     assert not watches._hosted_ci_key(dict(evidence, checks={}))
 
 
-def test_scheduled_pass_runs_every_due_check_not_one_per_tick(env, tmp_path, monkeypatch):
+def test_scheduled_pass_runs_every_due_check_not_one_per_tick(
+    env, tmp_path, monkeypatch, isolated_watch_scheduler,
+):
     """Regression for OPS-1087: one check per daemon tick starved 15-minute watches."""
     q, cli, _a, _ov, name = env
     names = [f"due-check-{n}" for n in range(6)]
@@ -732,8 +734,9 @@ def test_scheduled_pass_runs_every_due_check_not_one_per_tick(env, tmp_path, mon
                      *[arg for check_name in names for arg in ("--watch", check_name)]]) == 0
     # The daemon's GitHub list cache owns live inventory; this test owns scheduling.
     monkeypatch.setattr(watches, "inventory", lambda: ([q.get(ref)], []))
-    watches.schedule()
+    isolated_watch_scheduler()
     watches._runner.join(timeout=60)
+    assert not watches._runner.is_alive()
     receipts = {b["spec"]["name"]: b.get("last", {}) for b in watches._load()["bindings"].values()}
     assert {n for n, last in receipts.items() if last.get("status") == "pending"} == set(names)
     assert q.get(ref)["status"] == "closed"

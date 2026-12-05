@@ -116,6 +116,42 @@ def no_real_message_delivery(monkeypatch):
     return sent
 
 
+def test_reconcile_cannot_overwrite_watch_registry_after_fixture_scope(wt, monkeypatch):
+    from watchtower import watches
+
+    ambient_store = wt.tmp / "ambient.json"
+    test_store = wt.tmp / "queue.json"
+    ambient_registry = ambient_store.with_suffix(".watches.json")
+    original = b'{"checks":{"existing":{}},"bindings":{}}'
+    ambient_registry.write_bytes(original)
+    monkeypatch.setenv("WATCHTOWER_STORE", str(ambient_store))
+    monkeypatch.setattr(watches, "_runner", None)
+    monkeypatch.setattr(watches, "inventory", lambda: ([], []))
+    save = watches._save
+    saving = threading.Event()
+    release = threading.Event()
+
+    def pause_before_save(data):
+        saving.set()
+        if release.wait(timeout=5):
+            save(data)
+
+    monkeypatch.setattr(watches, "_save", pause_before_save)
+    try:
+        with monkeypatch.context() as scope:
+            scope.setenv("WATCHTOWER_STORE", str(test_store))
+            wt.workers.reconcile_once()
+            if watches._runner is not None:
+                assert saving.wait(timeout=5)
+    finally:
+        release.set()
+        if watches._runner is not None:
+            watches._runner.join(timeout=5)
+            assert not watches._runner.is_alive()
+
+    assert ambient_registry.read_bytes() == original
+
+
 # --------------------------------------------------------------------------- helpers
 def _dead_pid():
     """A pid guaranteed not to be running (a child we just reaped)."""
