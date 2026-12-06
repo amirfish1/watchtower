@@ -2748,6 +2748,24 @@ def test_request_stop_makes_claim_return_stop(wt):
     assert item and item.get("ref") == "Q-1"
 
 
+def test_explicit_cli_claim_honors_zombie_stop(wt, capsys):
+    from watchtower import cli
+
+    wt.config.set_auto_drain("Q", True)
+    item = _make_queue_stuck(wt, "Q")
+    rec = _live_worker(wt, "Q")
+    worker_id = rec["worker_id"]
+    _set_worker_started_at(wt, rec, "2000-01-01T00:00:00Z")
+    assert wt.workers.release_zombie_workers(queue="Q")
+
+    args = _claim_ns("Q", worker_id, json_out=True)
+    args.ref = item["ref"]
+    assert cli.cmd_claim(args) == 0
+    assert json.loads(capsys.readouterr().out) == {"stop": True}
+    assert wt.q.get(item["ref"])["status"] == "open"
+    assert not (wt.workers.STOP_SIGNALS_DIR / worker_id).exists()
+
+
 def test_release_workers_by_engine_keeps_active_ticket_for_worker(wt):
     """A requested engine rotation finishes the active ticket, then stops."""
     rec = _live_worker(wt, "Q")
@@ -5295,6 +5313,100 @@ def test_release_zombie_skips_worker_holding_ticket(wt):
     wt.q.claim_by_ref(wt.q.list_items(project="Q")[0]["ref"], rec["worker_id"])
 
     assert wt.workers.release_zombie_workers(queue="Q") == []
+
+
+@pytest.mark.parametrize("claim_by_ref", [False, True])
+def test_zombie_sweep_skips_worker_publishing_claim(wt, monkeypatch, claim_by_ref):
+    wt.config.set_auto_drain("Q", True)
+    item = _make_queue_stuck(wt, "Q")
+    rec = _live_worker(wt, "Q")
+    worker_id = rec["worker_id"]
+    _set_worker_started_at(wt, rec, "2000-01-01T00:00:00Z")
+    save = wt.q._save_unlocked
+    sweep_results = []
+
+    def sweep_before_claim_is_visible(data):
+        sweep_results.append(wt.workers.release_zombie_workers(queue="Q"))
+        save(data)
+
+    monkeypatch.setattr(wt.q, "_save_unlocked", sweep_before_claim_is_visible)
+    if claim_by_ref:
+        claim = wt.q.claim_by_ref(item["ref"], worker_id)
+    else:
+        claim = wt.q.claim_next(worker_id, project="Q")
+
+    assert claim["ref"] == item["ref"]
+    assert sweep_results == [[]]
+    assert not wt.workers._released_at(worker_id)
+    assert not (wt.workers.STOP_SIGNALS_DIR / worker_id).exists()
+    assert not _activity_lines(wt, "ZOMBIE_RELEASE")
+
+
+@pytest.mark.parametrize("live_read", ["active_claim", "uncertain", "empty"])
+def test_zombie_sweep_checks_github_when_snapshot_has_no_claim(wt, monkeypatch, live_read):
+    wt.config.set_auto_drain("Q", True)
+    _make_queue_stuck(wt, "Q")
+    rec = _live_worker(wt, "Q")
+    worker_id = rec["worker_id"]
+    _set_worker_started_at(wt, rec, "2000-01-01T00:00:00Z")
+    claim = {"project": "Q", "status": "in_progress", "claimed_session_id": rec["session_id"]}
+    def list_items(*, fresh=False, strict=False, **_):
+        if not (fresh and strict):
+            return []
+        if live_read == "uncertain":
+            raise OSError("live listing failed")
+        return [claim] if live_read == "active_claim" else []
+
+    backend = SimpleNamespace(list_items=list_items)
+    monkeypatch.setattr(wt.health, "all_status", lambda: [{"queue": "Q", "stuck": True}])
+    monkeypatch.setattr(wt.q, "_github_projects", lambda: ["Q"])
+    monkeypatch.setattr(wt.q, "_github_backend_for_project", lambda _: backend)
+
+    released = wt.workers.release_zombie_workers(queue="Q")
+
+    should_release = live_read == "empty"
+    assert bool(released) == should_release
+    assert bool(wt.workers._released_at(worker_id)) == should_release
+    assert (wt.workers.STOP_SIGNALS_DIR / worker_id).exists() == should_release
+
+
+def test_zombie_candidates_share_one_fresh_github_read(wt, monkeypatch):
+    from watchtower.github_backend import GitHubIssuesBackend, _body_with_metadata
+
+    wt.config.set_auto_drain("Q", True)
+    stopped = _live_worker(wt, "Q")
+    active = _live_worker(wt, "Q")
+    for worker in (stopped, active):
+        _set_worker_started_at(wt, worker, "2000-01-01T00:00:00Z")
+    backend = GitHubIssuesBackend("Q", repo="owner/repo", partition_by_label=False)
+    fresh_reads = []
+
+    def list_issues(state, *, fresh=False, strict=False, snapshot_only=False):
+        if snapshot_only:
+            return []
+        assert fresh and strict
+        fresh_reads.append(state)
+        if state == "closed":
+            return []
+        return [{
+            "number": 1, "title": "Active work", "state": "OPEN",
+            "body": _body_with_metadata("", {"claimed_by": active["worker_id"]}),
+        }]
+
+    monkeypatch.setattr(backend, "_list_issues", list_issues)
+    monkeypatch.setattr(wt.health, "all_status", lambda: [{"queue": "Q", "stuck": True}])
+    monkeypatch.setattr(wt.q, "_github_backend_for_project", lambda _: backend)
+
+    # A capped open listing cannot establish that the other worker is idle.
+    monkeypatch.setenv("WATCHTOWER_GH_LIST_LIMIT", "1")
+    assert wt.workers.release_zombie_workers(queue="Q") == []
+    assert fresh_reads == ["open"]
+
+    monkeypatch.setenv("WATCHTOWER_GH_LIST_LIMIT", "2")
+    fresh_reads.clear()
+    released = wt.workers.release_zombie_workers(queue="Q")
+    assert [worker["worker_id"] for worker in released] == [stopped["worker_id"]]
+    assert fresh_reads == ["open", "closed"]
 
 
 def test_release_zombie_skips_unstuck_queue(wt):

@@ -2942,6 +2942,40 @@ def release_idle_workers(max_idle_s: float = RELEASE_IDLE_S,
     return released
 
 
+_ZOMBIE_QUOTA_REASON = "engine usage limit"
+
+
+def _zombie_worker_has_progress(items, worker, failure_reason):
+    identities = {worker.get("worker_id"), worker.get("session_id")} - {None, ""}
+    started = worker.get("started_at")
+    for item in items:
+        status = item.get("status")
+        if status == "in_progress" and identities.intersection(
+            (item.get("claimed_by"), item.get("claimed_session_id"))
+        ):
+            return True
+        # A real usage limit still retires the worker once its claim is clear.
+        if (status == "closed" and started and failure_reason != _ZOMBIE_QUOTA_REASON
+                and str(item.get("closed_at") or "") >= started
+                and identities.intersection((item.get("closed_by"), item.get("closed_session_id")))):
+            return True
+    return False
+
+
+def _log_zombie_release_failure(queue, reconcile_id, exc, worker_id="", session_id=""):
+    from .queue import _log_many
+
+    _log_many([(
+        "ZOMBIE_RELEASE_FAIL",
+        _audit_detail(
+            reconcile_id=reconcile_id or "none", queue=queue,
+            worker_id=worker_id or "none", session_id=session_id or "none",
+            error=f"{type(exc).__name__}: {exc}",
+        ),
+        queue,
+    )])
+
+
 def release_zombie_workers(queue: Optional[str] = None,
                            reconcile_id: str = "") -> List[Dict[str, Any]]:
     """Release live workers that are alive but making no queue progress.
@@ -2960,7 +2994,7 @@ def release_zombie_workers(queue: Optional[str] = None,
 
     Returns the list of released workers.
     """
-    from . import config, health, queue as _q
+    from . import health, queue as _q
     from .queue import _log_many
 
     now = time.time()
@@ -2975,21 +3009,7 @@ def release_zombie_workers(queue: Optional[str] = None,
     except Exception:
         stuck_queues = set()
 
-    released: List[Dict[str, Any]] = []
-    try:
-        items = _q.list_items(readonly=True)
-    except Exception:
-        items = []
-
-    in_progress_by_claimant: Dict[str, Dict[str, Any]] = {}
-    for it in items:
-        if it.get("status") != "in_progress":
-            continue
-        for field in ("claimed_by", "claimed_session_id"):
-            key = str(it.get(field) or "")
-            if key:
-                in_progress_by_claimant[key] = it
-
+    candidates_by_queue: Dict[str, List[Tuple[Dict[str, Any], Optional[str], float]]] = {}
     for w in worker_rows:
         if not w.get("alive") or w.get("kind") == "adhoc":
             continue
@@ -2999,7 +3019,7 @@ def release_zombie_workers(queue: Optional[str] = None,
         if _worker_released(w):
             continue
         failure_reason = _classify_zombie_log(str(w.get("log") or ""))
-        quota_blocked = failure_reason == "engine usage limit"
+        quota_blocked = failure_reason == _ZOMBIE_QUOTA_REASON
         if q_name not in stuck_queues and not quota_blocked:
             continue
 
@@ -3016,45 +3036,52 @@ def release_zombie_workers(queue: Optional[str] = None,
         if age_s < threshold and not quota_blocked:
             continue
 
-        worker_id = str(w.get("worker_id") or "")
-        session_id = str(w.get("session_id") or "")
-        if in_progress_by_claimant.get(worker_id) or in_progress_by_claimant.get(session_id):
+        if not w.get("worker_id") or not q_name:
             continue
+        candidates_by_queue.setdefault(q_name, []).append((w, failure_reason, age_s))
 
-        # A worker that already closed something since it started is making
-        # progress; the normal idle-release path can handle its rest periods.
-        closed_since_start = False
-        if started:
-            for it in items:
-                if it.get("status") != "closed":
-                    continue
-                closed_by = str(it.get("closed_by") or "")
-                closed_session = str(it.get("closed_session_id") or "")
-                if worker_id not in (closed_by, closed_session):
-                    continue
-                closed_at = str(it.get("closed_at") or "")
-                if closed_at and closed_at >= started:
-                    closed_since_start = True
-                    break
-        if closed_since_start and not quota_blocked:
-            continue
-
+    stopped = []
+    for q_name, candidates in candidates_by_queue.items():
         try:
-            stop_path = request_stop(worker_id)
+            # A snapshot can spare productive workers a live GitHub read. Its
+            # silence is never permission to detach a worker.
+            snapshot = _q.list_items(project=q_name, snapshot_only=True, readonly=True)
+            with ExitStack() as claim_locks:
+                locked = []
+                for worker, failure_reason, age_s in candidates:
+                    if _zombie_worker_has_progress(snapshot, worker, failure_reason):
+                        continue
+                    worker_id = worker["worker_id"]
+                    # Don't wait for a claim in flight. Keep each acquired lock
+                    # through the shared live read and its stop decision.
+                    acquired = claim_locks.enter_context(claim_stop_lock(worker_id, blocking=False))
+                    if acquired and not _released_at(worker_id):
+                        locked.append((worker, failure_reason, age_s))
+                if not locked:
+                    continue
+                quota_only = all(reason == _ZOMBIE_QUOTA_REASON for _, reason, _ in locked)
+                items = _q.list_items(
+                    project=q_name, status="in_progress" if quota_only else None,
+                    fresh=True, strict=True, readonly=True, require_complete_open=True,
+                )
+                for worker, failure_reason, age_s in locked:
+                    if _zombie_worker_has_progress(items, worker, failure_reason):
+                        continue
+                    try:
+                        request_stop(worker["worker_id"])
+                    except Exception as exc:
+                        _log_zombie_release_failure(q_name, reconcile_id, exc,
+                                                    worker["worker_id"], worker.get("session_id"))
+                    else:
+                        stopped.append((worker, failure_reason, age_s))
         except Exception as exc:
-            _log_many([(
-                "ZOMBIE_RELEASE_FAIL",
-                _audit_detail(
-                    reconcile_id=reconcile_id or "none",
-                    queue=q_name,
-                    worker_id=worker_id,
-                    session_id=session_id,
-                    error=f"{type(exc).__name__}: {exc}",
-                ),
-                q_name,
-            )])
-            continue
+            _log_zombie_release_failure(q_name, reconcile_id, exc)
 
+    released: List[Dict[str, Any]] = []
+    for w, failure_reason, age_s in stopped:
+        q_name = w["queue"]
+        worker_id = w["worker_id"]
+        session_id = str(w.get("session_id") or "")
         if failure_reason:
             log_path = Path(str(w.get("log") or ""))
             _record_launch_failure(
@@ -3063,7 +3090,7 @@ def release_zombie_workers(queue: Optional[str] = None,
                 worker_id=worker_id,
                 pid=int(w.get("pid") or 0),
                 log_path=log_path,
-                reason=(failure_reason if failure_reason == "engine usage limit"
+                reason=(failure_reason if failure_reason == _ZOMBIE_QUOTA_REASON
                         else f"zombie worker: {failure_reason}"),
                 model=str(w.get("model") or ""),
             )
@@ -6110,6 +6137,39 @@ def build_drain_command(
     if effort:
         argv += ["--effort", effort]
     return argv
+
+
+@contextmanager
+def claim_stop_lock(worker_id: str, *, blocking: bool = True):
+    """Serialize claim publication with the zombie sweep on this host."""
+    if fcntl is None:
+        # Allow claims where flock is unavailable, and decline zombie stops.
+        yield blocking
+        return
+    lock_dir = STOP_SIGNALS_DIR / ".claim-locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha256(worker_id.encode("utf-8")).hexdigest()
+    with (lock_dir / key).open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError:
+            if blocking:
+                raise
+            yield False
+        else:
+            yield True  # Closing the descriptor releases the lock.
+
+
+def consume_claim_stop(worker_id: str) -> bool:
+    """Consume the reconciler's one-shot stop signal."""
+    signal = STOP_SIGNALS_DIR / worker_id
+    if not signal.exists():
+        return False
+    try:
+        signal.unlink()
+    except OSError:
+        pass
+    return True
 
 
 def request_stop(worker_id: str) -> Path:

@@ -3464,6 +3464,7 @@ class GitHubIssuesBackend:
         strict: bool = False,
         blocked_only: bool = False,
         snapshot_only: bool = False,
+        require_complete_open: bool = False,
     ) -> List[Dict[str, Any]]:
         from . import usage
         open_raw = (
@@ -3471,6 +3472,8 @@ class GitHubIssuesBackend:
                               **({"snapshot_only": True} if snapshot_only else {}))
             if status != "closed" else None
         )
+        if require_complete_open and open_raw is not None and len(open_raw) >= _list_limit():
+            raise GitHubBackendError(f"{self.repo} open issue list may be truncated")
         closed_raw = (
             self._list_issues("closed", fresh=fresh, strict=strict,
                               **({"snapshot_only": True} if snapshot_only else {}))

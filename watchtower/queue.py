@@ -2654,12 +2654,16 @@ def list_items(
     raise_on_error: bool = False,
     snapshot_only: bool = False,
     readonly: bool = False,
+    require_complete_open: bool = False,
 ) -> List[Dict[str, Any]]:
     """List tickets; snapshot_only is a best-effort local hint, never write authority.
 
     ``readonly=True`` returns the shared parsed tickets (in a fresh list)
     instead of a private copy of the whole store. Only for callers that
-    never modify a returned ticket; an unscoped copy costs ~0.25 s."""
+    never modify a returned ticket; an unscoped copy costs ~0.25 s.
+    ``require_complete_open=True`` rejects a potentially capped GitHub open
+    list. Combine it with ``fresh=True, strict=True`` for release decisions.
+    """
     if project:
         backend = _github_backend_for_project(project)
         if backend is not None:
@@ -2667,6 +2671,7 @@ def list_items(
                 status=status, lane=lane, fresh=fresh, strict=strict,
                 **({"blocked_only": True} if blocked_only else {}),
                 **({"snapshot_only": True} if snapshot_only else {}),
+                **({"require_complete_open": True} if require_complete_open else {}),
             )
     # Scoped readers need private results, not a private copy of every queue's
     # archive. The normalized memo is immutable to this filtering operation.
@@ -2705,6 +2710,7 @@ def list_items(
                             status=status, lane=lane, fresh=fresh, strict=strict,
                             **({"blocked_only": True} if blocked_only else {}),
                             **({"snapshot_only": True} if snapshot_only else {}),
+                            **({"require_complete_open": True} if require_complete_open else {}),
                         )
                     )
                 except Exception as e:
@@ -3642,26 +3648,26 @@ def claim_next(
     """
     if not session_id:
         raise ValueError("session_id is required")
-    from . import config
+    from . import config, workers
     config.require_work_queue(project)
     _verify_worker_live(session_id, session_uuid)
-    # A reconciler stop signal is a durable, queue-scoped release. It must win
-    # over a racing enqueue: the released session must never claim more work,
-    # while the still-open ticket remains available for replacement staffing.
-    # Resolve it before backend routing so file and GitHub queues behave alike.
-    try:
-        from . import workers as _workers
-        stop_dir = _workers.STOP_SIGNALS_DIR
-    except Exception:
-        stop_dir = Path.home() / ".watchtower" / "stop-signals"
-    signal_file = stop_dir / session_id
-    has_stop_signal = signal_file.exists()
-    if has_stop_signal:
-        try:
-            signal_file.unlink()
-        except OSError:
-            pass
-        return {"stop": True}
+    with workers.claim_stop_lock(session_id):
+        if workers.consume_claim_stop(session_id):
+            return {"stop": True}
+        return _claim_next_locked(
+            session_id, lane=lane, project=project, session_uuid=session_uuid,
+            shaping=shaping, oldest=oldest, item_types=item_types,
+            readiness_filters=readiness_filters, worker_model=worker_model,
+            requested_only=requested_only,
+        )
+
+
+def _claim_next_locked(
+    session_id: str, *, lane: Optional[str], project: Optional[str], session_uuid: str,
+    shaping: bool, oldest: bool, item_types: Optional[List[str]],
+    readiness_filters: Optional[List[str]], worker_model: Optional[str], requested_only: bool,
+) -> Optional[Dict[str, Any]]:
+    from . import workers as _workers
 
     # Context-budget recycle: a drain worker that chain-claims tickets grows
     # its conversation without bound (observed: 800K/1M tokens ≈ 6.2MB
@@ -3697,7 +3703,6 @@ def claim_next(
                 _norm_project(project) if project else None)
 
     try:
-        from . import workers as _workers
         over = _workers.context_budget_exceeded(
             session_id, str(session_uuid or "")
         )
@@ -3831,17 +3836,29 @@ def claim_by_ref(
     ref: str,
     session_id: str,
     session_uuid: str = "",
+    *,
+    honor_stop: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Atomically claim a specific ticket by its ref (e.g. 'CCC-42').
 
-    Returns the claimed item, or None if the ref doesn't exist or isn't open.
+    Returns the claimed item, None if the ref doesn't exist, or the stop
+    result when the worker CLI requests ``honor_stop`` and was released.
     Raises ValueError if the ticket is already in_progress or closed.
     """
     if not session_id:
         raise ValueError("session_id is required")
-    from . import config
+    from . import config, workers
     config.require_work_queue(_project_from_ident(ref))
     _verify_worker_live(session_id, session_uuid)
+    with workers.claim_stop_lock(session_id):
+        if honor_stop and workers.consume_claim_stop(session_id):
+            return {"stop": True}
+        return _claim_by_ref_locked(ref, session_id, session_uuid)
+
+
+def _claim_by_ref_locked(ref: str, session_id: str, session_uuid: str) -> Optional[Dict[str, Any]]:
+    from . import config
+
     backend = _github_backend_for_project(_project_from_ident(ref))
     if backend is not None:
         item = backend.claim_by_ref(ref, session_id, session_uuid=session_uuid)

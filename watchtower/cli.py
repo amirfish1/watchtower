@@ -1342,7 +1342,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
     if ref:
         try:
             with workers._startup_timing(q._project_from_ident(ref) or "", "claim_select", ref):
-                item = q.claim_by_ref(ref, worker, session_uuid=session_uuid)
+                item = q.claim_by_ref(ref, worker, session_uuid=session_uuid, honor_stop=True)
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
             return 1
@@ -1410,13 +1410,13 @@ def cmd_claim(args: argparse.Namespace) -> int:
             if not args.json:
                 print(f"(nothing open in {args.queue})")
             return 0
-        # Stop signal: reconciler asked this worker to wind down.
-        if item.get("stop"):
-            if args.json:
-                print(json.dumps({"stop": True}))
-            else:
-                print("STOP: reconciler requested shutdown; exiting")
-            return 0
+    # Both explicit and automatic claims honor a reconciler stop.
+    if item.get("stop"):
+        if args.json:
+            print(json.dumps({"stop": True}))
+        else:
+            print("STOP: reconciler requested shutdown; exiting")
+        return 0
 
     # WT-10 fallback: the file backend filters floors in claim_next, so this
     # only fires for a backend that cannot (GitHub-backed queues) or a by-ref
