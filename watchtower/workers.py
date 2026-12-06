@@ -3796,6 +3796,30 @@ def _parse_usage_retry_at(text: str, now: Optional[float] = None) -> Optional[fl
 _AUTH_FAILED_RE = re.compile(
     r"authentication[ _-]?(?:failed|error)|failed to authenticate"
 )
+_ZOMBIE_AUTH_RE = re.compile(
+    rf"{_AUTH_FAILED_RE.pattern}|authentication[ _-]?required|not logged in|please run /login",
+    re.IGNORECASE,
+)
+
+
+def _zombie_engine_auth_failed(text: str) -> bool:
+    """Recognize auth errors from the engine, excluding MCP events and prose."""
+    for line in text.splitlines():
+        if not _ZOMBIE_AUTH_RE.search(line):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return True  # Plain engine stderr.
+        if not isinstance(event, dict):
+            continue
+        if (event.get("method") == "error"
+                or event.get("type") in {"error", "turn.failed"}
+                or event.get("is_error") is True
+                or event.get("is_api_error_message") is True
+                or ("error" in event and not (event.get("method") or event.get("type")))):
+            return True
+    return False
 
 
 def _quota_exhausted(text: str, *, structured_only: bool = False) -> bool:
@@ -3918,7 +3942,8 @@ def _classify_zombie_log(log_path: str, lines: int = ZOMBIE_LOG_SCAN_LINES) -> O
             return None
         with open(path, "r", errors="replace") as f:
             all_lines = f.readlines()
-        recent = "".join(all_lines[-lines:]).lower()
+        tail = "".join(all_lines[-lines:])
+        recent = tail.lower()
         if not recent.strip():
             return None
         # Repeated model rejection (Claude API returns model_not_found).
@@ -3926,10 +3951,9 @@ def _classify_zombie_log(log_path: str, lines: int = ZOMBIE_LOG_SCAN_LINES) -> O
                 or recent.count("not exist or you may not have access") >= 2):
             return "repeated model_not_found"
         # Usage / auth / connectivity failures that would also stall a worker.
-        if _quota_exhausted("".join(all_lines[-lines:])):
+        if _quota_exhausted(tail):
             return "engine usage limit"
-        if ("authentication" in recent
-                and ("failed" in recent or "required" in recent)):
+        if _zombie_engine_auth_failed(tail):
             return "engine authentication failure"
         if "http 503" in recent or "upstream connect error" in recent:
             return "engine API unavailable"

@@ -266,6 +266,26 @@ def test_a_healthy_worker_log_is_not_classified_as_a_zombie(wt_env, tmp_path):
     assert wt_env.workers._classify_zombie_log(str(log)) is None
 
 
+def test_mcp_authentication_warning_is_not_a_zombie_engine_failure(wt_env, tmp_path):
+    log = tmp_path / "worker.log"
+    log.write_text(json.dumps({
+        "method": "mcpServer/startupStatus/updated",
+        "params": {"status": "failed", "error": "Authentication required"},
+    }) + "\n")
+    assert wt_env.workers._classify_zombie_log(str(log)) is None
+
+
+@pytest.mark.parametrize("diagnostic", [
+    "Error: Authentication failed",
+    '{"method":"error","params":{"error":{"message":"Authentication required"}}}',
+    '{"type":"result","is_error":true,"result":"Authentication failed"}',
+])
+def test_zombie_engine_authentication_error_still_triggers_backoff(wt_env, tmp_path, diagnostic):
+    log = tmp_path / "worker.log"
+    log.write_text(diagnostic + "\n")
+    assert wt_env.workers._classify_zombie_log(str(log)) == "engine authentication failure"
+
+
 def test_fable_model_is_refused_at_spawn_and_falls_back_to_the_cli_default(
     wt_env, fake_bin, capsys
 ):
