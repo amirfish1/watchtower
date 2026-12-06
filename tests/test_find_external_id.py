@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import argparse
 
+import pytest
+
 from test_messages import wt  # noqa: F401  (shared isolated-sandbox fixture)
 
 
@@ -38,7 +40,16 @@ def test_find_external_id_is_whole_word_and_unambiguous(wt, capsys):
     assert rc == 1 and "named in 2 tickets" in err
 
 
-def test_ref_shaped_miss_never_matches_text(wt, capsys):
-    wt.q.enqueue(project="EXT", note="a", text="blocked on EXT-999")
-    rc, _, err = _find(wt, "EXT-999", capsys)
+@pytest.mark.parametrize("ref", ["EXT-999", "UNKNOWN-LANE-123", "UNKNOWN-LANE-123-old-name"])
+def test_ref_shaped_miss_never_matches_text(wt, capsys, ref):
+    wt.q.enqueue(project="EXT", note="a", text=f"blocked on {ref}")
+    rc, _, err = _find(wt, ref, capsys)
     assert rc == 1 and "not found" in err
+
+
+def test_find_existing_hyphenated_queue_ref(wt, capsys):
+    ticket = wt.q.enqueue(project="KNOWN-LANE", note="target ticket")
+    wt.q.enqueue(project="EXT", note="mentions target", text=f"blocked on {ticket['ref']}")
+
+    rc, out, _ = _find(wt, f"{ticket['ref']}-old-name", capsys)
+    assert rc == 0 and "target ticket" in out

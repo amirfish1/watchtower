@@ -2858,7 +2858,6 @@ def get(ident: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
-_REF_SHAPED = _re.compile(r"^[A-Za-z][A-Za-z0-9_]*-\d+(?::.*)?$")
 _EXTERNAL_ID = _re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9]+)+$")
 
 
@@ -2870,7 +2869,7 @@ def find_by_external_id(token: str) -> List[Dict[str, Any]]:
     Filers make their ids findable by writing them into the ticket.
     """
     token = str(token or "").strip()
-    if not _EXTERNAL_ID.match(token) or _REF_SHAPED.match(token):
+    if not _EXTERNAL_ID.match(token) or _project_from_ident(token):
         return []
     word = _re.compile(r"(?<![\w-])" + _re.escape(token) + r"(?![\w-])")
     hits = []
