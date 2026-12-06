@@ -3800,6 +3800,10 @@ _ZOMBIE_AUTH_RE = re.compile(
     rf"{_AUTH_FAILED_RE.pattern}|authentication[ _-]?required|not logged in|please run /login",
     re.IGNORECASE,
 )
+_PLAIN_ENGINE_ERROR_RE = re.compile(
+    r"^\s*(?:\d{4}-\d\d-\d\dT\S+\s+)?(?:API )?(?:error|fatal)[:\s]",
+    re.IGNORECASE,
+)
 
 
 def _zombie_engine_auth_failed(text: str) -> bool:
@@ -3810,11 +3814,13 @@ def _zombie_engine_auth_failed(text: str) -> bool:
         try:
             event = json.loads(line)
         except ValueError:
-            return True  # Plain engine stderr.
+            if _PLAIN_ENGINE_ERROR_RE.match(line):
+                return True
+            continue
         if not isinstance(event, dict):
             continue
         if (event.get("method") == "error"
-                or event.get("type") in {"error", "turn.failed"}
+                or event.get("type") in ("error", "turn.failed")
                 or event.get("is_error") is True
                 or event.get("is_api_error_message") is True
                 or ("error" in event and not (event.get("method") or event.get("type")))):

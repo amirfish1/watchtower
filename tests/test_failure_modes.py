@@ -275,6 +275,17 @@ def test_mcp_authentication_warning_is_not_a_zombie_engine_failure(wt_env, tmp_p
     assert wt_env.workers._classify_zombie_log(str(log)) is None
 
 
+@pytest.mark.parametrize("line", [
+    "The tool reported Authentication failed while checking the payment flow.",
+    '{"method":"item/completed","params":{"item":{"type":"commandExecution",'
+    '"aggregatedOutput":"Error: Authentication failed"}}}',
+])
+def test_zombie_authentication_ignores_quoted_errors(wt_env, tmp_path, line):
+    log = tmp_path / "worker.log"
+    log.write_text(line + "\n")
+    assert wt_env.workers._classify_zombie_log(str(log)) is None
+
+
 @pytest.mark.parametrize("diagnostic", [
     "Error: Authentication failed",
     '{"method":"error","params":{"error":{"message":"Authentication required"}}}',
