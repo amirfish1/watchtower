@@ -62,7 +62,7 @@ def command(args):
         else:
             item = related.get_cached(args.ref)
             if args.confirm:
-                other = related.get_cached(args.confirm)
+                other = related.get_cached(args.confirm, exact_fallback=True)
                 worker = args.worker or "worker"
                 message = related.confirm(item, other, args.kind, args.evidence, worker,
                                           replace_kind=args.replace_kind)
@@ -89,11 +89,12 @@ def command(args):
 
 
 def add_parser(sub):
-    s = sub.add_parser("related", help="find related work using full ticket text and local snapshots (no gh calls)")
+    s = sub.add_parser("related", help="find related work using full ticket text and local snapshots")
     s.add_argument("ref", nargs="?", default="")
     s.add_argument("--limit", type=int, default=10, choices=range(1, 31), metavar="N")
     s.add_argument("--triage", action="store_true", help="ask Jev to classify candidates; needs TYPESAFE_API_KEY")
-    s.add_argument("--confirm", default="", metavar="REF", help="record an evidence-backed link on this ticket")
+    s.add_argument("--confirm", default="", metavar="REF",
+                   help="record an evidence-backed link, resolving the exact target if absent locally")
     s.add_argument("--kind", choices=related.KINDS, default="")
     s.add_argument("--replace-kind", choices=related.KINDS, default="",
                    help="replace this recorded kind for --confirm REF, retaining the audit history")

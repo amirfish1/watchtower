@@ -333,6 +333,52 @@ def test_shared_github_repo_custom_labels_and_catchall():
     assert {i["ref"] for i in items} == {"A-1", "B-2"}
 
 
+@pytest.fixture
+def github_confirmation_target(monkeypatch):
+    for queue in ("GH", "GH-LANE"):
+        config.set_backend(queue, "github")
+        config.set_github_repo(queue, "fixture/tickets")
+    config.set_queue_label("GH", config.CATCH_ALL_LABEL)
+    config.set_queue_label("GH-LANE", "lane")
+    issue = dict(number=7, title="Voucher repair", body="Verified repair", state="CLOSED",
+                 labels=[{"name": "lane"}], url="https://github.com/fixture/tickets/issues/7",
+                 createdAt=iso(time.time()-100), updatedAt=iso(time.time()), closedAt=iso(time.time()))
+    requests = []
+
+    def issue_view(backend, args):
+        assert backend.repo == "fixture/tickets"
+        assert args[:3] == ["issue", "view", "7"]
+        requests.append(args)
+        return json.dumps(issue)
+
+    monkeypatch.setattr(gh.GitHubIssuesBackend, "_run", issue_view)
+    return requests
+
+
+def test_confirmation_resolves_exact_github_ref_excluded_by_local_partition(github_confirmation_target, capsys):
+    current = q.enqueue(project="A", note="recheck voucher behavior")
+    assert q.get("GH-7")["status"] == "closed"
+    requests = github_confirmation_target
+    requests.clear()
+    assert cli.main(["related", current["ref"], "--json"]) == 0
+    assert requests == []
+    capsys.readouterr()
+
+    assert cli.main(["related", current["ref"], "--confirm", "gh-7:old-title",
+                     "--kind", "already-shipped", "--evidence", "Verified the live voucher repair",
+                     "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"confirmation": "Confirmed already-shipped: GH-7"}
+    assert len(requests) == 1
+    assert [link["ref"] for link in related.links(q.get(current["ref"]))] == ["GH-7"]
+
+
+def test_confirmation_does_not_link_a_github_issue_to_its_other_queue_alias(github_confirmation_target, capsys):
+    assert q.get("GH-LANE-7")["status"] == "closed"
+    assert cli.main(["related", "GH-LANE-7", "--confirm", "GH-7", "--kind", "already-shipped",
+                     "--evidence", "Same issue across aliases"]) == 1
+    assert "cannot link to itself" in capsys.readouterr().err
+
+
 def test_parser_and_json_claim_include_related(wt_env, monkeypatch, capsys):
     from watchtower import cli
     monkeypatch.setattr(cli, "_rename_claiming_session", lambda *a: None)

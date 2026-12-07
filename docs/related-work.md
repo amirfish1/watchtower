@@ -96,7 +96,11 @@ batch. Triage returns probabilities and usage, and never confirms a link.
 No security decision, automatic close or deployment claim follows a judgment.
 
 `--confirm OTHER --kind KIND --evidence TEXT --worker ID` appends a durable
-`RELATED_LINK` comment. Use `completed-precursor` for verified earlier work
+`RELATED_LINK` comment. If the target is missing from local snapshots, the
+explicit confirmation uses the same exact ticket lookup as `wt find`. This can
+read the named issue from its configured GitHub repository. Claims, search and
+triage still use local snapshots, and no full history refresh is needed.
+Use `completed-precursor` for verified earlier work
 that succeeded and led to a distinct follow-on, such as two branch landings.
 Confirming a closed bug's `earlier-attempt` sets the current ticket to deep and
 records "fix in OTHER did not hold". Three connected

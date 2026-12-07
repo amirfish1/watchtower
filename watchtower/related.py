@@ -363,7 +363,7 @@ def commit_hits(item, limit=3):
         return {"hits": [], "warning": f"CCC commit search unavailable ({exc})"}
 
 
-def get_cached(ref):
+def get_cached(ref, *, exact_fallback=False):
     ref = canonical_ref(ref)
     # Confirmations need current links, not the FTS projection's 60s-old copy.
     # Source reads also avoid taking an unrelated search-index writer lock.
@@ -371,6 +371,12 @@ def get_cached(ref):
     for it in items:
         if it.get("ref") == ref:
             return it
+    if exact_fallback:
+        from . import queue as q
+        item = q.get(ref)
+        if item and item.get("ref") == ref:
+            return item
+        raise ValueError(f"{ref} was not found in the snapshots or by exact ticket lookup")
     raise ValueError(f"{ref} is not in the recent local snapshots; no network lookup was attempted")
 
 
@@ -476,10 +482,13 @@ def links(item):
 
 
 def confirm(item, other, kind, evidence, worker, *, replace_kind=""):
-    from . import queue as q
+    from . import config, queue as q
     if kind not in KINDS or kind == "unrelated" or not evidence.strip():
         raise ValueError("confirmation needs a related kind and specific verification evidence")
-    if item["ref"] == other["ref"]:
+    same_github_issue = (other.get("github_repo") and other.get("url")
+                         and item.get("url") == other["url"]
+                         and config.github_repo(item.get("project", "")) == other["github_repo"])
+    if item["ref"] == other["ref"] or same_github_issue:
         raise ValueError("a ticket cannot link to itself")
     ref = other["ref"]
     current = {link["kind"]: link for link in links(item) if link["ref"] == ref}
