@@ -5498,6 +5498,131 @@ def test_find_claude_session_row_matches_by_session_id(wt, monkeypatch, tmp_path
     assert wt.workers._find_claude_session_row("") is None
 
 
+@pytest.mark.parametrize("case", [
+    "terminal_529", "unconfirmed_delivery", "tool_error", "open_turn", "pending_permission",
+    "unconfirmed_tool", "background_task", "changed_claim", "owner_wait", "turn_raced",
+    "new_native_turn",
+])
+def test_reconcile_recovers_only_the_current_claude_provider_failure(wt, monkeypatch, case):
+    from datetime import datetime, timezone
+
+    from watchtower import liveness, peer_uds
+
+    wt.config.set_auto_drain("Q", True)
+    rec = _live_worker(wt, "Q")
+    sid, wid = rec["session_id"], rec["worker_id"]
+    ref = wt.q.enqueue(project="Q", note="claimed work")["ref"]
+    wt.q.claim_by_ref(ref, wid, session_uuid=sid)
+    before = datetime.fromtimestamp(time.time() - 90, tz=timezone.utc).isoformat()
+    failed_at = datetime.fromtimestamp(time.time() - 60, tz=timezone.utc)
+    _set_worker_started_at(wt, rec, before)
+    with wt.q._FileLock(wt.q._lock_path()):
+        data = wt.q._load_unlocked()
+        item = next(it for it in data["items"] if it["ref"] == ref)
+        item.update(claimed_at=before, claim_heartbeat={"at": wt.q._now_iso()})
+        wt.q._save_unlocked(data)
+
+    failed = {
+        "type": "result", "subtype": "success", "is_error": True,
+        "api_error_status": 529, "terminal_reason": "api_error", "uuid": "failed-turn",
+        "result": "API Error: 529 Overloaded", "written_at": failed_at.isoformat(),
+        "queued_turn_count": 0, "safety_stops": 0, "permission_denials": [],
+    }
+    newer = {"type": "assistant", "message": {"content": [{"type": "text", "text": "working"}]}}
+    events = [{"type": "system", "subtype": "init"}]
+    if case == "pending_permission":
+        events.append({"type": "control_request", "request": {"subtype": "can_use_tool"}})
+    if case == "background_task":
+        events.append({"type": "system", "subtype": "task_started", "task_id": "running"})
+    if case == "unconfirmed_tool":
+        events.append({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "interrupted-tool", "name": "Bash"},
+        ]}})
+    if case == "terminal_529":
+        # The real incident had a settled safety denial before the 529.
+        use = {"type": "tool_use", "id": "denied-tool", "name": "Bash"}
+        events.extend([
+            {"type": "assistant", "message": {"content": [use]}},
+            {"type": "system", "subtype": "permission_denied", "tool_use_id": "denied-tool"},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "denied-tool", "is_error": True},
+            ]}},
+        ])
+        failed["permission_denials"] = [{"tool_use_id": "denied-tool"}]
+    if case == "tool_error":
+        failed = {"type": "user", "message": {"content": [
+            {"type": "tool_result", "is_error": True, "content": "API Error: 529 Overloaded"},
+        ]}}
+    events.append(failed)
+    if case == "open_turn":
+        events.append(newer)
+
+    def wire(event):
+        return json.dumps(dict(event, session_id=sid)) + "\n"
+
+    log = Path(rec["log"])
+    log.write_text("".join(map(wire, events)))
+    transcript = Path(rec["_test_activity_path"])
+    monkeypatch.setenv("WATCHTOWER_CLAUDE_PROJECTS_DIR", str(transcript.parent.parent))
+    monkeypatch.setenv("WATCHTOWER_DELIVERIES_FILE", str(wt.tmp / "deliveries.json"))
+    noop_socket = wt.tmp / "peer"
+    noop_socket.touch()
+    native = {
+        "pid": os.getpid(), "sessionId": sid, "status": "busy",
+        "statusUpdatedAt": (failed_at.timestamp() + (1 if case == "new_native_turn" else -1)) * 1000,
+        "messagingSocketPath": str(noop_socket), "peerProtocol": 1, "version": "2.1.251",
+    }
+    monkeypatch.setattr(wt.workers, "_find_claude_session_row", lambda _: native)
+    monkeypatch.setattr(peer_uds, "load_peer_token", lambda *_: "test-peer-token")
+    frames = []
+
+    def send(path, lines):
+        assert path == str(noop_socket)
+        frames.append(json.loads(lines[-1]))
+        if case != "unconfirmed_delivery":
+            with transcript.open("a") as f:
+                f.write(json.dumps(frames[-1]) + "\n")
+        return {"ok": True}
+
+    monkeypatch.setattr(peer_uds, "send_lines", send)
+    get = wt.q.get
+
+    def fresh_claim(ident):
+        current = get(ident)
+        if ident == ref:
+            if case == "changed_claim":
+                current["claimed_at"] = wt.q._now_iso()
+            if case == "owner_wait":
+                current["needs_input"] = True
+            if case == "turn_raced":
+                with log.open("a") as f:
+                    f.write(wire(newer))
+        return current
+
+    monkeypatch.setattr(wt.q, "get", fresh_claim)
+    wt.workers.reconcile_once(dry_run=False)
+    wt.workers.reconcile_once(dry_run=False)
+    current = get(ref)
+    assert current["status"] == "in_progress" and current["claimed_by"] == wid
+    assert current["claim_heartbeat"] == item["claim_heartbeat"]
+    assert wt.workers._load()["workers"][0]["repo_path"] == rec["repo_path"]
+    if case == "unconfirmed_delivery":
+        swept = liveness.sweep_deliveries(now=time.time() + 2 * liveness._receipt_window_s() + 5)
+        assert [r["state"] for r in swept] == ["lost"]
+        assert get(ref).get("resume") == current.get("resume")
+        wt.workers.reconcile_once(dry_run=False)
+        assert len(frames) == 1
+        return
+    if case != "terminal_529":
+        assert frames == []
+        return
+    assert len(frames) == 1
+    assert frames[0]["priority"] == "later"
+    body = frames[0]["message"]["content"]
+    assert ref in body and "Never repeat a denied command" in body
+    assert [r["state"] for r in liveness.sweep_deliveries()] == ["confirmed"]
+
+
 def test_deliver_release_instruction_uses_uds_when_worker_is_dialable(
     wt, monkeypatch, tmp_path
 ):

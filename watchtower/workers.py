@@ -1881,7 +1881,8 @@ def _nudge_sent_back_holders(queue: str) -> set:
     return out
 
 
-def _maybe_nudge_stuck_queue(queue: str, live_count: int) -> int:
+def _maybe_nudge_stuck_queue(queue: str, live_count: int, *,
+                             claimed_claude: Set[str]) -> int:
     """Nudge live workers on a stuck-but-staffed queue to retry/continue.
 
     Rate-limited to once per ``_STUCK_NUDGE_COOLDOWN_S`` per queue. Returns
@@ -1905,7 +1906,7 @@ def _maybe_nudge_stuck_queue(queue: str, live_count: int) -> int:
         held = _nudge_sent_back_holders(queue)  # WT-34: they get a targeted nudge
     except Exception:
         held = set()
-    delivered = notify_workers(queue, nudge, exclude=held or None)
+    delivered = notify_workers(queue, nudge, exclude=(held | claimed_claude) or None)
     _log("NUDGE", f"stuck queue — nudged {delivered}/{live_count} live worker(s)",
          queue=queue)
     return delivered
@@ -2019,9 +2020,13 @@ _SLASH_COMMAND_RE = re.compile(
 
 
 def deliver_via_uds(
-    session_id: str, text: str, *, from_name: str = "watchtower", attr=None
+    session_id: str, text: str, *, from_name: str = "watchtower", attr=None,
+    priority: str = "next", before_send=None, wait_for_receipt: bool = True,
 ) -> Optional[Dict[str, Any]]:
     """Deliver `text` to a Claude session over its native peer socket.
+
+    A caller with its own receipt ledger can use `wait_for_receipt=False` to
+    receive socket acceptance as pending and confirm it out of band.
 
     Returns a result dict ONLY when a delivery receipt confirms the frame
     actually reached the target -- a successful socket write alone is not
@@ -2078,13 +2083,18 @@ def deliver_via_uds(
             token=token,
             from_addr=reply_addr,
             msg_id=msg_id,
+            priority=priority,
         )
     except ValueError:
         return None
-    start_offset = _claude_transcript_bytes(session_id)
+    start_offset = _claude_transcript_bytes(session_id) if wait_for_receipt else 0
+    if before_send is not None and (not token or not before_send(target)):
+        return None
     result = peer_uds.send_lines(target["socket_path"], lines)
     if not result.get("ok"):
         return None
+    if not wait_for_receipt:
+        return {"transport": "uds", "delivered": False, "pending": True, "error": ""}
     verdict = _uds_delivery_receipt(session_id, msg_id, text, start_offset)
     if verdict == "unknown":
         try:
@@ -2101,6 +2111,163 @@ def deliver_via_uds(
         )
         return None
     return {"transport": "uds", "delivered": True, "error": ""}
+
+
+_PROVIDER_RECOVERY_GRACE_S = 30
+_PROVIDER_RECOVERY_COOLDOWN_S = 300
+_PROVIDER_RECOVERY_MAX_ATTEMPTS = 3
+_RECOVERY_CLAIM_FIELDS = (
+    "status", "claimed_by", "claimed_machine", "claimed_session_id", "claimed_at",
+    "answered_at",
+)
+_RECOVERY_WORKER_FIELDS = ("worker_id", "pid", "pid_started", "log", "session_id")
+
+
+def _recoverable_claude_claim(item, worker):
+    from . import queue as q
+    return bool(
+        item.get("status") == "in_progress"
+        and not item.get("needs_input")
+        and not item.get("pipeline_foreign")
+        and not q.supervision_owns(item)
+        and not item.get("parked")
+        and (item.get("answer_dispatch") or {}).get("state") not in {"pending", "dispatching"}
+        and (item.get("pending_answer") or {}).get("state", "none") in q.ANSWER_SETTLED
+        and item.get("claimed_by") == worker.get("worker_id")
+        and item.get("claimed_machine") == q.machine_tag()
+        and item.get("claimed_session_id") == worker.get("session_id")
+        and item.get("claimed_at")
+    )
+
+
+def _claude_recovery_attempts(worker, item, failure):
+    key = [item["ref"], item["claimed_at"], worker["session_id"]]
+    prior = worker.get("provider_recovery") or {}
+    attempts = prior.get("attempts", []) if prior.get("claim") == key else []
+    if (len(attempts) >= _PROVIDER_RECOVERY_MAX_ATTEMPTS
+            or any(a["turn"] == failure.turn for a in attempts)
+            or (attempts and time.time() - attempts[-1]["at"] < _PROVIDER_RECOVERY_COOLDOWN_S)):
+        return None
+    return {
+        "claim": key,
+        "attempts": [*attempts, {"turn": failure.turn, "at": time.time()}],
+    }
+
+
+def _reserve_claude_recovery(worker, item, failure, target):
+    """Fence the pending peer write at the last possible moment."""
+    from . import queue as q
+    wid, pid = worker["worker_id"], worker["pid"]
+    current = q.get(item["ref"])
+    expect = {key: item.get(key) for key in _RECOVERY_CLAIM_FIELDS}
+    if (not current or not q.claim_expect_holds(current, expect)
+            or not _recoverable_claude_claim(current, worker)):
+        return False
+    row = _find_claude_session_row(worker["session_id"])
+    peer_pid = target["pid"]
+    if (not row or row.get("pid") != peer_pid
+            or row.get("messagingSocketPath") != target["socket_path"]):
+        return False
+    # The native process can sit underneath a WatchTower launcher.
+    if (not _pid_alive(peer_pid)
+            or (peer_pid != pid and not _pid_is_descendant(peer_pid, pid))):
+        return False
+    try:
+        status_at = float(row.get("statusUpdatedAt") or 0) / 1000
+    except (TypeError, ValueError):
+        return False
+    status = row.get("status")
+    if status != "idle" and not (status == "busy" and 0 < status_at <= failure.written_at):
+        return False
+
+    with _WorkersFileLock():
+        data = _load()
+        rows = [rec for rec in data["workers"] if rec.get("worker_id") == wid]
+        if len(rows) != 1:
+            return False
+        rec = rows[0]
+        if (any(rec.get(key) != worker.get(key) for key in _RECOVERY_WORKER_FIELDS)
+                or _worker_released(rec) or not _pid_alive(pid)
+                or _worker_pid_identity(rec, pid) != "match"
+                or not failure.unchanged(worker["log"])):
+            return False
+        # Reserve before writing. An interrupted or ambiguous socket send
+        # cannot trigger a second message for the same failed turn.
+        reservation = _claude_recovery_attempts(rec, item, failure)
+        if reservation is None:
+            return False
+        rec["provider_recovery"] = reservation
+        _save(data)
+    return failure.unchanged(worker["log"])
+
+
+def _send_claude_recovery(sid, body, guard):
+    # Queue behind input that raced the final check. A FIFO or a different
+    # session could interrupt work or replay an ambiguously delivered wake.
+    return deliver_via_uds(sid, body, from_name="watchtower-recovery",
+                           priority="later", before_send=guard, wait_for_receipt=False)
+
+
+def _recover_claimed_claude_workers(workers, claims):
+    """Recover the held ticket even when the queue is healthy or has no backlog."""
+    from . import claude_recovery, liveness, queue as q
+    by_worker: Dict[str, List[Dict[str, Any]]] = {}
+    for claim in claims:
+        if claim.get("claimed_by"):
+            by_worker.setdefault(claim["claimed_by"], []).append(claim)
+    for worker in workers:
+        wid = worker.get("worker_id")
+        owned = by_worker.get(wid, [])
+        if (not worker.get("alive") or worker.get("engine") != "claude"
+                or worker.get("kind") == "adhoc" or worker.get("stage")
+                or not worker.get("session_id") or not worker.get("pid_started")
+                or not worker.get("log") or len(owned) != 1):
+            continue
+        item = owned[0]
+        if not _recoverable_claude_claim(item, worker):
+            continue
+        failure = claude_recovery.terminal_failure(worker["log"], worker["session_id"])
+        claimed_at = q._iso_ts(item["claimed_at"])
+        process_at = max(q._iso_ts(worker.get("started_at")), q._iso_ts(worker.get("rebound_at")))
+        if (not failure or claimed_at <= 0 or failure.written_at < max(claimed_at, process_at)
+                or failure.written_at > time.time() - _PROVIDER_RECOVERY_GRACE_S
+                or _claude_recovery_attempts(worker, item, failure) is None):
+            continue
+
+        ref, sid = item["ref"], worker["session_id"]
+        attempted = False
+
+        def guard(target):
+            nonlocal attempted
+            attempted = _reserve_claude_recovery(worker, item, failure, target)
+            return attempted
+
+        message = (
+            f"Claude ended your turn with a transient provider error (HTTP {failure.status}). "
+            f"Check that you are still worker {wid} holding {ref}, claimed at {item['claimed_at']}. "
+            "If the claim changed or you already resumed, dismiss this recovery message. "
+            "Inspect the existing worktree and verify what previous commands actually did before "
+            "continuing from the last confirmed checkpoint. Preserve all denials and pending "
+            "approvals. Never repeat a denied command or an action with an uncertain outcome. "
+            "For customer contact, payments, public posts, production writes or irreversible "
+            "actions, stop at read-only verification if anything about the prior outcome or "
+            "authorization is unclear. The recovery message provides no new authorization."
+        )
+        try:
+            sent = liveness.deliver(
+                sid, message, purpose="provider_recovery",
+                dedupe_key=f"provider-recovery:{wid}:{sid}:{failure.turn}",
+                ref=ref, queue=item["project"], worker_id=wid,
+                session_id=sid, engine="claude", transports=("uds",),
+                uds_fn=lambda body: _send_claude_recovery(sid, body, guard),
+                from_name="watchtower-recovery",
+            )
+            if attempted:
+                q._log("PROVIDER_RECOVERY", f"{ref} {wid} turn={failure.turn} "
+                       f"http={failure.status} state={sent.get('state')}", queue=item["project"])
+        except Exception as exc:  # a recovery failure must not stop reconciliation
+            q._log("PROVIDER_RECOVERY", f"{ref} {wid} recovery error={type(exc).__name__}",
+                   queue=item["project"])
 
 
 def _deliver_release_instruction_via_uds(
@@ -7929,13 +8096,18 @@ def _reconcile_staffing_locked(dry_run, only_queue, result, reconcile_id, staffi
     # spares any worker still holding a blocked ticket (WATCHTOWER-1).
     busy_worker_ids: Dict[str, Set[str]] = {}
     try:
-        for it in (_q_blocked.list_active_claims(items=_all_items) or []):
+        active_claims = _q_blocked.list_active_claims(items=_all_items)
+        for it in active_claims:
             wid = str(it.get("claimed_by") or "")
             qn = str(it.get("project") or "")
             if wid and qn:
                 busy_worker_ids.setdefault(qn, set()).add(wid)
     except Exception:
+        active_claims = []
         busy_worker_ids = {}
+
+    if not dry_run and not only_queue:
+        _recover_claimed_claude_workers(live_by_queue.get(staff_queue, []), active_claims)
 
     try:
         retained_parked = retained_parked_ids(items=_all_items)
@@ -8425,7 +8597,10 @@ def _reconcile_staffing_locked(dry_run, only_queue, result, reconcile_id, staffi
         if (not dry_run and actual > 0
                 and (health_by_queue.get(q_name) or {}).get("stuck")
                 and not _all_workers_within_startup_grace(live)):
-            _maybe_nudge_stuck_queue(q_name, actual)
+            held = busy_ids_here | blocked_ids_here
+            claimed_claude = {w.get("worker_id") for w in live
+                              if w.get("engine") == "claude" and w.get("worker_id") in held}
+            _maybe_nudge_stuck_queue(q_name, actual, claimed_claude=claimed_claude)
         elif (not dry_run and depth > 0 and q_name not in requeued_queues
                 and not _all_workers_within_startup_grace(live)):
             # Claimable work, nobody mid-nudge: wake idle workers (a ticket

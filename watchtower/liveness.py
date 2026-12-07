@@ -1797,7 +1797,7 @@ def sweep(now: Optional[float] = None, only_ref: str = "") -> List[Dict[str, Any
 DELIVERIES_FILE: Optional[str] = None   # module override (tests); env wins
 DELIVERY_PRUNE_S = 24 * 3600.0
 DELIVERY_MAX_ROWS = 2000
-DELIVERY_PURPOSES = ("nudge", "release", "plan", "review", "answer", "stage_answer", "resume", "takeover")
+DELIVERY_PURPOSES = ("nudge", "release", "plan", "review", "answer", "stage_answer", "resume", "takeover", "provider_recovery")
 # Native receipt engines eligible for the existing standalone headless/spawn
 # paths. Takeover uses broker receipts for arbitrary engines, without this list.
 RECEIPT_ENGINES = ("claude", "codex")
@@ -1815,6 +1815,7 @@ FAILED_SETTLE_GRACE_S = 30.0
 # write; the transport layer is the plumbing itself.
 VERIFIED_SENDERS = frozenset({
     "takeover.reconcile", "answers._deliver", "cli._deliver_to_blocked_session", "workers._nudge_one",
+    "workers._recover_claimed_claude_workers",
     "workers._deliver_release_instruction", "cli._plan_send", "queue._notify_review", "cli.cmd_plan", "cli._resume_rejected", "cli.cmd_reopen",
     "cli._deliver_answer", "cli.cmd_gate_ack",
 })
@@ -1827,6 +1828,7 @@ TRANSPORT_LAYER = frozenset({
     "liveness.deliver", "liveness._send_headless", "messages._deliver_fifo",
     "messages._deliver_uds", "workers.write_to_worker_fifo", "workers.interrupt_worker_turn",
     "workers.deliver_via_uds", "workers._deliver_release_instruction_via_uds",
+    "workers._send_claude_recovery",
     "workers.spawn_workers", "workers.spawn_run_once_worker",
 })
 
