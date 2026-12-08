@@ -3582,6 +3582,7 @@ def cmd_owner_view(args: argparse.Namespace) -> int:
 
 def cmd_await_release(args: argparse.Namespace) -> int:
     from . import releases, config
+    from .github_backend import GitHubBackendError
     try:
         item = q.get(args.ref)
         if not item:
@@ -3591,7 +3592,7 @@ def cmd_await_release(args: argparse.Namespace) -> int:
                                commit=args.commit, branch=args.release_branch, target=args.target,
                                reason=args.reason, summary=args.summary, verified=args.verified,
                                live_check=not args.close_on_release, progress=args.progress)
-    except ValueError as e:
+    except (ValueError, GitHubBackendError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     print(json.dumps(result, indent=2) if args.json else

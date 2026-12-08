@@ -1066,7 +1066,8 @@ def _gh_hosts_file() -> Path:
 # separate core budget, so `_run_raw` translates these commands to REST below
 # the layer tests stub. `issue list` stays on gh (cached and shared).
 # A read can use the separate GraphQL budget on confirmed primary REST
-# exhaustion. Mutations and shared secondary limits keep their existing path.
+# exhaustion. A write transaction can select GraphQL when REST refuses
+# lock acquisition, before any issue mutation has been attempted.
 # Set WATCHTOWER_GH_ISSUE_TRANSPORT=graphql to go back to plain `gh issue`.
 
 # `@me` is gh shorthand; REST needs the login (looked up once per process).
@@ -1082,7 +1083,16 @@ _REST_PRIMARY_LIMIT_RE = re.compile(
 
 
 def _rest_issue_transport_enabled() -> bool:
-    return os.environ.get("WATCHTOWER_GH_ISSUE_TRANSPORT", "rest").strip().lower() != "graphql"
+    from .github_write_lock import using_graphql
+    return not using_graphql() and (
+        os.environ.get("WATCHTOWER_GH_ISSUE_TRANSPORT", "rest").strip().lower() != "graphql"
+    )
+
+
+def _rest_primary_limit(proc: subprocess.CompletedProcess[str]) -> bool:
+    return bool(proc.returncode and _REST_PRIMARY_LIMIT_RE.fullmatch(
+        (proc.stderr or proc.stdout or "").strip()
+    ))
 
 
 def _parse_issue_argv(args: List[str]) -> Optional[Dict[str, Any]]:
@@ -2426,8 +2436,7 @@ class GitHubIssuesBackend:
                 if not (
                     parsed["verb"] == "view"
                     and parsed["json"]
-                    and proc.returncode
-                    and _REST_PRIMARY_LIMIT_RE.fullmatch((proc.stderr or proc.stdout or "").strip())
+                    and _rest_primary_limit(proc)
                 ):
                     return proc
                 rest_limit = proc

@@ -11,6 +11,7 @@ import pytest
 from watchtower import github_backend as gb
 from test_github_body_writes import _setup
 from test_github_backend import restore_watchtower_modules  # noqa: F401
+from test_release_wait import repo  # noqa: F401
 
 CHILD = r'''
 import json, os, subprocess, sys, time
@@ -270,3 +271,41 @@ def test_transient_or_lost_cleanup_response_does_not_fail_finished_write(tmp_pat
     assert backend.claim_by_ref(ref, 'flaky')['claimed_by'] == 'flaky'
     assert len(calls) == 2
     assert json.loads(state.read_text())['mutex_labels'] == {}
+
+
+def test_cli_records_release_wait_with_rest_quota_exhausted(tmp_path, monkeypatch, capsys, repo):
+    from watchtower import cli
+
+    state, q, ref, backend = _setup(tmp_path, monkeypatch)
+    backend.claim_by_ref(ref, "worker")
+    monkeypatch.delenv("WATCHTOWER_GH_ISSUE_TRANSPORT")
+    monkeypatch.setenv("FAKE_LOCK_REST_PRIMARY_LIMIT", "1")
+    # Both the REST issue view and the lock's REST calls now fail. The normal
+    # CLI path must still persist the body and release the claim's label.
+    assert cli.main([
+        "await-release", ref, "--worker", "worker", "--repo", str(repo["path"]),
+        "--commit", repo["merged"], "--release-branch", "origin/next",
+        "--target", "ccc:dashboard", "--reason", "merged fix", "--json",
+    ]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "awaiting_release"
+    assert result["release_wait"]["commit"] == repo["merged"]
+    native = json.loads(state.read_text())
+    assert backend.in_progress_label not in native["issues"][0]["labels"]
+    assert native["mutex_labels"] == {}
+    assert gb._rest_issue_transport_enabled()
+
+
+def test_graphql_acquisition_respects_a_rest_holder(tmp_path, monkeypatch):
+    from watchtower import github_write_lock as lock
+
+    state, q, ref, backend = _setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(lock, "WAIT_SECONDS", 0)
+    with lock.hold(backend):
+        original = json.loads(state.read_text())["mutex_labels"]
+        monkeypatch.setenv("FAKE_LOCK_REST_PRIMARY_LIMIT", "1")
+        with pytest.raises(gb.GitHubBackendError, match="write lock busy"):
+            with lock.hold(backend):
+                pytest.fail("GraphQL entered a REST holder's transaction")
+        assert json.loads(state.read_text())["mutex_labels"] == original
+    assert json.loads(state.read_text())["mutex_labels"] == {}

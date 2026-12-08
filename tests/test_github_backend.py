@@ -148,9 +148,26 @@ if args[:2] == ["api", "-X"]:
     payload = json.loads(sys.stdin.read() or "{}") if "--input" in args else {}
     data = load()
     labels = data.setdefault("mutex_labels", {})
-    if endpoint.endswith("/labels") and method == "POST":
+    query = payload.get("query", "")
+    if endpoint != "graphql" and os.environ.get("FAKE_LOCK_REST_PRIMARY_LIMIT"):
+        print("gh: API rate limit exceeded for user ID 123 (HTTP 403)", file=sys.stderr)
+        sys.exit(1)
+    if endpoint == "graphql" and "repository(" in query:
+        name = payload["variables"]["label"]
+        print(json.dumps({"data": {"repository": {"id": "R_test", "label": labels.get(name)}}}))
+        sys.exit(0)
+    graphql_create = endpoint == "graphql" and "createLabel" in query
+    if graphql_create or (endpoint.endswith("/labels") and method == "POST"):
+        if graphql_create:
+            payload = payload["variables"]
+            assert payload.pop("repo") == "R_test"
         name = payload["name"]
         if name in labels:
+            if graphql_create:
+                print(json.dumps({"errors": [{"type": "UNPROCESSABLE", "path": ["createLabel"],
+                                               "message": "Name has already been taken"}]}))
+                print("gh: Name has already been taken", file=sys.stderr)
+                sys.exit(1)
             print(json.dumps({"errors": [{"code": "already_exists"}]}))
             print("gh: Validation Failed (HTTP 422)", file=sys.stderr)
             sys.exit(1)
@@ -158,7 +175,7 @@ if args[:2] == ["api", "-X"]:
         label = dict(payload, node_id="LA_" + str(data["next_label"]))
         labels[name] = label
         save(data)
-        print(json.dumps(label))
+        print(json.dumps({"data": {"createLabel": {"label": label}}} if graphql_create else label))
         sys.exit(0)
     if "/labels/" in endpoint and method == "GET":
         name = unquote(endpoint.rsplit("/", 1)[1])

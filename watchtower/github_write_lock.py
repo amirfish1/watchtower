@@ -83,6 +83,19 @@ def child_options():
     return {"pass_fds": (fd,)} if fd is not None else {}
 
 
+def using_graphql():
+    return getattr(_LOCAL, "graphql", False)
+
+
+class _RestPrimaryLimit(gb.GitHubBackendError):
+    """REST refused the lock request before the issue transaction began."""
+
+
+def _check_rest_limit(proc):
+    if gb._rest_primary_limit(proc):
+        raise _RestPrimaryLimit((proc.stderr or proc.stdout).strip())
+
+
 def _fence_path(nonce):
     from .github_pipeline import path
     return path().parent / "gh-write-fences" / nonce
@@ -116,14 +129,57 @@ def _description():
     return f"{owner_marker()} {os.getpid()} {token} {uuid.uuid4().hex}"
 
 
+def _graphql_repo(backend):
+    owner, repo = backend.repo.split("/", 1)
+    result = _json(backend._gh_api("POST", "graphql", {
+        "query": "query($owner:String!,$repo:String!,$label:String!){"
+                 "repository(owner:$owner,name:$repo){id label(name:$label){node_id:id name description}}}",
+        "variables": {"owner": owner, "repo": repo, "label": LABEL},
+    }))
+    repository = (result.get("data") or {}).get("repository")
+    if not isinstance(repository, dict) or not repository.get("id") or "label" not in repository:
+        raise gb.GitHubBackendError("GitHub write lock repository lookup was not confirmed")
+    return repository
+
+
 def _read(backend):
-    proc = backend._gh_api("GET", f"repos/{backend.repo}/labels/{quote(LABEL, safe='')}")
-    if proc.returncode and "HTTP 404" in proc.stderr:
+    if using_graphql():
+        label = _graphql_repo(backend)["label"]
+    else:
+        proc = backend._gh_api("GET", f"repos/{backend.repo}/labels/{quote(LABEL, safe='')}")
+        _check_rest_limit(proc)
+        label = None if proc.returncode and "HTTP 404" in proc.stderr else _json(proc)
+    if label is None:
         return None
-    label = _json(proc)
-    if label.get("name") != LABEL or not label.get("node_id"):
+    if not isinstance(label, dict) or label.get("name") != LABEL or not label.get("node_id"):
         raise gb.GitHubBackendError("GitHub write lock label is malformed; refusing to guess its owner")
     return label
+
+
+def _create(backend, description, repository_id):
+    if repository_id:
+        return backend._gh_api("POST", "graphql", {
+            "query": "mutation($repo:ID!,$name:String!,$description:String!,$color:String!){"
+                     "createLabel(input:{repositoryId:$repo,name:$name,description:$description,color:$color})"
+                     "{label{node_id:id name description}}}",
+            "variables": {"repo": repository_id, "name": LABEL, "color": "ededed",
+                          "description": description},
+        })
+    return backend._gh_api("POST", f"repos/{backend.repo}/labels", {
+        "name": LABEL, "color": "ededed", "description": description,
+    })
+
+
+def _label_conflict(proc, repository_id):
+    try:
+        errors = json.loads(proc.stdout or "{}").get("errors", [])
+    except (AttributeError, ValueError):
+        return False
+    if repository_id:
+        return any(isinstance(error, dict) and error.get("type") == "UNPROCESSABLE"
+                   and error.get("path") == ["createLabel"]
+                   and error.get("message") == "Name has already been taken" for error in errors)
+    return any(isinstance(error, dict) and error.get("code") == "already_exists" for error in errors)
 
 
 def _transient(text):
@@ -197,15 +253,13 @@ def _recover_here(backend, label):
     return True
 
 
-def _acquire(backend, description):
+def _acquire(backend, description, repository_id=None):
     deadline = time.monotonic() + WAIT_SECONDS
     while True:
         # Creation is atomic on GitHub. Unlike label create --force, an
         # existing name fails instead of replacing its owner's description.
         try:
-            proc = backend._gh_api("POST", f"repos/{backend.repo}/labels", {
-                "name": LABEL, "color": "ededed", "description": description,
-            })
+            proc = _create(backend, description, repository_id)
         except gb.GitHubBackendError as exc:
             # A lost response may have created our object. Adopt only this
             # acquisition's unique description; otherwise preserve the error.
@@ -213,9 +267,14 @@ def _acquire(backend, description):
             if label and label.get("description") == description:
                 return label["node_id"]
             raise exc
+        if not repository_id:
+            _check_rest_limit(proc)
         if proc.returncode == 0:
             label = _json(proc)
-            if label.get("name") != LABEL or label.get("description") != description or not label.get("node_id"):
+            if repository_id:
+                label = ((label.get("data") or {}).get("createLabel") or {}).get("label")
+            if (not isinstance(label, dict) or label.get("name") != LABEL
+                    or label.get("description") != description or not label.get("node_id")):
                 raise gb.GitHubBackendError("GitHub write lock creation not confirmed; refusing to write")
             return label["node_id"]
         try:
@@ -230,13 +289,8 @@ def _acquire(backend, description):
         # Do not turn a permissions/quota/validation error into a retry or
         # recovery write. Only GitHub's explicit uniqueness conflict or a
         # server error (which hides whether the name was taken) waits.
-        try:
-            errors = json.loads(proc.stdout or "{}").get("errors", [])
-        except (AttributeError, ValueError):
-            errors = []
         server_error = _transient(proc.stderr or proc.stdout)
-        if not (server_error or any(isinstance(e, dict) and e.get("code") == "already_exists"
-                                    for e in errors)):
+        if not (server_error or _label_conflict(proc, repository_id)):
             raise gb.GitHubBackendError(f"Cannot acquire GitHub write lock: {proc.stderr or proc.stdout}")
         if label is None:
             if time.monotonic() < deadline:
@@ -270,11 +324,20 @@ def hold(backend):
     path = _fence_path(nonce)
     path.parent.mkdir(parents=True, exist_ok=True)
     previous_fd = getattr(_LOCAL, "fd", None)
+    previous_graphql = using_graphql()
     with _transaction(), path.open("x+") as fence:
         fcntl.flock(fence.fileno(), fcntl.LOCK_EX)
         _LOCAL.fd = fence.fileno()
         try:
-            node_id = _acquire(backend, description)
+            try:
+                repo_id = _graphql_repo(backend)["id"] if previous_graphql else None
+                node_id = _acquire(backend, description, repo_id)
+            except _RestPrimaryLimit:
+                # The transaction has not started. Both APIs arbitrate the
+                # same name, so retrying with the same nonce also handles a
+                # lost creation response without taking someone else's lock.
+                _LOCAL.graphql = True
+                node_id = _acquire(backend, description, _graphql_repo(backend)["id"])
             try:
                 yield
             finally:
@@ -289,6 +352,7 @@ def hold(backend):
                 fence.flush()
             finally:
                 _LOCAL.fd = previous_fd
+                _LOCAL.graphql = previous_graphql
     # Only successful transactions remove their file. Lost responses and
     # process death leave the fence available for owning-host recovery.
     path.unlink()
