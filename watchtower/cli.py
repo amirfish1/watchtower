@@ -8604,7 +8604,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("comment")
     s.add_argument("ref")
-    s.add_argument("text", help="comment text")
+    message = s.add_mutually_exclusive_group(required=True)
+    message.add_argument("text", nargs="?", default=argparse.SUPPRESS,
+                         help="comment text")
+    message.add_argument("--text", default=argparse.SUPPRESS,
+                         help="comment text (alternative to the positional argument)")
     s.add_argument("--worker", default="")
     s.add_argument("--by", default="human", choices=["human", "worker", "system"])
     _add_redundant_queue_flag(s)

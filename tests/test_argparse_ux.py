@@ -52,6 +52,27 @@ def test_comment_with_queue_flag_persists(cli, capsys):
     assert "comment" in events
 
 
+@pytest.mark.parametrize("message_args", [[], ["--text"]])
+def test_comment_persists_message(cli, message_args):
+    import watchtower.queue as q
+
+    item = q.enqueue(project="TESTQ", title="t", note="t", text="")
+    message = "First line\nSecond line"
+    assert cli.main(["comment", item["ref"], "--worker", "tester",
+                     *message_args, message]) == 0
+    assert q.get(item["ref"])["history"][-1]["text"] == message
+
+
+@pytest.mark.parametrize("message_args", [[], ["positional", "--text", "flag"]])
+def test_comment_requires_exactly_one_message_form(cli, capsys, message_args):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["comment", "TESTQ-1", *message_args])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "usage: wt comment" in err
+    assert "--text" in err
+
+
 def test_error_message_is_length_capped(cli, capsys):
     huge = "X" * 4000
     with pytest.raises(SystemExit) as exc:
