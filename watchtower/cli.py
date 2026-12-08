@@ -7612,6 +7612,20 @@ class _WtArgumentParser(argparse.ArgumentParser):
     """
 
     _MAX_ERROR_LEN = 200
+    comment_parser: argparse.ArgumentParser | None = None
+
+    def parse_args(self, args=None, namespace=None):
+        argv = sys.argv[1:] if args is None else list(args)
+        parser = self.comment_parser
+        if parser is None or argv[:1] != ["comment"]:
+            return super().parse_args(argv, namespace)
+        # Parse the leaf directly so its optional positional may follow flags.
+        parsed = parser.parse_intermixed_args(argv[1:], namespace)
+        if (parsed.text is None) == (parsed.text_flag is None):
+            parser.error("provide exactly one of the positional text or --text")
+        if parsed.text is None:
+            parsed.text = parsed.text_flag
+        return parsed
 
     def error(self, message: str):  # type: ignore[override]
         if len(message) > self._MAX_ERROR_LEN:
@@ -8603,16 +8617,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_answer)
 
     s = sub.add_parser("comment")
+    p.comment_parser = s
     s.add_argument("ref")
-    message = s.add_mutually_exclusive_group(required=True)
-    message.add_argument("text", nargs="?", default=argparse.SUPPRESS,
-                         help="comment text")
-    message.add_argument("--text", default=argparse.SUPPRESS,
-                         help="comment text (alternative to the positional argument)")
+    s.add_argument("text", nargs="?", help="comment text")
+    s.add_argument("--text", dest="text_flag", metavar="TEXT",
+                   help="comment text (alternative to the positional argument)")
     s.add_argument("--worker", default="")
     s.add_argument("--by", default="human", choices=["human", "worker", "system"])
     _add_redundant_queue_flag(s)
-    s.set_defaults(func=cmd_comment)
+    s.set_defaults(func=cmd_comment, command="comment")
 
     s = sub.add_parser("discuss")
     s.add_argument("ref")
