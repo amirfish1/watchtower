@@ -456,6 +456,8 @@ def triage(item, hits):
 
 
 def links(item):
+    from .watches import legacy_ci_observation
+
     active = {}
     texts = [(h.get("text", ""), h.get("at")) for h in item.get("history") or []]
     texts += [(h.get("body", ""), h.get("createdAt")) for h in
@@ -470,6 +472,8 @@ def links(item):
                 except ValueError:
                     continue
                 if not isinstance(value, dict) or value.get("kind") not in KINDS:
+                    continue
+                if legacy_ci_observation(item, value):
                     continue
                 ref = value.get("ref")
                 if not isinstance(ref, str) or not ref:

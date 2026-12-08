@@ -244,6 +244,24 @@ def test_fragile_jobs_only_confirmed_same_job_three_in_seven_days():
     assert related.fragile_jobs(its) == []
 
 
+def test_historical_hosted_ci_observations_do_not_affect_fragile_jobs():
+    originals = [item(f"OPS-{n}", "prior CI repair") for n in (1, 2)]
+    now = iso(time.time())
+    history = [dict(at=now, text=related.LINK_MARKER + json.dumps(dict(
+        ref=prior["ref"], kind="earlier-attempt", worker="watchtower-watch",
+        evidence="Registered check full-ci failed: {'url': 'https://github.com/owner/repo/actions/runs/42'}")))
+        for prior in originals]
+    current = item("OPS-3", "CI failed again", history=history)
+    assert related.links(current) == []
+    assert related.fragile_jobs([*originals, current]) == []
+    for prior in originals:
+        history.append(dict(at=now, text=related.LINK_MARKER + json.dumps(dict(
+            ref=prior["ref"], kind="earlier-attempt", worker="verified-worker",
+            evidence="Both runs failed the same test assertion."))))
+    assert {link["ref"] for link in related.links(current)} == {prior["ref"] for prior in originals}
+    assert len(related.fragile_jobs([*originals, current])) == 1
+
+
 def test_feedback_ratio_no_retry_inflation():
     a = q.enqueue(project="A", title="voucher", note="voucher")
     related.feedback(a["ref"], "w", "useful")

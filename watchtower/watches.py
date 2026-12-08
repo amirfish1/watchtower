@@ -201,6 +201,9 @@ def sync(items):
                                                 pending_after_failure=peer.get("pending_after_failure", False))
                 data["bindings"][key]["origin_item"] = {
                     k: item[k] for k in ("ref", "project", "title", "created_at", "status") if k in item}
+                # A repair can age out of the inventory while its watch keeps running.
+                if item.get("source") == "wt-watch" and "failure_fingerprints" in item.get("note", ""):
+                    data["bindings"][key]["origin_item"].update(source="wt-watch", note=item["note"])
         _save(data)
         return data
 
@@ -368,6 +371,7 @@ def _execute(spec):
 
 
 _FAILURE_FOOTER = "\nInvestigate this regression; do not reopen or park the original."
+_CI_FAILURE_FOOTER = "\nInvestigate this CI failure; keep the watch origins closed."
 
 
 def _real_pending(result):
@@ -381,8 +385,9 @@ def _new_failure_evidence(previous, evidence):
         return False
     evidence = str(evidence)
     if filed.endswith("…"):  # Queue note clipping preserves a known prefix.
-        return not (evidence + _FAILURE_FOOTER).startswith(filed[:-1])
-    return filed.removesuffix(_FAILURE_FOOTER).strip() != evidence.strip()
+        return not any((evidence + footer).startswith(filed[:-1])
+                       for footer in (_FAILURE_FOOTER, _CI_FAILURE_FOOTER))
+    return _strip_failure_footer(filed).strip() != evidence.strip()
 
 
 _VOLATILE_TIME = re.compile(r"\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?)?")
@@ -407,7 +412,11 @@ def _material_change(previous, evidence):
     if filed.endswith("…"):  # Drop the clipped token: a cut number masks differently.
         prefix = re.sub(r"[\w.:+-]*$", "", filed[:-1])
         return not evidence.startswith(_mask_volatile(prefix))
-    return _mask_volatile(filed.removesuffix(_FAILURE_FOOTER).strip()) != evidence
+    return _mask_volatile(_strip_failure_footer(filed).strip()) != evidence
+
+
+def _strip_failure_footer(text):
+    return text.removesuffix(_FAILURE_FOOTER).removesuffix(_CI_FAILURE_FOOTER)
 
 
 def _execution_key(spec):
@@ -423,15 +432,25 @@ def _execution_key(spec):
 _ACTIONS_RUN = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/actions/runs/([1-9][0-9]*)",
                           re.ASCII)
 _CI_INCIDENT_PREFIX = "watch-ci:"
+_BYM_CI_COMMAND = re.compile(r"\bbym_hosted_next_test_watch\.py\b")
+WATCH_LINK_WORKER = "watchtower-watch"
+_WATCH_FAILURE_PREFIX = "Registered check "
+
+
+def _hosted_ci_run(evidence):
+    if not isinstance(evidence, dict):
+        return None
+    url, attempt = evidence.get("url"), evidence.get("attempt")
+    run = _ACTIONS_RUN.fullmatch(url) if isinstance(url, str) else None
+    if run and type(attempt) is int and attempt > 0:
+        return run[1].lower(), run[2], attempt
+    return None
 
 
 def _hosted_ci_key(evidence):
     """Identify hosted CI receipts by repository, run, attempt and check coverage."""
-    if not isinstance(evidence, dict):
-        return ""
-    url, attempt = evidence.get("url"), evidence.get("attempt")
-    run = _ACTIONS_RUN.fullmatch(url) if isinstance(url, str) else None
-    if not run or type(attempt) is not int or attempt < 1:
+    run = _hosted_ci_run(evidence)
+    if not run:
         return ""
     # The hosted CI producer reports either full job coverage or the
     # narrower Cloud unit-tests receipt plus the hosted test jobs.
@@ -444,8 +463,66 @@ def _hosted_ci_key(evidence):
     if not isinstance(checks, dict) or not checks or not all(
             isinstance(check, str) and check.strip() for check in checks):
         return ""
-    identity = (run[1].lower(), run[2], attempt, scope, sorted(checks))
+    identity = (*run, scope, sorted(checks))
     return _CI_INCIDENT_PREFIX + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def _filed_ci_evidence(item):
+    if item.get("source") != "wt-watch":
+        return None
+    header, marker, filed = item.get("note", "").partition("\nEvidence: ")
+    if (not marker or header.endswith("\nReal data: False") or not filed.startswith("{")
+            or "/actions/runs/" not in filed):
+        return None
+    try:
+        return ast.literal_eval(_strip_failure_footer(filed))
+    except (SyntaxError, ValueError):
+        return None  # Legacy ticket notes can be clipped.
+
+
+def _failed_ci_fingerprints(evidence):
+    if not isinstance(evidence, dict):
+        return set()
+    fingerprints = evidence.get("failure_fingerprints")
+    checks = evidence.get("checks" if "conclusion" in evidence else "test_jobs")
+    if not isinstance(fingerprints, dict) or not isinstance(checks, dict):
+        return set()
+    return {(job, fingerprint) for job, values in fingerprints.items()
+            if checks.get(job) == "failure" and isinstance(values, list)
+            for fingerprint in values if isinstance(fingerprint, str) and fingerprint.strip()}
+
+
+def _ci_recurrence(result, original):
+    """Confirm only a diagnostic shared by two distinct real attempts."""
+    if result["status"] != "fail" or result.get("real_data") is not True:
+        return ""
+    evidence = result["evidence"]
+    run = _hosted_ci_run(evidence)
+    fingerprints = _failed_ci_fingerprints(evidence)
+    if not run or not fingerprints:
+        return ""
+    filed = _filed_ci_evidence(original)
+    prior = _hosted_ci_run(filed)
+    if not prior or prior[0] != run[0] or prior == run:
+        return ""
+    matches = fingerprints & _failed_ci_fingerprints(filed)
+    if matches:
+        job, fingerprint = min(matches)
+        return (f"Matched CI failure in {job}: {fingerprint!r}. "
+                f"{filed['url']} attempt {prior[2]} and {evidence['url']} attempt {run[2]}.")
+    return ""
+
+
+def legacy_ci_observation(item, link):
+    """Previously generated hosted CI links asserted recurrence from a broad watch."""
+    if link.get("worker") != WATCH_LINK_WORKER or link["kind"] != "earlier-attempt":
+        return False
+    evidence = link.get("evidence")
+    if not isinstance(evidence, str) or not evidence.startswith(_WATCH_FAILURE_PREFIX):
+        return False
+    return bool(_ACTIONS_RUN.search(evidence) or ((item.get("dedupe_key") or "").startswith(_CI_INCIDENT_PREFIX))
+                or any(_BYM_CI_COMMAND.search(line) for line in item.get("note", "").splitlines()
+                       if line.startswith("Command: ")))
 
 
 def _legacy_ci_keys(items):
@@ -453,17 +530,9 @@ def _legacy_ci_keys(items):
     keys = {}
     for item in items:
         old_key = item.get("dedupe_key") or ""
-        if item.get("source") != "wt-watch" or item.get("duplicate_of") or not old_key.startswith("watch:"):
+        if item.get("duplicate_of") or not old_key.startswith("watch:"):
             continue
-        header, marker, filed = item.get("note", "").partition("\nEvidence: ")
-        if (not marker or header.endswith("\nReal data: False") or not filed.startswith("{")
-                or "/actions/runs/" not in filed):
-            continue
-        try:
-            evidence = ast.literal_eval(filed.removesuffix(_FAILURE_FOOTER))
-        except (SyntaxError, ValueError):
-            continue  # Legacy ticket notes can be clipped.
-        if incident := _hosted_ci_key(evidence):
+        if incident := _hosted_ci_key(_filed_ci_evidence(item)):
             keys.setdefault((item["project"], incident), old_key)
     return keys
 
@@ -584,6 +653,7 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
         representative.get("pending_after_failure") or _real_pending(representative.get("last", {}))))
     first_real_pass = representative.get("first_real_pass", "")
     failure = None
+    hosted_ci = bool(_hosted_ci_run(result["evidence"]) or _BYM_CI_COMMAND.search(spec["command"]))
     if result["status"] in ("fail", "error"):
         previous = (by_ref.get(failure_ref) or q.get(failure_ref)) if failure_ref else None
         # The first binding anchors the key even while its origin is reopened.
@@ -612,14 +682,15 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
         origins = ", ".join(original["ref"] for _, _, original in group)
         names = ", ".join(dict.fromkeys(b["spec"]["name"] for _, b, _ in group))
         evidence_quality = ""
-        if result.get("real_data") is not True and _hosted_ci_key(result["evidence"]):
+        if result.get("real_data") is not True and hosted_ci:
             evidence_quality = "Real data: False\n"
+        footer = _CI_FAILURE_FOOTER if hosted_ci else _FAILURE_FOOTER
         failure = q.enqueue(project=spec["queue"], source="wt-watch",
                             dedupe_key=dedupe_key, dedupe_while_active=predecessor,
                             title=f"Watch {spec['name']} failed ({spec['origin']})",
                             note=f"Originals: {origins}\nCheck: {names}\n"
                                  f"Command: {spec['command']}\nWhere: {spec['where']}\n{evidence_quality}"
-                                 f"Evidence: {result['evidence']}{_FAILURE_FOOTER}")
+                                 f"Evidence: {result['evidence']}{footer}")
         if incident_key:
             failure = _record_ci_contributors(q, failure, group)
         if failure["ref"] != failure_ref:
@@ -648,10 +719,15 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
                 results.append(dict(origin=original["ref"], check=bound["spec"]["name"], **result))
         _save(current)
     if failure:
-        # A failure ticket closed with this same watch is one of its origins.
-        for _, bound, original in (row for row in group if row[2]["ref"] != failure["ref"]):
-            related.confirm(failure, original, "earlier-attempt",
-                            f"Registered check {bound['spec']['name']} failed: {result['evidence']}", "watchtower-watch")
+        for _, bound, original in group:
+            if original["ref"] == failure["ref"]:
+                continue  # An alert can itself be closed with the same watch.
+            if hosted_ci:
+                evidence = _ci_recurrence(result, original)
+            else:
+                evidence = f"{_WATCH_FAILURE_PREFIX}{bound['spec']['name']} failed: {result['evidence']}"
+            if evidence:
+                related.confirm(failure, original, "earlier-attempt", evidence, WATCH_LINK_WORKER)
 
 
 _runner = None

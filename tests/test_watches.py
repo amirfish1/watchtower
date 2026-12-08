@@ -616,6 +616,8 @@ def test_identically_executing_watches_run_once_and_file_one_ticket(env, tmp_pat
 
 @pytest.mark.parametrize("legacy_alert", [False, True])
 def test_hosted_ci_incidents_share_alerts_across_repair_pins(env, tmp_path, legacy_alert):
+    from watchtower import related
+
     q, cli, *_ = env
     evidence = dict(url="https://github.com/amirfish1/BYM-Finie/actions/runs/47331347667",
                     sha="85cae8f594588de17856a412300b92be9f577306", attempt=1,
@@ -668,6 +670,8 @@ def test_hosted_ci_incidents_share_alerts_across_repair_pins(env, tmp_path, lega
     assert run(other_name)[other_name]["failure_ref"] == incident
     assert [ticket["ref"] for ticket in alerts()] == [incident]
     saved = q.get(incident)
+    assert related.links(saved) == []
+    assert saved.get("depth", "quick") == "quick"
     assert {event["text"] for event in saved["history"]
             if event.get("text", "").startswith("Hosted CI watch observations: ")} == {
                 f"Hosted CI watch observations: {name} ({ref})" for name, ref in origins.items()
@@ -697,6 +701,64 @@ def test_hosted_ci_incidents_share_alerts_across_repair_pins(env, tmp_path, lega
     receipts[first_name].write_text(json.dumps(dict(status="fail", real_data=False, evidence=evidence)))
     assert run(first_name)[first_name]["failure_ref"] not in {incident, retry, narrower}
     assert report(evidence) == incident
+
+
+def test_full_ci_watch_confirms_only_the_repair_with_a_matching_fingerprint(env, tmp_path):
+    from watchtower import related
+
+    q, cli, _, _, project = env
+    typecheck = "BookYourMat typecheck"
+    full_tsc = "BookYourMat full tsc (incl. tests)"
+    smoke = "BookYourMat e2e smoke (booking flows)"
+    diagnostic = "notification-log/route.ts TS2322 Receipt return type"
+    url = "https://github.com/amirfish1/BYM-Finie/actions/runs/"
+    current = dict(url=url + "48144913410", attempt=1, conclusion="failure",
+                   checks={typecheck: "failure", full_tsc: "failure", "unit-tests": "success", smoke: "success"})
+    receipt = check(tmp_path, dict(status="fail", real_data=True, evidence=current))
+
+    def repair(run, job, fingerprint):
+        prior = dict(current, url=url + run, checks=dict.fromkeys(current["checks"], "success"))
+        prior["checks"][job] = "failure"
+        prior["failure_fingerprints"] = {job: [fingerprint]}
+        item = q.enqueue(project=project, source="wt-watch",
+                         note=f"Command: CI\nEvidence: {prior}{watches._FAILURE_FOOTER}")
+        assert q.claim_by_ref(item["ref"], "w1")
+        assert cli.main(["close", item["ref"], "--worker", "w1", "--no-code", "--summary", "Repaired CI",
+                         "--watch", "natural-check"]) == 0
+        return q.get(item["ref"])
+
+    unit_fix = repair("47519818858", "unit-tests", "Becky history SQL mock HTTP 500")
+    smoke_fix = repair("47985468435", smoke, "Next server exceeded memory")
+    other_typecheck = repair("48000000001", typecheck, "memberships.ts TS2322 Member return type")
+    matching_fix = repair("48000000002", typecheck, diagnostic)
+    same_attempt = repair("48144913410", typecheck, diagnostic)
+    origins = [unit_fix, smoke_fix, other_typecheck, matching_fix, same_attempt]
+
+    def run(items):
+        results = watches.run("natural-check", items=items)
+        assert {result["origin"] for result in results} == {item["ref"] for item in origins}
+        [ref] = {result["failure_ref"] for result in results}
+        return q.get(ref)
+
+    incident = run(origins)
+    assert related.links(incident) == []
+    assert incident.get("depth", "quick") == "quick"
+    assert all(item["ref"] in next(event["text"] for event in incident["history"]
+                                   if event.get("text", "").startswith("Hosted CI watch observations: "))
+               for item in origins)
+    # Includes a stale fingerprint for a now-passing job and a real repeat from
+    # a repair which subsequently fell out of the ticket inventory.
+    enriched = dict(current, failure_fingerprints={typecheck: [diagnostic],
+                                                   smoke: ["Next server exceeded memory"]})
+    receipt.write_text(json.dumps(dict(status="fail", real_data=False, evidence=enriched)))
+    assert related.links(run(origins)) == []
+    receipt.write_text(json.dumps(dict(status="fail", real_data=True, evidence=enriched)))
+    repeated = run([item for item in origins if item != matching_fix])
+    assert repeated["ref"] == incident["ref"]
+    [link] = related.links(repeated)
+    assert link["ref"] == matching_fix["ref"]
+    assert diagnostic in link["evidence"] and url + "48000000002" in link["evidence"]
+    assert repeated["depth"] == "deep"
 
 
 def test_hosted_ci_key_uses_repository_run_attempt_and_scope():

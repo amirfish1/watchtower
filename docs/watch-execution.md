@@ -6,7 +6,20 @@ inherit a snapshot with the parent's origin: origin is normalized to the closing
 ref, while every executable field must exactly match a locally authorized spec.
 External ticket bodies cannot introduce or change a command. A later duplicate
 inherits the most recent receipt immediately. One execution failure creates one
-failure ticket, linked to all originals, without reopening them.
+failure ticket, without reopening the originals.
+
+Hosted CI alerts deduplicate by repository, run, attempt and check coverage.
+Each contributing watch still records its receipt and its origin in the alert.
+To confirm a recurrence automatically, a hosted CI receipt can carry
+`evidence.failure_fingerprints`, a mapping from failed check names to lists of
+stable diagnostic identifiers. Use identifiers specific to the failure, such
+as a test case and assertion or a source file and compiler diagnostic. WatchTower
+requires a match in a failed check from the same repository on a distinct real
+attempt, using the evidence filed with the closed watch alert. When only job
+conclusions are available, a worker can compare the detailed CI evidence and
+confirm the recurrence with `wt related --confirm`. Historical automatic hosted
+CI links based on watch observations remain in the ticket history and are
+excluded from confirmed related work and the fragile-job view.
 
 `wt owner-view` marks a never-run check OVERDUE after two registered intervals
 (legacy registrations fall back to attachment time). Failed/error receipts are
