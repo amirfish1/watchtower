@@ -110,8 +110,14 @@ must fetch the remote refs. The observer reads local Git objects and saves
 its branch positions in `landing-heads.json` in the WatchTower data directory.
 
 A newly reachable commit's hash and message citations are matched against
-current blocked tickets, including ticket-backed owner questions. For each
-matching block generation and commit, the observer files one `REPO-FIXER`
+current blocked tickets, including ticket-backed owner questions. A GitHub
+ref must belong to the observed checkout's origin repository. A local ref
+must identify an existing ticket in that repository on this ledger. Use
+`hostname/QUEUE-123` to name the ledger explicitly, or a bare ref with an
+`Agent-Machine` trailer that names this host. The worker label `watchtower`
+is shared across hosts. A wait can still cite the commit SHA directly, and
+a dependency can be rechecked from its own repository. For each matching block
+generation and commit, the observer files one `REPO-FIXER`
 recheck and leaves a system comment linking it from the original ticket.
 It reads GitHub's existing open-issue snapshots and retries when coverage is
 missing or stale. The local `REPO-FIXER` queue must have auto-drain enabled.

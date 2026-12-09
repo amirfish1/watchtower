@@ -44,11 +44,12 @@ def _lock():
     return storage.file_lock(_path().with_suffix(".lock"))
 
 
-def inventory(*, open_only=False):
+def inventory(*, open_only=False, include_closed_local=False):
     """Read current raw metadata without usage conversion or network calls.
 
     The daemon's existing poller owns GitHub freshness. Missing/stale coverage
     is explicit; historical prose snapshots cannot masquerade as live state.
+    Landing rechecks can include closed local rows to resolve commit citations.
     """
     from . import queue as q, config, github_backend as gh, github_pipeline
     projects = config.all_queues()
@@ -56,7 +57,7 @@ def inventory(*, open_only=False):
               if isinstance(cfg, dict) and cfg.get("backend") == "github"}
     items = {it["ref"]: it for it in q._load_unlocked(readonly=True)["items"]
              if it.get("project") not in github
-             and (not open_only or it.get("status") != "closed")}
+             and (not open_only or include_closed_local or it.get("status") != "closed")}
     cache = gh._read_persisted_list_cache()
     coverage = []
     for project, cfg in github.items():

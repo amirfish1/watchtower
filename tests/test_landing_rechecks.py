@@ -3,9 +3,11 @@
 import json
 import subprocess
 
+import pytest
+
 from tests.test_owner_view import env  # noqa: F401
 
-from watchtower import landing_rechecks
+from watchtower import dependencies, landing_rechecks
 
 
 def git(repo, *args):
@@ -33,10 +35,13 @@ def test_landing_rechecks_current_waits_once(env, tmp_path, monkeypatch):
     old = git(repo, "rev-parse", "HEAD")
     assert landing_rechecks.reconcile(store=store, force=True) == []
 
-    git(repo, "commit", "--allow-empty", "-qm", "Bug repair (BYM-UX-71)")
+    dependency = q.enqueue(project=project, title="Repair dependency", note="Fixture")
+    git(repo, "remote", "add", "origin", "git@github.com:test-owner/test-repo.git")
+    git(repo, "commit", "--allow-empty", "-qm", f"Bug repair ({dependency['ref']})",
+        "-m", f"Agent-Machine: {q.machine_tag()}")
     sha = git(repo, "rev-parse", "HEAD")
     refs = []
-    for note in ("Check the outcome of BYM-UX-71", f"Has {sha[:9]} shipped?", "Unrelated"):
+    for note in (f"Check the outcome of {dependency['ref']}", f"Has {sha[:9]} shipped?", "Unrelated"):
         item = q.enqueue(project=project, title=note, note=note)
         refs.append(item["ref"])
         q.claim_by_ref(item["ref"], "worker")
@@ -77,3 +82,85 @@ def test_landing_rechecks_current_waits_once(env, tmp_path, monkeypatch):
         assert sum("Integration recheck" in h.get("text", "")
                    for h in q.get(ref)["history"]) == 1
     assert landing_rechecks.reconcile(store=store, force=True) == []
+
+
+@pytest.mark.parametrize(("origin", "scope", "local_match"), [
+    ("hermes", "", False),
+    ("watchtower", "", False),
+    ("", "", False),
+    ("ami", "", True),
+    ("watchtower", "amirs-macbook-air-2/", True),
+    ("ami", "hermes/", False),
+])
+def test_landing_rechecks_require_provenance_for_local_refs(
+    env, tmp_path, monkeypatch, origin, scope, local_match,
+):
+    q, _, _, _, project = env
+    monkeypatch.setattr(q, "machine_tag", lambda: "ami")
+    monkeypatch.setattr(dependencies, "local_host", lambda: "amirs-macbook-air-2")
+    repos = {}
+    for name in ("stramp", "reddit"):
+        repo = tmp_path / name
+        repo.mkdir()
+        repos[name] = repo
+        git(repo, "init", "-q", "-b", "main")
+        git(repo, "config", "user.name", "Test")
+        git(repo, "config", "user.email", "test@example.test")
+        git(repo, "commit", "--allow-empty", "-qm", "baseline")
+        git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    monkeypatch.setattr(landing_rechecks.config, "all_queues", lambda: {
+        "REPO-FIXER": {"auto_drain": True},
+        "OPS": {"repo_path": str(repos["stramp"])},
+        project: {"repo_path": str(repos["reddit"]), **(
+            {"backend": "github", "github_repo": "test-owner/test-repo"} if project == "GHI" else {}
+        )},
+    })
+    store = tmp_path / "landing_rechecks.json"
+    assert landing_rechecks.reconcile(store=store, force=True) == []
+
+    # OPS refs are allocated independently on the two hosts. Test both the
+    # original wrong-repo report and a collision in checkouts of the same repo.
+    def blocked(repo):
+        ref = q.enqueue(project="OPS", title="Release wait", note="Fixture", repo_path=str(repo))["ref"]
+        q.claim_by_ref(ref, "worker")
+        q.block(ref, "worker", "Verify this release", wait_on="owner")
+        return ref
+
+    wrong_repo = blocked(repos["reddit"])
+    same_repo = blocked(repos["stramp"])
+    parent = q.enqueue(project=project, title="Cross-repository dependency", note="Fixture",
+                       repo_path=str(repos["reddit"]), blocked_by=[same_repo])["ref"]
+    foreign_wait = local_wait = None
+    if project == "GHI":
+        from watchtower import github_backend
+        from tests.legacy_blocks import block as legacy_block
+
+        foreign_wait = q.enqueue(project=project, title=f"Wait for Hermes {same_repo}", note="Fixture")["ref"]
+        q.claim_by_ref(foreign_wait, "worker")
+        legacy_block(q, foreign_wait, session_id="worker", question=f"Wait for {same_repo}",
+                     wait_on="dependency", wait_ref=same_repo, wait_extra={"ref_host": "her"})
+        local_wait = q.enqueue(project=project, title=f"Wait for Mac {same_repo}", note="Fixture")["ref"]
+        q.claim_by_ref(local_wait, "worker")
+        legacy_block(q, local_wait, session_id="worker", question=f"Wait for {same_repo}",
+                     wait_on="dependency", wait_ref=same_repo,
+                     wait_extra={"ref_host": dependencies.local_host()})
+        github_backend.refresh_persisted_list_cache("test-owner/test-repo")
+
+    commit_args = ["-m", f"Repair ({scope}{wrong_repo}, {scope}{same_repo})"]
+    if origin:
+        commit_args.extend(["-m", f"Agent-Machine: {origin}"])
+    else:
+        # A prose mention of our host does not make it a Git trailer.
+        commit_args.extend(["-m", "Agent-Machine: ami\nThis line is part of the commit prose."])
+    git(repos["stramp"], "commit", "--allow-empty", "-q", *commit_args)
+    git(repos["stramp"], "update-ref", "refs/remotes/origin/main", "HEAD")
+
+    expected = set(filter(None, (same_repo, parent, local_wait))) if local_match else set()
+    jobs = landing_rechecks.reconcile(store=store, force=True)
+    assert {q.get(ref)["title"].split()[1] for ref in jobs} == expected
+    assert {job["ref"] for job in q.list_items(project="REPO-FIXER")} == set(jobs)
+    for ref in filter(None, (wrong_repo, same_repo, parent, foreign_wait, local_wait)):
+        history = q.get(ref).get("history", [])
+        comments = [h for h in history if "Integration recheck" in h.get("text", "")]
+        assert len(comments) == int(ref in expected), ref

@@ -10,9 +10,12 @@ import re
 import subprocess
 import time
 
-from . import config, queue as q, storage, watches
+from . import answers, config, dependencies, queue as q, storage, watches
 
-_REF = re.compile(r"(?<![\w/-])[A-Z][A-Z0-9_]*(?:-[A-Z0-9_]+)*?-\d+(?!\w)")
+_REF = re.compile(
+    r"(?<![\w/-])(?:[a-zA-Z0-9][a-zA-Z0-9-]{0,62}/)?"
+    r"[A-Z][A-Z0-9_]*(?:-[A-Z0-9_]+)*?-\d+(?!\w)"
+)
 _SHA = re.compile(r"(?<![\w-])[0-9a-fA-F]{7,40}(?![\w-])")
 _FULL_SHA = re.compile(r"[0-9a-f]{40}")
 _REVIEW_QUEUE = "REPO-FIXER"
@@ -53,20 +56,62 @@ def _heads(repo):
 def _landed(repo, old, tip):
     if not _FULL_SHA.fullmatch(old):
         return None
-    output = _git(repo, "log", "-z", "--format=%H%x00%B", tip, "--not", old)
+    fmt = "%H%x00%B%x00%(trailers:key=Agent-Machine,valueonly,separator=%x2c)"
+    output = _git(repo, "log", "-z", f"--format={fmt}", tip, "--not", old)
     if output is None:
         return None
     fields = output.removesuffix("\0").split("\0") if output else []
-    return list(zip(fields[::2], fields[1::2]))
+    return list(zip(fields[::3], fields[1::3], fields[2::3]))
 
 
-def _citations(item):
+def _scoped_refs(repo, message, machine, items, queues):
+    """Resolve commit refs only in the repository and ledger they can name."""
+    local_host = dependencies.local_host()
+    machine = machine.strip().lower()
+    local_trailer = machine != "watchtower" and machine in {local_host, q.machine_tag()}
+    origin = q._repo_identity(repo)
+    refs = set()
+    for citation in _REF.findall(message):
+        scope, _, ref = q.canonical_ref(citation).rpartition("/")
+        cfg = queues.get(q._project_from_ident(ref), {})
+        if cfg.get("backend") == "github":
+            github_repo = cfg.get("github_repo")
+            if not scope and github_repo and origin == f"github.com/{github_repo.lower()}":
+                refs.add(ref)
+            continue
+        item = items.get(ref)
+        if not item or not (scope == local_host if scope else local_trailer):
+            continue
+        path = item.get("repo_path") or cfg.get("repo_path")
+        if not path:
+            continue
+        try:
+            resolved = str(Path(path).expanduser().resolve())
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if resolved == repo or (origin and q._repo_identity(resolved) == origin):
+            refs.add(ref)
+    return refs
+
+
+def _citations(item, queues):
     wait = q.current_wait(item) or {}
     prose = "\n".join(str(item.get(key) or "") for key in
                        ("title", "note", "text", "block_question", "progress"))
     refs = set(_REF.findall(prose))
     refs.update(item.get("blocked_by") or [])
     refs.update(filter(None, (item.get("ref"), wait.get("ref"), wait.get("root"))))
+    refs = {dependencies.local_key(q.canonical_ref(ref)) for ref in refs}
+    scope, _, wait_ref = q.canonical_ref(wait.get("ref")).rpartition("/")
+    if wait.get("on") == "dependency" and wait_ref:
+        shared_wait = queues.get(item.get("project"), {}).get("backend") == "github"
+        shared_ref = queues.get(q._project_from_ident(wait_ref), {}).get("backend") == "github"
+        if not shared_ref:
+            ref_host = scope or wait.get("ref_host") or (
+                answers._wait_host(item, wait) if shared_wait else q.machine_tag()
+            )
+            if ref_host not in {dependencies.local_host(), q.machine_tag()}:
+                refs.discard(wait_ref)
     # Include a verified commit supplied at block time, even if the question
     # cites no SHA in prose.
     shas = {sha.lower() for sha in _SHA.findall(prose)}
@@ -96,12 +141,15 @@ def _matches(refs, shas, cited_refs, cited_shas):
     ))
 
 
-def _record(item, repo, branch, sha, refs, shas):
+def _record(item, repo, branch, sha, refs, shas, queues):
     ref = item["ref"]
     current = q.get(ref)
     if not current or not _blocked(current) or _episode(current) != _episode(item):
         return None
-    if not _matches(refs, shas, *_citations(current)):
+    if current.get("repo_path") != item.get("repo_path"):
+        # A concurrent edit may have invalidated the provenance of its own ref.
+        refs = refs - {ref}
+    if not _matches(refs, shas, *_citations(current, queues)):
         return None
     signature = (ref, _episode(current), sha)
     key = hashlib.sha256(json.dumps(signature).encode()).hexdigest()
@@ -163,15 +211,15 @@ def reconcile(*, store=None, force=False):
                     landed = _landed(repo, old, tip)
                     if landed is None:
                         continue
-                    for sha, message in landed:
+                    for sha, message, machine in landed:
                         if _FULL_SHA.fullmatch(sha):
-                            changes.setdefault((repo, sha), (branch, message))
+                            changes.setdefault((repo, sha), (branch, message, machine))
                 after[repo][branch] = tip
 
         jobs = []
         if changes:
-            items, coverage = watches.inventory(open_only=True)
-            jobs = _recheck(changes, items)
+            items, coverage = watches.inventory(open_only=True, include_closed_local=True)
+            jobs = _recheck(changes, items, queues)
             # An unavailable open issue snapshot cannot establish that there
             # was nothing to recheck. Replay once the poller catches up.
             if any(source["missing"] or source["stale"] for source in coverage):
@@ -182,16 +230,17 @@ def reconcile(*, store=None, force=False):
     return sorted(set(jobs))
 
 
-def _recheck(changes, items):
-    blocked = [(item, *_citations(item)) for item in items if _blocked(item)]
+def _recheck(changes, items, queues):
+    by_ref = {item["ref"]: item for item in items}
+    blocked = [(item, *_citations(item, queues)) for item in items if _blocked(item)]
     jobs = []
-    for (repo, sha), (branch, message) in changes.items():
-        refs = set(_REF.findall(message))
+    for (repo, sha), (branch, message, machine) in changes.items():
+        refs = _scoped_refs(repo, message, machine, by_ref, queues)
         shas = {sha, *(cited.lower() for cited in _SHA.findall(message))}
         for item, cited_refs, cited_shas in blocked:
             if not _matches(refs, shas, cited_refs, cited_shas):
                 continue
-            job = _record(item, repo, branch.removeprefix("refs/remotes/"), sha, refs, shas)
+            job = _record(item, repo, branch.removeprefix("refs/remotes/"), sha, refs, shas, queues)
             if job:
                 jobs.append(job)
     return jobs
