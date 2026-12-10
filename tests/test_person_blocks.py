@@ -487,6 +487,43 @@ def test_audit_stale_session_only_claim_still_fails(wt_env, monkeypatch):
     assert result['evidence']['violations'] == [dict(ref=item['ref'], reason='stale local claim: missing process')]
 
 
+@pytest.mark.parametrize(
+    "stale,independent_failure,expected,violations",
+    [
+        (True, False, "pending", []),
+        (False, False, "fail", ["HOSTED-1"]),
+        (True, True, "fail", ["LOCAL-2"]),
+    ],
+)
+def test_audit_requires_current_github_coverage_for_each_claim(
+    wt_env, monkeypatch, stale, independent_failure, expected, violations,
+):
+    import runpy
+    from pathlib import Path
+    from watchtower import liveness, queue, watches
+
+    repo = "fixture/hosted"
+    old_claim = {
+        "status": "in_progress", "claimed_by": "former-worker",
+        "claimed_machine": queue.machine_tag(),
+        "claimed_at": "2000-01-01T00:00:00Z", "updated_at": "2000-01-01T00:00:00Z",
+    }
+    items = [dict(old_claim, ref="HOSTED-1", github_repo=repo)]
+    if independent_failure:
+        items.append(dict(old_claim, ref="LOCAL-2"))
+    coverage = [{"source": f"{repo}:open", "missing": False, "stale": stale}]
+    monkeypatch.setattr(watches, "inventory", lambda: (items, coverage))
+    monkeypatch.setattr(liveness, "claim_owner",
+                        lambda item, ctx: liveness.Verdict("unproven", "", "no claim_proc", None))
+    audit = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/audit-no-parking.py"))["audit"]
+
+    result = audit()
+
+    assert result["status"] == expected
+    assert [finding["ref"] for finding in result["evidence"]["violations"]] == violations
+    assert result["evidence"]["stale_open_sources"] == (coverage if stale else [])
+
+
 @pytest.mark.parametrize('protection',['expired','alive','recent','foreign','new-question','answer'])
 def test_expired_github_person_claim_parks_without_answering_or_losing_gate(env,monkeypatch,protection):
     from watchtower import liveness as lv

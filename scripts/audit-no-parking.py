@@ -34,6 +34,8 @@ def foreign_claim_status(item, by_ref, ctx, stall):
 
 def audit():
     items, coverage = watches.inventory()
+    stale = [c for c in coverage if c['source'].endswith(':open') and (c['missing'] or c['stale'])]
+    stale_repos = {c['source'].removesuffix(':open') for c in stale}
     active = [i for i in items if i.get('status') != 'closed' and not config.ticket_is_archived(i)]
     by_ref = q._refs_index(items)
     violations = []
@@ -41,6 +43,9 @@ def audit():
     ctx = liveness.ResolverContext()
     stall = liveness.stall_s()
     for item in active:
+        # The last snapshot can retain a claim or wait that GitHub already cleared.
+        if item.get('github_repo') in stale_repos:
+            continue
         ref = item['ref']
         wait = item.get('wait') or {}
         if item.get('needs_input'):
@@ -74,7 +79,6 @@ def audit():
                 idle = ctx.now - max(liveness._store_activity(item), liveness._file_activity(item, ctx))
                 if verdict.verdict != 'alive' and idle > stall + SWEEP_SLACK_S:
                     violations.append(dict(ref=ref, reason='stale local claim: '+verdict.evidence))
-    stale = [c for c in coverage if c['source'].endswith(':open') and (c['missing'] or c['stale'])]
     return dict(status='fail' if violations else 'pending' if stale or foreign_pending else 'pass', real_data=True,
                 evidence=dict(active=len(active), violations=violations, stale_open_sources=stale,
                               foreign_claims_pending=foreign_pending))
