@@ -4295,7 +4295,7 @@ def update_status(
                     _drop_claim_proc_unlocked(it)   # hold_review keeps it (WT-30)
                 if status == "closed":
                     it["closed_at"] = now
-                    it["needs_input"] = False  # a closed ticket isn't waiting
+                    _clear_block(it)
                     # Attribute the close so a worker that closed by ref
                     # (without a prior claim) still gets credited.
                     if session_id:
@@ -5627,6 +5627,7 @@ def accept(ident: Any, by: str = "human", force: bool = False,
                         f"verifier's verdict (wt verdict); --force overrides")
                 now = _now_iso()
                 it["status"] = "closed"
+                _clear_block(it)
                 it["closed_at"] = now
                 it["updated_at"] = now
                 it.pop("gate_pending", None)
@@ -5972,8 +5973,7 @@ def _sync_duplicates_unlocked(data: Dict[str, Any]) -> None:
         it["status"] = target_status
         it["updated_at"] = now
         it["closed_at"] = now if complete else None
-        it["needs_input"] = False
-        it["block_question"] = ""
+        _clear_block(it)
         it["gate_feedback"] = snapshot["feedback"] if not complete else ""
         it.pop("gate_pending", None)
         it.pop("gate_stages", None)
@@ -6637,13 +6637,6 @@ def _group_block_unlocked(parent: Dict[str, Any], question: str, now: str) -> No
                     question=_clip(question, 4000), kind="input")
 
 
-def _group_clear_block(parent: Dict[str, Any]) -> None:
-    parent["needs_input"] = False
-    parent["block_question"] = ""
-    parent["block_kind"] = ""
-    parent["blocked_at"] = None
-
-
 def _archive_verifier(it: Dict[str, Any]) -> None:
     if it.get("verifier"):
         it["verifier_history"] = (list(it.get("verifier_history") or [])
@@ -6794,7 +6787,7 @@ def _group_fix_unlocked(data: Dict[str, Any], parent: Dict[str, Any], guidance: 
     integ["allowance"] = allowance + 1
     fix = _group_file_fix_unlocked(data, parent, str(integ.get("findings") or ""), guidance)
     integ["state"] = "fixing"
-    _group_clear_block(parent)
+    _clear_block(parent)
     now = _now_iso()
     parent["updated_at"] = now
     _append_history(parent, "group_fix_override", by=_by("human"), at=now, fix=fix["ref"],
@@ -6853,7 +6846,7 @@ def _group_close_unlocked(data: Dict[str, Any], parent: Dict[str, Any], *, force
     parent["updated_at"] = now
     parent.pop("gate_pending", None)
     parent.pop("gate_stages", None)
-    _group_clear_block(parent)
+    _clear_block(parent)
     integ.update(state="done", lease=None)
     _drop_claim_proc_unlocked(parent)
     parent["gate_accepted_by"] = str(by)
@@ -7293,7 +7286,7 @@ def group_detach(ident: Any) -> Dict[str, Any]:
                             membership_version=group_mv(parent))
                 plan.pop("escalated", None)
                 parent.pop("stage_session", None)
-                _group_clear_block(parent)
+                _clear_block(parent)
                 _append_history(parent, "group_detach_unblock", by=_by("human"), at=now,
                                 child=cref, version=plan["version"], mv=group_mv(parent))
             elif pst in ("planning", "reviewing", "discussing"):
@@ -9623,6 +9616,18 @@ def validate_person_block(on: str, actor: str = "", question: str = "", *,
     return on
 
 
+def _clear_block(item: Dict[str, Any]) -> None:
+    """Clear the live wait. The question and its disposition stay in history."""
+    item.update(needs_input=False, block_question="", block_kind="", blocked_at=None)
+    for field in ("wait", "block_origin", "block_commit"):
+        item.pop(field, None)
+
+
+def _refuse_closed_block(item: Dict[str, Any], ident: Any) -> None:
+    if item.get("status") == "closed":
+        raise ValueError(f"{item.get('ref', ident)} is closed; file a follow-up for the new question")
+
+
 def block(
     ident: Any,
     session_id: str = "",
@@ -9703,6 +9708,7 @@ def block(
         data = _load_unlocked()
         for it in data["items"]:
             if _matches(it, ident):
+                _refuse_closed_block(it, ident)
                 if origin == "worker" and session_id and not force:
                     _block_owner_guard_unlocked(it, ident, str(session_id))
                 # Block timestamps are episode identities as well as times.
@@ -9940,7 +9946,7 @@ def _answer_impl(ident: Any, text: str, session_id: str = "", *, by_kind: str = 
                     _append_history(it, "group_integration_retry", by=_by(by_kind), at=now,
                                     kind=integ.get("blocked"))
                     _integration(it)["blocked"] = ""
-                    _group_clear_block(it)
+                    _clear_block(it)
                     _save_unlocked(data)
                     _log("ANSWER", f"{it.get('ref', '?')} — {_clip(text, 240)}",
                          queue=it.get("project", ""))
@@ -10551,6 +10557,7 @@ def list_blocked(
     items: Optional[List[Dict[str, Any]]] = None,
     *,
     strict: bool = False,
+    include_closed: bool = False,
 ) -> List[Dict[str, Any]]:
     """Tickets parked for a human (``needs_input`` truthy), optionally scoped to
     one queue. The CLI's ``wt blocked`` and CCC both read this.
@@ -10566,6 +10573,7 @@ def list_blocked(
            if items is None else items)
     return [it for it in src
             if not config.ticket_is_archived(it)
+            and (include_closed or it.get("status") != "closed")
             and _is_blocked(it)]
 
 

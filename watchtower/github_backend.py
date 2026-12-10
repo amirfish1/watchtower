@@ -4326,6 +4326,8 @@ class GitHubIssuesBackend:
         release_expect: Optional[Dict[str, Any]] = None,
         extras: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
+        from . import queue as _q
+
         if status not in ("open", "in_progress", "closed"):
             raise ValueError("status must be one of ('open', 'in_progress', 'closed')")
         if status == "in_progress":
@@ -4347,14 +4349,12 @@ class GitHubIssuesBackend:
                 or item.get("release_wait") != release_expect):
             return None
         if release_expect is not None and status == "closed":
-            from . import queue as _q
             if _q.effective_gates(item):
                 return None
         # WT-39: the claim identity the caller decided on (the orphan sweep's
         # dead local worker) must still be the one on the fresh read, else a
         # live claim taken since -- possibly on another host -- is cleared.
         if expect is not None:
-            from . import queue as _q
             if not _q.claim_expect_holds(item, expect):
                 return None
         if status == "closed" and expect_owner and item.get("status") == "closed":
@@ -4419,10 +4419,7 @@ class GitHubIssuesBackend:
             meta.pop("resolution_superseded_by", None)
         now = _now_iso()
         meta["closed_at"] = now
-        # A closed ticket isn't waiting on anyone: mirror the local backend
-        # (queue.py update_status) so a ticket closed while blocked doesn't
-        # keep showing NEEDS INPUT on the dashboard forever.
-        meta["needs_input"] = False
+        _q._clear_block(meta)
         if session_id:
             meta["closed_by"] = str(session_id)
             meta["closed_machine"] = machine_tag()
@@ -4654,6 +4651,7 @@ class GitHubIssuesBackend:
             return None
         if expect and any(item.get(k) != v for k, v in expect.items()):
             return None
+        _q._refuse_closed_block(item, ident)
         number = str(item["number"])
         body, meta = _split_body(item.get("_github_body") or item.get("text", ""))
         now = _now_iso()

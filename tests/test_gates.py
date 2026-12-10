@@ -81,6 +81,22 @@ def test_review_gate_holds_in_review_until_accept(wt):
     assert q.claim_next("w2", project="GT")["ref"] == b["ref"]
 
 
+def test_accept_clears_the_review_escalation(wt):
+    q = wt.q
+    ref = _claimed(q, gates=["review"])["ref"]
+    q.close(ref, session_id="w1", resolution="Ready for review")
+    question = "The reviewer was unreachable. Can you review the ticket?"
+    q.block(ref, question=question, wait_on="owner")
+
+    item = q.accept(ref, by="boss")
+
+    assert item["status"] == "closed"
+    assert not item["needs_input"]
+    assert not item.get("wait") and not item.get("block_question")
+    assert any(entry.get("question") == question for entry in item["history"])
+    assert item["history"][-1]["event"] == "accept"
+
+
 def test_review_only_fires_after_cmd_gates_pass(wt):
     q = wt.q
     a = _claimed(q, gates=["review", "cmd:exit 1"])

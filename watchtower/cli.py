@@ -3628,7 +3628,7 @@ def cmd_defer(args: argparse.Namespace) -> int:
 def cmd_blocked(args: argparse.Namespace) -> int:
     """List tickets parked for a human (WT-28). With kind_filter (wt gated),
     only product-gate pitches awaiting Ack/Nack."""
-    rows = q.list_blocked(project=args.queue)
+    rows = q.list_blocked(project=args.queue, include_closed=getattr(args, "include_closed", False))
     kind_filter = getattr(args, "kind_filter", "")
     if kind_filter:
         rows = [it for it in rows if it.get("block_kind") == kind_filter]
@@ -8523,6 +8523,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("blocked")
     s.add_argument("-q", "--queue", default=None)
     s.add_argument("--json", action="store_true")
+    s.add_argument("--all", action="store_true", dest="include_closed",
+                   help="include closed tickets with stale block metadata")
     s.set_defaults(func=cmd_blocked)
 
     s = sub.add_parser("gated",

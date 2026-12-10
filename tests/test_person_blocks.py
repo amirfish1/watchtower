@@ -1,5 +1,7 @@
 """WT-89: write barriers and fenced migrations on both storage backends."""
 
+import json
+
 import pytest
 
 from tests.test_owner_view import env  # noqa: F401
@@ -11,6 +13,41 @@ def _ticket(q, name):
     it = q.enqueue(project=name, note="Finish original acceptance", source="test")
     q.claim_by_ref(it['ref'], 'w1')
     return it['ref']
+
+
+def test_closing_a_block_clears_it_and_refuses_new_questions(env, capsys):
+    q, cli, _, _, name = env
+    ref = _ticket(q, name)
+    question = 'Approve the original draft?'
+    q.block(ref, 'w1', question=question, wait_on='owner')
+    q.close(ref, 'w1', resolution='Finished')
+    before = q.get(ref)
+    assert before['status'] == 'closed'
+    assert not before['needs_input']
+    assert not before.get('wait') and not before.get('block_question')
+    assert any(e.get('question') == question for e in before['history'])
+
+    capsys.readouterr()
+    assert cli.main(['block', ref, '--force', '--worker', 'w1', '--wait-on', 'owner',
+                     '--question', 'Approve the new draft?']) == 1
+    assert 'file a follow-up' in capsys.readouterr().err
+    assert q.get(ref)['history'] == before['history']
+    assert not q.get(ref)['needs_input']
+
+
+def test_blocked_cli_shows_legacy_closed_rows_only_with_all(env, capsys):
+    q, cli, _, _, name = env
+    active = _ticket(q, name)
+    stale = q.enqueue(project=name, note='Earlier work', source='test')['ref']
+    q.block(active, 'w1', question='Approve the draft?', wait_on='owner')
+    q.close(stale, resolution='Earlier work finished')
+    q.update(stale, needs_input=True, block_question='A legacy question?')
+
+    capsys.readouterr()
+    assert cli.main(['blocked', '-q', name, '--json']) == 0
+    assert [it['ref'] for it in json.loads(capsys.readouterr().out)] == [active]
+    assert cli.main(['blocked', '-q', name, '--json', '--all']) == 0
+    assert {it['ref'] for it in json.loads(capsys.readouterr().out)} == {active, stale}
 
 
 @pytest.mark.parametrize('on', ['worker', 'dependency'])
