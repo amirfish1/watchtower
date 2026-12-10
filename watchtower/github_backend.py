@@ -1065,9 +1065,9 @@ def _gh_hosts_file() -> Path:
 # 2026-11-05). The same operations over REST (`gh api repos/...`) spend the
 # separate core budget, so `_run_raw` translates these commands to REST below
 # the layer tests stub. `issue list` stays on gh (cached and shared).
-# A read can use the separate GraphQL budget on confirmed primary REST
-# exhaustion. A write transaction can select GraphQL when REST refuses
-# lock acquisition, before any issue mutation has been attempted.
+# Reads and the single-request filing writes can use the separate GraphQL
+# budget on confirmed primary REST exhaustion. A multi-request write
+# transaction can select GraphQL before starting, if REST refuses its lock.
 # Set WATCHTOWER_GH_ISSUE_TRANSPORT=graphql to go back to plain `gh issue`.
 
 # `@me` is gh shorthand; REST needs the login (looked up once per process).
@@ -2433,13 +2433,24 @@ class GitHubIssuesBackend:
             parsed = _parse_issue_argv(list(args))
             if parsed is not None:
                 proc = self._run_rest_issue(parsed, body)
-                if not (
-                    parsed["verb"] == "view"
-                    and parsed["json"]
-                    and _rest_primary_limit(proc)
+                if not _rest_primary_limit(proc):
+                    return proc
+                if parsed["verb"] == "view" and parsed["json"]:
+                    rest_limit = proc
+                elif not (
+                    parsed["verb"] == "create"
+                    or (
+                        parsed["verb"] == "edit"
+                        and parsed["title"] is not None
+                        and body is None
+                        and not (parsed["add_labels"] or parsed["remove_labels"]
+                                 or parsed["add_assignees"])
+                    )
                 ):
                     return proc
-                rest_limit = proc
+                # A primary-limit refusal proves these single requests were
+                # rejected. Preserve the alternate write's own error if it
+                # fails, since its outcome can be uncertain.
         argv = list(args)
         extra: Dict[str, Any] = {}
         if body is not None:
@@ -3440,14 +3451,19 @@ class GitHubIssuesBackend:
         match = _ISSUE_URL_RE.search(out.strip())
         if not match:
             raise GitHubBackendError("gh issue create did not print an issue URL")
-        named = display_ref({"ref": f"{self.queue}-{match.group(1)}", "slug": meta["slug"]})
-        self._run(["issue", "edit", match.group(1), *self._repo_args(),
-                   "--title", _Text(_clip(f"{named} {issue_title}", 256))])
-        return self.get(f"{self.queue}-{match.group(1)}") or {
+        ref = f"{self.queue}-{match.group(1)}"
+        named = display_ref({"ref": ref, "slug": meta["slug"]})
+        try:
+            self._run(["issue", "edit", match.group(1), *self._repo_args(),
+                       "--title", _Text(_clip(f"{named} {issue_title}", 256))])
+            item = self.get(ref)
+        except GitHubBackendError as exc:
+            raise GitHubBackendError(f"Created {named}, but could not finish filing: {exc}") from exc
+        return item or {
             "number": int(match.group(1)),
             "project": self.queue,
             "seq": int(match.group(1)),
-            "ref": f"{self.queue}-{match.group(1)}",
+            "ref": ref,
             "status": "open",
             "note": note,
             "text": text,

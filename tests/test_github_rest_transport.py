@@ -25,6 +25,20 @@ data = json.loads(state.read_text())
 args = sys.argv[1:]
 data["commands"].append(args)
 def save(): state.write_text(json.dumps(data))
+if os.environ.get("FAKE_GH_GRAPHQL_FILE"):
+    if args[:2] == ["issue", "create"]:
+        i = {
+            "number": 1, "title": args[args.index("--title") + 1],
+            "body": sys.stdin.read(), "state": "OPEN",
+            "url": "https://github.com/o/r/issues/1",
+            "labels": [{"name": args[args.index("--label") + 1]}],
+        }
+        data["issues"].append(i); save(); print(i["url"]); sys.exit(0)
+    if args[:2] == ["issue", "edit"]:
+        data["issues"][0]["title"] = args[args.index("--title") + 1]
+        save(); sys.exit(0)
+    if args[:2] == ["issue", "view"]:
+        save(); print(json.dumps(data["issues"][0])); sys.exit(0)
 if args[:2] == ["issue", "view"] and os.environ.get("FAKE_GH_GRAPHQL_VIEW"):
     save(); print(json.dumps({"number": int(args[2]), "state": "CLOSED", "comments": [{"body": "reply"}]}))
     sys.exit(0)
@@ -34,6 +48,8 @@ method = args[args.index("-X") + 1] if "-X" in args else "GET"
 path = [a for a in args[1:] if a.startswith("repos/") or a == "user"][0]
 payload = json.loads(sys.stdin.read() or "{}") if "--input" in args else {}
 if limit := os.environ.get("FAKE_GH_RATELIMIT"):
+    if limit == "server":
+        save(); print("gh: Server Error (HTTP 502)", file=sys.stderr); sys.exit(1)
     error = "You have exceeded a secondary rate limit." if limit == "secondary" else "API rate limit exceeded for user ID 1."
     if limit == "verbose":
         error += (
@@ -191,6 +207,38 @@ def test_rest_view_skips_known_empty_comments(rest_gh):
     assert result == {"number": 1, "comments": []}
     commands = _state(state)["commands"]
     assert not any("--paginate" in command for command in commands)
+
+
+def test_enqueue_uses_graphql_after_rest_refuses_filing(rest_gh, monkeypatch):
+    _, state = rest_gh
+    backend = github_backend.GitHubIssuesBackend("BYMOPS", repo="o/r", partition_by_label=True)
+    recorded = []
+    monkeypatch.setattr(github_backend, "_record_gh_rate_limited", recorded.append)
+    monkeypatch.setenv("FAKE_GH_RATELIMIT", "verbose")
+    monkeypatch.setenv("FAKE_GH_GRAPHQL_FILE", "1")
+
+    item = backend.enqueue(title="Add tenant receipts", note="One receipt per run")
+
+    assert item["ref"] == "BYMOPS-1"
+    assert item["note"] == "One receipt per run"
+    [issue] = _state(state)["issues"]
+    assert issue["title"].startswith("BYMOPS-1:")
+    assert issue["labels"] == [{"name": "watchtower:BYMOPS"}]
+    assert not recorded
+
+
+@pytest.mark.parametrize("error", ["secondary", "server"])
+def test_enqueue_does_not_replay_uncertain_or_secondary_failures(rest_gh, monkeypatch, error):
+    _, state = rest_gh
+    backend = github_backend.GitHubIssuesBackend("BYMOPS", repo="o/r", partition_by_label=True)
+    monkeypatch.setattr(github_backend, "_record_gh_rate_limited", lambda _: None)
+    monkeypatch.setenv("FAKE_GH_RATELIMIT", error)
+    monkeypatch.setenv("FAKE_GH_GRAPHQL_FILE", "1")
+
+    with pytest.raises(github_backend.GitHubBackendError):
+        backend.enqueue(title="Add tenant receipts", note="One receipt per run")
+
+    assert _state(state)["issues"] == []
 
 
 def test_unknown_flags_and_list_stay_on_gh(rest_gh):
