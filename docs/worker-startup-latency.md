@@ -370,3 +370,35 @@ receipt are under `~/.watchtower/evidence/WT-105/`. This benchmark measures
 staffing work and does not reproduce the entire historical delay. The natural
 monitor keeps the 30s threshold and measures from the new daemon revision's
 adoption. The original watch retains its historical result.
+
+## WT-143: a one-shot filing service killed its worker on exit
+
+CCC-850 enqueued and launched its first worker at 17:00:03 UTC on December
+11. Codex opened a thread at 17:00:04 and began the required skill read.
+The filing unit `ccc-growth-recheck-week1.service` finished at 17:00:10.
+The same second, the first worker's turn was interrupted before it claimed
+anything. The replacement claimed CCC-850 at 17:00:52, 49 seconds after
+enqueue. The startup monitor correctly retains the missing first claim.
+
+`wt add` can start a worker synchronously when no warm worker is available.
+The worker gets a new process session but inherits the filer's systemd
+cgroup. A `Type=oneshot` service with `KillMode=control-group` terminates
+that cgroup on completion, including any worker still starting. A transient
+scope stays active while the worker runs. The two CCC growth drop-ins under
+`contrib/systemd/` run the existing filer in such a scope in `agents.slice`.
+
+A paired replay used the same systemd manager, an isolated WatchTower
+store, and a synthetic worker that claims eight seconds after launch. With
+the original unit, the worker was terminated after the six-second launch
+observation and the startup monitor recorded a missing claim. With the
+scope, the worker survived filer exit and persisted its claim at eight
+seconds. The 30-second check passed. No model or production ticket was
+needed for the replay. The registered watch covers future real startups.
+
+On Hermes, install each drop-in in the corresponding directory under
+`~/.config/systemd/user/`, then run `systemctl --user daemon-reload` and
+inspect the effective `ExecStart` with `systemctl --user show -p ExecStart`.
+Keep the timers and the existing `ccc-growth-recheck` script in place.
+For other one-shot filers that need immediate dispatch, use the same scope
+pattern. Batch filers can use `wt add --no-dispatch` when next-tick pickup
+meets their needs.
