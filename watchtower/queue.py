@@ -85,6 +85,7 @@ from .dependencies import local_snapshot as _dependency_snapshot
 from .dependencies import replacement as _replacement, supersession_ref as _supersession_ref
 
 import copy
+import hashlib
 import json
 import os
 import re as _re
@@ -8212,6 +8213,29 @@ def reopen(ident: Any, reason: str = "", session_id: str = "",
                          by_kind=by_kind, group_force=force)
 
 
+def client_close_revision(item: Dict[str, Any]) -> str:
+    """Identify one closure, including legacy tickets and same-second recloses."""
+    closed_at = item.get("closed_at")
+    if item.get("status") != "closed" or not closed_at or not item.get("client_id"):
+        return ""
+    history = item.get("history") or []
+    last_close = next((i for i in range(len(history) - 1, -1, -1)
+                       if isinstance(history[i], dict)
+                       and history[i].get("event") in ("close", "accept")), -1)
+    identity = [item.get("ref"), item.get("number"), item["client_id"], closed_at, last_close]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def reopen_client(ref: str, text: str, worker: str, *, client_id: str,
+                  close_revision: str) -> Optional[Dict[str, Any]]:
+    """Consume an observed local client closure and preserve the incoming reply."""
+    if not all(value.strip() for value in (text, worker, client_id, close_revision)):
+        raise ValueError("reply, worker, client ID and closure revision are required")
+    return reopen_and_claim(canonical_ref(ref), "", reason="client re-engaged",
+                            sent_back_reason=text, sent_back_by=worker,
+                            client_close=(client_id, close_revision))
+
+
 def reopen_and_claim(
     ident: Any,
     session_id: str,
@@ -8221,6 +8245,8 @@ def reopen_and_claim(
     sent_back_reason: str = "",
     sent_back_by: str = "",
     claim_proc: Optional[Dict[str, Any]] = None,
+    *,
+    client_close: Optional[Tuple[str, str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """``sent_back_reason`` / ``sent_back_by`` (WT-34): mark the re-bound claim
     as sent back (see ``_sent_back_held_unlocked``), file store only.
@@ -8248,11 +8274,20 @@ def reopen_and_claim(
     doesn't exist. GitHub-backed projects have no equivalent atomic
     transition available server-side, so they fall back to the sequential
     reopen + claim (same residual race ``reopen`` already had there; this
-    function only closes the window for the local file-backed store)."""
+    function only closes the window for the local file-backed store).
+
+    With ``client_close``, only consume the matching local closure. Resolve the
+    session in the lock and retain the reply for a fresh claim if it is absent.
+    """
     from . import config
+    if client_close is not None:
+        from . import conditional_answers
+        conditional_answers.require_local(ident)
     config.require_work_queue(_project_from_ident(ident))
     backend = _github_backend_for_project(_project_from_ident(ident))
     if backend is not None:
+        if client_close is not None:
+            raise ValueError("client reopening requires the local queue store")
         current = get(ident)
         if current is None:
             return None
@@ -8263,11 +8298,23 @@ def reopen_and_claim(
 
     real_sid = _coerce_session_uuid(session_uuid) or _coerce_session_uuid(session_id)
     dependencies = _dependency_snapshot(ident=ident)
-    with _FileLock(_lock_path()):
-        data = _load_unlocked()
+    with _FileLock(_lock_path()) as reopen_lock:
+        if client_close is not None and reopen_lock._fh is None:
+            raise ValueError("source write lock unavailable")
+        data = _load_unlocked(strict=client_close is not None)
         for it in data["items"]:
             if not _matches(it, ident):
                 continue
+            if client_close is not None:
+                client_id, revision = client_close
+                if (not revision or it.get("client_id") != client_id or it.get("needs_input")
+                        or client_close_revision(it) != revision):
+                    return None
+                if it.get("duplicate_of"):
+                    raise ValueError("detach the duplicate before reopening")
+                real_sid = _coerce_session_uuid(it.get("claimed_session_id"))
+                session_id = str(it.get("claimed_by") or real_sid) if real_sid else ""
+                claim_proc = _inheritable_proc(it, real_sid) if real_sid else None
             config.require_work_queue(it.get("project", ""))
             sup = it.get("supervision") or {}
             if supervision_owns(it) and sup.get("session", {}).get("session_id") not in (str(session_id), str(real_sid or "")):
@@ -8306,11 +8353,28 @@ def reopen_and_claim(
             it["block_commit"] = ""
             it["blocked_at"] = None
             it["closed_at"] = None
+            if client_close is not None:
+                reply = _clip(sent_back_reason, 24000)
+                reopen_actor = _by("human", sent_back_by)
+            else:
+                reply = ""
+                reopen_actor = _by("worker" if session_id else "human",
+                                   str(session_id or ""), str(real_sid or ""))
             _append_history(
-                it, "reopen",
-                by=_by("worker" if session_id else "human", str(session_id or ""), str(real_sid or "")),
-                at=now, reason=_clip(reason, 4000),
+                it, "reopen", by=reopen_actor, at=now, reason=_clip(reason, 4000), text=reply,
             )
+            if client_close is not None and not real_sid:
+                it.update(status="open", claimed_by=None, claimed_machine=None,
+                          claimed_at=None, claimed_session_id=None, updated_at=now)
+                _drop_claim_proc_unlocked(it)
+                it.pop("resume", None)
+                _clear_sent_back_unlocked(it)
+                original = it.get("text") or it.get("note") or ""
+                it["text"] = f"{original}\n\nClient follow-up after closure:\n{reply}"
+                _save_unlocked(data)
+                _log("REOPEN", f"{it['ref']} — client re-engaged; available for a fresh claim",
+                     queue=it["project"])
+                return it
             # Claim half: same fields claim_by_ref sets.
             it["status"] = "in_progress"
             it["claimed_by"] = str(session_id)
@@ -8337,6 +8401,8 @@ def reopen_and_claim(
                     "hist_from": len(it["history"]),
                     "handed_back_at": None, "progress_at": None,
                 }
+                if client_close is not None:
+                    it["sent_back"]["client_close_revision"] = revision
             _save_unlocked(data)
             _log(
                 "CLAIM",
@@ -8344,10 +8410,11 @@ def reopen_and_claim(
                 f"{it.get('title') or it.get('note', '')[:60]}",
                 queue=it.get("project", ""),
             )
-            _notify_ticket_event(
-                it, "claimed",
-                actor=(it.get("claimed_by"), it.get("claimed_session_id")),
-            )
+            if client_close is None:
+                _notify_ticket_event(
+                    it, "claimed",
+                    actor=(it.get("claimed_by"), it.get("claimed_session_id")),
+                )
             return it
     return None
 

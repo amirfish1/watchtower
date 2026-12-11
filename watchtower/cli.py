@@ -845,8 +845,12 @@ def cmd_find(args: argparse.Namespace) -> int:
     )
     checks = q.checks_block(item)
     if args.json:
+        from . import config
         item_with_timeline = dict(item_with_timeline, effective_gates=q.effective_gates(item),
                                   subscribed_targets=q.ticket_subscribers(item))
+        revision = q.client_close_revision(item)
+        if revision and config.backend(str(item.get("project") or "")) == "file":
+            item_with_timeline["close_revision"] = revision
         if checks:
             item_with_timeline = dict(item_with_timeline, checks_after_close=checks)
         print(json.dumps(item_with_timeline, indent=2))
@@ -3247,14 +3251,7 @@ def cmd_reopen(args: argparse.Namespace) -> int:
         if not claimed:
             print(f"(no item {_display_ref(args.ref)})", file=sys.stderr)
             return 1
-        prompt = (
-            f"The client re-engaged ticket {_display_ref(args.ref)} after it was closed: "
-            f"{args.resume}. This continues the same topic you already "
-            f"worked -- pick it back up with that context."
-        )
-        return _deliver_to_blocked_session(
-            claimed, args.resume, prompt, args.engine, args.worker,
-        )
+        return _deliver_reopened_client_reply(claimed, args.resume, args.engine, args.worker)
     try:
         item = q.reopen(args.ref, reason=args.reason, session_id=args.worker,
                         force=args.force)
@@ -3269,6 +3266,37 @@ def cmd_reopen(args: argparse.Namespace) -> int:
         return 0
     print(f"REOPENED: {_display_ref(item)}" + (f" — {args.reason}" if args.reason else ""))
     return 0
+
+
+def cmd_reopen_client(args: argparse.Namespace) -> int:
+    """Apply an incoming reply only to the exact local closure observed by EVE."""
+    try:
+        item = q.reopen_client(args.ref, args.text, args.worker, client_id=args.client_id,
+                               close_revision=args.close_revision)
+        if item is None:
+            return 3
+        if item["status"] == "open":
+            print("Client reply saved on the reopened ticket for a fresh claim.")
+            return 0
+        current = q.get(item["ref"])
+    except (OSError, ValueError, q.sqlite3.Error):
+        print("Could not reopen the client ticket in the local WatchTower store.", file=sys.stderr)
+        return 2
+    if (not current or current.get("status") != "in_progress" or current.get("needs_input")
+            or current.get("client_id") != args.client_id
+            or (current.get("sent_back") or {}).get("client_close_revision") != args.close_revision):
+        print("Client reply saved in ticket history. The ticket moved on before resumption.")
+        return 0
+    return _deliver_reopened_client_reply(current, args.text, None, args.worker)
+
+
+def _deliver_reopened_client_reply(item: dict, text: str, engine: Optional[str], worker: str) -> int:
+    prompt = (
+        f"The client re-engaged ticket {_display_ref(item['ref'])} after it was closed: "
+        f"{text}. This continues the same topic you already "
+        f"worked -- pick it back up with that context."
+    )
+    return _deliver_to_blocked_session(item, text, prompt, engine, worker)
 
 
 class _AccumulateAttest(argparse.Action):
@@ -3832,8 +3860,11 @@ def _deliver_to_blocked_session(item: dict, answer_text: str, prompt: str,
     # which registers the resume child under the worker id so the orphan sweep
     # cannot reopen the ticket while the answer is applied. A delivery whose
     # nonce never lands marks the resume evidence failed (WT-30 then acts).
+    dedupe_key = f"resume:{item.get('ref')}:{sid}"
+    if revision := (item.get("sent_back") or {}).get("client_close_revision"):
+        dedupe_key += f":{revision}"
     sent = liveness.deliver(
-        str(target), prompt, purpose="resume", dedupe_key=f"resume:{item.get('ref')}:{sid}",
+        str(target), prompt, purpose="resume", dedupe_key=dedupe_key,
         ref=str(item.get("ref") or "") if bound else "",
         queue=str(item.get("project") or ""), worker_id=str(item.get("claimed_by") or ""),
         session_id=str(sid), engine=delivery_engine, transports=("message", "headless"),
@@ -7626,17 +7657,17 @@ class _WtArgumentParser(argparse.ArgumentParser):
 
     _MAX_ERROR_LEN = 200
     comment_parser: argparse.ArgumentParser | None = None
-    answer_client_parser: argparse.ArgumentParser | None = None
-    redact_errors = False
+    client_reply_parsers: dict[str, argparse.ArgumentParser] | None = None
+    redacted_error = ""
 
     def parse_args(self, args=None, namespace=None):
         argv = sys.argv[1:] if args is None else list(args)
-        if self.answer_client_parser is not None and argv[:1] == ["answer-client"]:
+        if self.client_reply_parsers and argv and argv[0] in self.client_reply_parsers:
             # The gateway sends REF TEXT --worker ...; treat TEXT as opaque
             # even if it looks like an option. Also accept standard `--` syntax.
             if argv[3:4] == ["--worker"] and argv[2].startswith("-") and not argv[1].startswith("-"):
                 argv = [argv[0], *argv[3:], "--", argv[1], argv[2]]
-            return self.answer_client_parser.parse_args(argv[1:], namespace)
+            return self.client_reply_parsers[argv[0]].parse_args(argv[1:], namespace)
         parser = self.comment_parser
         if parser is None or argv[:1] != ["comment"]:
             return super().parse_args(argv, namespace)
@@ -7649,8 +7680,8 @@ class _WtArgumentParser(argparse.ArgumentParser):
         return parsed
 
     def error(self, message: str):  # type: ignore[override]
-        if self.redact_errors:
-            message = "invalid client answer arguments"
+        if self.redacted_error:
+            message = self.redacted_error
         if len(message) > self._MAX_ERROR_LEN:
             elided = len(message) - self._MAX_ERROR_LEN
             message = (
@@ -8370,6 +8401,22 @@ def build_parser() -> argparse.ArgumentParser:
     _add_redundant_queue_flag(s)
     s.set_defaults(func=cmd_reopen)
 
+    s = sub.add_parser(
+        "reopen-client", help="reopen an observed local client closure once",
+        epilog="Exit 0 means the reply was recorded. Without a saved session, "
+               "the reopened ticket carries the reply for a fresh claim. Exit 3 means the "
+               "observed closure is stale or absent and no change was made. Exit 2 means "
+               "WatchTower could not complete the request.",
+    )
+    p.client_reply_parsers = {"reopen-client": s}
+    s.redacted_error = "invalid client reopen arguments"
+    s.add_argument("ref")
+    s.add_argument("text", help="client reply")
+    s.add_argument("--worker", required=True)
+    s.add_argument("--client-id", required=True)
+    s.add_argument("--close-revision", required=True, help="observed close_revision from wt find --json")
+    s.set_defaults(func=cmd_reopen_client, command="reopen-client")
+
     s = sub.add_parser("landing-check", help=COMMAND_HELP["landing-check"])
     s.add_argument("base", help="fresh release ref, e.g. origin/next (fetch first)")
     s.add_argument("head", help="branch or commit whose landing you want to check")
@@ -8613,8 +8660,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_answer_conditional)
 
     s = sub.add_parser("answer-client", help="atomically answer an observed local client wait")
-    p.answer_client_parser = s
-    s.redact_errors = True
+    p.client_reply_parsers["answer-client"] = s
+    s.redacted_error = "invalid client answer arguments"
     s.add_argument("ref")
     s.add_argument("text", help="client reply")
     s.add_argument("--worker", required=True)
