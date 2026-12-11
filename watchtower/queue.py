@@ -9849,6 +9849,27 @@ def _wait_gen_matches(it: Dict[str, Any], block_at: str) -> bool:
                 and str(it.get("blocked_at") or "") == str(block_at or ""))
 
 
+def _client_wait_matches(it: Dict[str, Any], client_id: str, blocked_at: str,
+                         revision: str) -> bool:
+    if (it.get("status") not in ("open", "in_progress", "in_review", PARKED_STATUS)
+            or not it.get("needs_input") or it.get("client_id") != client_id
+            or it.get("blocked_at") != blocked_at):
+        return False
+    wait = current_wait(it)
+    if wait is None:
+        return revision == "" and it.get("block_kind") == "awaiting-client"
+    return bool(revision and wait["on"] == "external" and wait.get("revision") == revision)
+
+
+def answer_client(ref: str, text: str, session_id: str, *, client_id: str,
+                  blocked_at: str, wait_revision: str) -> Optional[Dict[str, Any]]:
+    """Record and queue a client's answer only for the observed local wait."""
+    if not all(value.strip() for value in (session_id, client_id, blocked_at)):
+        raise ValueError("worker, client ID and block timestamp are required")
+    return _answer_impl(ref, text, session_id, by_kind="human", delivery={},
+                        expect_client_wait=(client_id, blocked_at, wait_revision))
+
+
 def answer(ident: Any, text: str, session_id: str = "", **kwargs) -> Optional[Dict[str, Any]]:
     # Answer acceptance uses only the source transaction. Takeover intents are
     # replaced atomically there; never wait behind its transport dispatch lock.
@@ -9861,7 +9882,8 @@ def answer(ident: Any, text: str, session_id: str = "", **kwargs) -> Optional[Di
 def _answer_impl(ident: Any, text: str, session_id: str = "", *, by_kind: str = "human",
            expect_wait_block_at: Optional[str] = None,
            answer_contract: Optional[dict] = None,
-           delivery: Optional[dict] = None) -> Optional[Dict[str, Any]]:
+           delivery: Optional[dict] = None,
+           expect_client_wait: Optional[Tuple[str, str, str]] = None) -> Optional[Dict[str, Any]]:
     """Record a human answer on a blocked ticket and clear ``needs_input`` so the
     resumed session can continue. Answers are append-only, preserving a
     back-and-forth. A ticket with a resumable worker stays ``in_progress``;
@@ -9871,17 +9893,20 @@ def _answer_impl(ident: Any, text: str, session_id: str = "", *, by_kind: str = 
     ``by_kind`` attributes the answer (``system`` for the reconciler's
     dependency-closed answer, WT-37). ``expect_wait_block_at`` makes it a
     compare-and-swap: answer only while the ticket is still blocked on that
-    dependency-wait generation, else return None without writing."""
-    if answer_contract is not None:
+    dependency-wait generation, else return None without writing. Client
+    replies compare the observed client ID, block timestamp and wait revision."""
+    local_only = answer_contract is not None or expect_client_wait is not None
+    if local_only:
         from . import conditional_answers as conditional
         conditional.require_local(ident)
+    if answer_contract is not None:
         answer_contract = conditional.payload(answer_contract)
         if (answer_contract["text"] != text or answer_contract["session_id"] != session_id
                 or answer_contract["by_kind"] != by_kind or expect_wait_block_at is not None):
             raise ValueError("answer arguments differ from conditional payload")
     backend = _github_backend_for_project(_project_from_ident(ident))
     if backend is not None:
-        if answer_contract is not None:
+        if local_only:
             raise conditional.Unsupported("backend changed; conditional answer refused")
         if expect_wait_block_at is not None:
             cur = backend.get(ident)
@@ -9904,11 +9929,11 @@ def _answer_impl(ident: Any, text: str, session_id: str = "", *, by_kind: str = 
             )
         return item
     with _FileLock(_lock_path()) as answer_lock:
-        if answer_contract is not None and answer_lock._fh is None:
+        if local_only and answer_lock._fh is None:
             raise conditional.Unsupported("source write lock unavailable")
         if answer_contract is not None:
             conditional.check_store_unlocked(_resolve_store_path(), answer_contract["expected_store_id"])
-        data = _load_unlocked(strict=answer_contract is not None)
+        data = _load_unlocked(strict=local_only)
         for it in data["items"]:
             if _matches(it, ident):
                 if answer_contract is not None:
@@ -9917,6 +9942,11 @@ def _answer_impl(ident: Any, text: str, session_id: str = "", *, by_kind: str = 
                 if expect_wait_block_at is not None and not _wait_gen_matches(
                         it, expect_wait_block_at):
                     return None
+                if expect_client_wait is not None and not _client_wait_matches(it, *expect_client_wait):
+                    return None
+                log_detail = str(it.get("ref", "?"))
+                if expect_client_wait is None:
+                    log_detail += f" — {_clip(text, 240)}"
                 now = _now_iso()
                 integ = group_integration(it) if group_role(it) == "parent" else {}
                 if integ.get("state") == "capped" and not integ.get("blocked"):
@@ -9928,8 +9958,7 @@ def _answer_impl(ident: Any, text: str, session_id: str = "", *, by_kind: str = 
                     _group_fix_unlocked(data, it, text)
                     _validate_group_unlocked(data["items"], it)
                     _save_unlocked(data)
-                    _log("ANSWER", f"{it.get('ref', '?')} — {_clip(text, 240)}",
-                         queue=it.get("project", ""))
+                    _log("ANSWER", log_detail, queue=it.get("project", ""))
                     return it
                 it["needs_input"] = False
                 it["answered_at"] = now
@@ -9948,8 +9977,7 @@ def _answer_impl(ident: Any, text: str, session_id: str = "", *, by_kind: str = 
                     _integration(it)["blocked"] = ""
                     _clear_block(it)
                     _save_unlocked(data)
-                    _log("ANSWER", f"{it.get('ref', '?')} — {_clip(text, 240)}",
-                         queue=it.get("project", ""))
+                    _log("ANSWER", log_detail, queue=it.get("project", ""))
                     _group_wake([str(it.get("ref"))], "integration")
                     return it
                 if supervision_owns(it):
@@ -9988,11 +10016,7 @@ def _answer_impl(ident: Any, text: str, session_id: str = "", *, by_kind: str = 
                     from . import answer_dispatch
                     answer_dispatch.record(it, text, session_id, by_kind, delivery)
                 _save_unlocked(data)
-                _log(
-                    "ANSWER",
-                    f"{it.get('ref', '?')} — {_clip(text, 240)}",
-                    queue=it.get("project", ""),
-                )
+                _log("ANSWER", log_detail, queue=it.get("project", ""))
                 if stage_retry:
                     try:
                         from . import stages as _stages

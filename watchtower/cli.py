@@ -4034,6 +4034,19 @@ def cmd_answer(args: argparse.Namespace) -> int:
     return _answer_and_deliver(args, by_kind=_answer_by_kind(args))[0]
 
 
+def cmd_answer_client(args: argparse.Namespace) -> int:
+    try:
+        item = q.answer_client(args.ref, args.text, args.worker, client_id=args.client_id,
+                               blocked_at=args.blocked_at, wait_revision=args.wait_revision)
+    except (OSError, ValueError, q.sqlite3.Error):
+        print("Could not record a client answer in the local WatchTower store.", file=sys.stderr)
+        return 2
+    if item is None:
+        return 3
+    print("Client answer recorded for daemon delivery.")
+    return 0
+
+
 def _answer_by_kind(args: argparse.Namespace) -> str:
     """WT-46: the ``by.kind`` a `wt answer` is recorded under.
 
@@ -7613,9 +7626,17 @@ class _WtArgumentParser(argparse.ArgumentParser):
 
     _MAX_ERROR_LEN = 200
     comment_parser: argparse.ArgumentParser | None = None
+    answer_client_parser: argparse.ArgumentParser | None = None
+    redact_errors = False
 
     def parse_args(self, args=None, namespace=None):
         argv = sys.argv[1:] if args is None else list(args)
+        if self.answer_client_parser is not None and argv[:1] == ["answer-client"]:
+            # The gateway sends REF TEXT --worker ...; treat TEXT as opaque
+            # even if it looks like an option. Also accept standard `--` syntax.
+            if argv[3:4] == ["--worker"] and argv[2].startswith("-") and not argv[1].startswith("-"):
+                argv = [argv[0], *argv[3:], "--", argv[1], argv[2]]
+            return self.answer_client_parser.parse_args(argv[1:], namespace)
         parser = self.comment_parser
         if parser is None or argv[:1] != ["comment"]:
             return super().parse_args(argv, namespace)
@@ -7628,6 +7649,8 @@ class _WtArgumentParser(argparse.ArgumentParser):
         return parsed
 
     def error(self, message: str):  # type: ignore[override]
+        if self.redact_errors:
+            message = "invalid client answer arguments"
         if len(message) > self._MAX_ERROR_LEN:
             elided = len(message) - self._MAX_ERROR_LEN
             message = (
@@ -8588,6 +8611,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("ref")
     s.add_argument("--request-json", required=True)
     s.set_defaults(func=cmd_answer_conditional)
+
+    s = sub.add_parser("answer-client", help="atomically answer an observed local client wait")
+    p.answer_client_parser = s
+    s.redact_errors = True
+    s.add_argument("ref")
+    s.add_argument("text", help="client reply")
+    s.add_argument("--worker", required=True)
+    s.add_argument("--client-id", required=True)
+    s.add_argument("--blocked-at", required=True)
+    s.add_argument("--wait-revision", required=True, help="empty only for a legacy client block")
+    s.set_defaults(func=cmd_answer_client, command="answer-client")
 
     s = sub.add_parser("close-conditional", help="atomically close an observed owner question with no more work")
     s.add_argument("ref")
