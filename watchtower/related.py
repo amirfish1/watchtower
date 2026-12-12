@@ -485,8 +485,9 @@ def links(item):
     return list(active.values())
 
 
-def confirm(item, other, kind, evidence, worker, *, replace_kind=""):
-    from . import config, queue as q
+def _confirmation_record(item, other, kind, evidence, worker, replace_kind=""):
+    from . import config
+
     if kind not in KINDS or kind == "unrelated" or not evidence.strip():
         raise ValueError("confirmation needs a related kind and specific verification evidence")
     same_github_issue = (other.get("github_repo") and other.get("url")
@@ -495,6 +496,20 @@ def confirm(item, other, kind, evidence, worker, *, replace_kind=""):
     if item["ref"] == other["ref"] or same_github_issue:
         raise ValueError("a ticket cannot link to itself")
     ref = other["ref"]
+    repeat = kind == "earlier-attempt" and other.get("status") == "closed"
+    warning = f"fix in {ref} did not hold; read it first and treat this as deep" if repeat else ""
+    value = dict(ref=ref, kind=kind, evidence=evidence, worker=worker,
+                 warning=warning, related_created_at=other.get("created_at"))
+    if replace_kind:
+        value["replaces_kind"] = replace_kind
+    return value
+
+
+def confirm(item, other, kind, evidence, worker, *, replace_kind=""):
+    from . import queue as q
+
+    value = _confirmation_record(item, other, kind, evidence, worker, replace_kind)
+    ref = value["ref"]
     current = {link["kind"]: link for link in links(item) if link["ref"] == ref}
     if not replace_kind and kind in current:
         return "Link already recorded"
@@ -505,20 +520,36 @@ def confirm(item, other, kind, evidence, worker, *, replace_kind=""):
             if current.get(kind, {}).get("replaces_kind") == replace_kind:
                 return "Link already recorded"
             raise ValueError(f"No {replace_kind} link to {ref} to replace")
-    repeat = kind == "earlier-attempt" and other.get("status") == "closed"
-    warning = f"fix in {ref} did not hold; read it first and treat this as deep" if repeat else ""
-    if repeat:
+    warning = value["warning"]
+    if warning:
         q.update(item["ref"], depth="deep")
-    value = dict(ref=ref, kind=kind, evidence=evidence, worker=worker,
-                 warning=warning, related_created_at=other.get("created_at"))
-    if replace_kind:
-        value["replaces_kind"] = replace_kind
     saved = q.comment(item["ref"], LINK_MARKER + json.dumps(value), by="worker", session_id=worker)
     if not saved:
         raise ValueError("ticket disappeared; confirmation was not saved")
     if replace_kind and not warning:
         return f"Replaced {replace_kind} with {kind}: {ref}"
     return warning or f"Confirmed {kind}: {ref}"
+
+
+def confirm_recurrences(item, observations, worker):
+    """Keep each watch origin link while paying the local queue write cost once."""
+    from . import queue as q
+
+    kind = "earlier-attempt"
+    known = {link["ref"] for link in links(item) if link["kind"] == kind}
+    records = []
+    for original, evidence in observations:
+        if original["ref"] in known:
+            continue
+        records.append(_confirmation_record(item, original, kind, evidence, worker))
+        known.add(original["ref"])
+    if not records:
+        return
+    if any(record["warning"] for record in records):
+        q.update(item["ref"], depth="deep")
+    comments = [LINK_MARKER + json.dumps(record) for record in records]
+    if not q.comment_many(item["ref"], comments, by="worker", session_id=worker):
+        raise ValueError("ticket disappeared; confirmation was not saved")
 
 
 def fragile_jobs(items, *, now=None):

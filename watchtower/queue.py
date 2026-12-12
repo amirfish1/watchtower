@@ -10603,10 +10603,20 @@ def gate_nack(
 
 def comment(ident: Any, text: str, by: str = "human", session_id: str = "") -> Optional[Dict[str, Any]]:
     """Append a plain ticket activity comment without changing ticket state."""
+    return comment_many(ident, [text], by=by, session_id=session_id)
+
+
+def comment_many(ident: Any, texts: List[str], by: str = "human",
+                 session_id: str = "") -> Optional[Dict[str, Any]]:
+    """Append separate activity comments in one local store transaction."""
+    if not texts:
+        return None
     backend = _github_backend_for_project(_project_from_ident(ident))
     if backend is not None:
-        item = backend.comment(ident, text, by=by, session_id=session_id)
-        if item:
+        for text in texts:
+            item = backend.comment(ident, text, by=by, session_id=session_id)
+            if not item:
+                return None
             _log(
                 "COMMENT",
                 f"{item.get('ref', ident)} — {_clip(text, 240)}",
@@ -10620,19 +10630,19 @@ def comment(ident: Any, text: str, by: str = "human", session_id: str = "") -> O
             if _matches(it, ident):
                 now = _now_iso()
                 it["updated_at"] = now
-                _append_history(
-                    it,
-                    "comment",
-                    by=_by(actor_kind, str(session_id or "")),
-                    at=now,
-                    text=_clip(text, 24000),
-                )
+                for text in texts:
+                    _append_history(
+                        it,
+                        "comment",
+                        by=_by(actor_kind, str(session_id or "")),
+                        at=now,
+                        text=_clip(text, 24000),
+                    )
                 _save_unlocked(data)
-                _log(
-                    "COMMENT",
-                    f"{it.get('ref', '?')} — {_clip(text, 240)}",
-                    queue=it.get("project", ""),
-                )
+                _log_many([
+                    ("COMMENT", f"{it.get('ref', '?')} — {_clip(text, 240)}", it.get("project", ""))
+                    for text in texts
+                ])
                 return it
     return None
 

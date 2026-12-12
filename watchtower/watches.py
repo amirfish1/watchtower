@@ -756,6 +756,7 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
                 results.append(dict(origin=original["ref"], check=bound["spec"]["name"], **result))
         _save(current)
     if failure:
+        observations = []
         for _, bound, original in group:
             if original["ref"] == failure["ref"]:
                 continue  # An alert can itself be closed with the same watch.
@@ -764,7 +765,9 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
             else:
                 evidence = f"{_WATCH_FAILURE_PREFIX}{bound['spec']['name']} failed: {result['evidence']}"
             if evidence:
-                related.confirm(failure, original, "earlier-attempt", evidence, WATCH_LINK_WORKER)
+                observations.append((original, evidence))
+        if observations:
+            related.confirm_recurrences(failure, observations, WATCH_LINK_WORKER)
 
 
 _runner = None

@@ -231,6 +231,42 @@ def test_shared_watch_rearms_once_when_originals_change(env, tmp_path):
     assert all(q.get(origin)["status"] == "closed" for origin in (ref, second, third))
 
 
+@pytest.mark.parametrize("env", ["file"], indirect=True)
+def test_shared_watch_failure_preserves_links_with_bounded_queue_writes(env, tmp_path, monkeypatch):
+    from watchtower import related
+
+    q, *_ = env
+    check(tmp_path, dict(status="fail", real_data=True, evidence="shared outage"))
+    refs = [close(env, tmp_path) for _ in range(80)]
+    originals = [q.get(ref) for ref in refs]
+    queue_writes = []
+    save = q._save_unlocked
+
+    def count_write(data):
+        queue_writes.append(1)
+        save(data)
+
+    monkeypatch.setattr(q, "_save_unlocked", count_write)
+    results = watches.run("natural-check", items=originals)
+    failures = {result["failure_ref"] for result in results}
+    failure_ref, = failures
+    failure = q.get(failure_ref)
+    links = related.links(failure)
+    assert failure["depth"] == "deep"
+    assert len(links) == len(refs)
+    assert {link["ref"] for link in links} == set(refs)
+    assert all(link["kind"] == "earlier-attempt" and "shared outage" in link["evidence"] for link in links)
+    # Filing, depth promotion, and link persistence must not scale with the
+    # number of tickets sharing one execution group.
+    assert len(queue_writes) <= 3
+
+    watches.run("natural-check", items=originals)
+    replayed = q.get(failure_ref)
+    assert related.links(replayed) == links
+    assert len([event for event in replayed["history"]
+                if event.get("text", "").startswith(related.LINK_MARKER)]) == len(refs)
+
+
 def test_schedule_changes_only_check_cadence_not_original_state(env, tmp_path):
     q, *_ = env
     check(tmp_path)
