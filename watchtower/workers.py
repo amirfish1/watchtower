@@ -627,6 +627,8 @@ DRAIN_GOAL_TEMPLATE = (
     "<ref> --json --worker {worker_id}` and trust its claimed_by_you/"
     "closed_by_you/\"you\" marks; never discard your own uncommitted work "
     "because a record of your own close reads like someone else's. "
+    "If the launcher supplied an initial claim result below, use it as the "
+    "result of the first claim. Otherwise follow the startup steps here. "
     "FIRST, read the queue's learnings file at "
     "~/.watchtower/learnings/{queue}.md if it exists -- it is accumulated wisdom "
     "from prior workers on THIS queue (infra quirks, recurring ticket patterns, "
@@ -6145,6 +6147,7 @@ def drain_goal(
 def build_drain_command(
     queue: str, engine: str, worker_id: str, repo_path: str = "", model: str = "",
     goal: str = "", effort: str = "", antigravity_account_id: str = "",
+    *, preclaim: bool = False,
 ) -> List[str]:
     """Construct the argv for one worker subprocess.
 
@@ -6213,7 +6216,10 @@ def build_drain_command(
         # An unresolvable codex keeps the exec argv so Popen itself fails and
         # the spawn reports "engine executable unavailable", not a wrapper death.
         if config.codex_transport(queue) == "app-server" and _resolve_engine_bin("codex"):
-            return codex_app_worker_command(argv, worker_id, repo_path, goal)
+            command = codex_app_worker_command(argv, worker_id, repo_path, goal)
+            if preclaim and config.codex_sandbox(queue) != "workspace-write":
+                command[-1:-1] = ["--preclaim-queue", queue]
+            return command
         argv.append(goal)
         return argv
     if engine == "kimi":
@@ -9071,6 +9077,7 @@ def spawn_workers(
     worker substituted onto a different engine than the queue's own.
     """
     from . import config
+    from .startup_check import LOCAL_STARTUP_QUEUES
     config.require_work_queue(queue)
     agy_account = antigravity_accounts.worker_account() if engine == "antigravity" else ""
     repo_path = repo_path or os.getcwd()
@@ -9100,6 +9107,8 @@ def spawn_workers(
             argv = build_drain_command(
                 queue, engine, worker_id, repo_path, model, goal=goal, effort=effort,
                 antigravity_account_id=agy_account,
+                preclaim=(engine == "codex" and queue.upper() in LOCAL_STARTUP_QUEUES
+                          and not (kind or extra_instructions) and config.backend(queue) == "file"),
             )
         except CodexSandboxError as e:
             # WT-61: fail closed -- never fall back to danger-full-access.

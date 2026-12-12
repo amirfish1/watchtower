@@ -416,3 +416,31 @@ another ticket. A passing sample aging out, a failed sample aging out, and
 an already-failed launch recording a late claim leave the prior alert in
 place. New alert notes carry the failed launches. The watch registry still
 keeps the full receipt, including passing samples and the 30-second threshold.
+
+## WT-145: the first model response delayed queue assignment
+
+CCC-858 enqueued and launched its first worker at 17:00:25 UTC on December
+12. The worker finished its startup hooks at 17:00:28.784. Its first model
+response arrived 36.8 seconds later. The worker made two skill lookup calls
+and invoked the claim at 17:01:13. Queue selection took 2.014 seconds. The
+durable first claim was 50 seconds after enqueue. The trace cannot split the
+first-response interval into network, scheduling and inference.
+
+Fresh Codex app-server drains on the monitored local queues (WT, CCC and
+DECISIONS-FIX) now run the ordinary initial claim in the launcher. The launcher
+creates a thread and waits for its registered worker record, reads the cold
+start brief, and invokes the claim with that thread ID and the configured
+claim types. The first turn receives the result and works from the existing
+claim. It performs required skill and security reads before working on the
+ticket. A drained or stopped worker still runs the Idle Protocol. Subsequent
+claims, restricted workers, custom and single-ticket runs, and other engines
+use their existing paths.
+
+The paired fixture held the model before its first response and evaluated the
+production check at the reported 50-second point. The old path still had
+no claim and failed. The new path had a session- and process-bound claim in
+about one second and passed. The fixture registers the worker directly, so
+that time excludes the production six-second launch observation. It also
+verifies that a stop signal prevents assignment. The production watch keeps
+the 30-second threshold. Model response time after assignment remains outside
+the claim measurement.

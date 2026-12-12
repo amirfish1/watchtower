@@ -61,6 +61,9 @@ FAKE_CODEX = textwrap.dedent(r'''
                 res = {"thread": {"id": "11111111-2222-7333-8444-555555555555"}}
             elif method == "turn/start":
                 owner["c"] = c; res = {"turn": {"id": "turn-1"}}
+                if os.environ.get("WT_TEST_FIRST_TURN"):
+                    with open(os.environ["WT_TEST_FIRST_TURN"], "w") as out:
+                        json.dump(p["input"], out)
             elif method == "turn/steer":
                 if p.get("expectedTurnId") != "turn-1":
                     c.sendall(frame({"id": m["id"], "error": {"message": "turn mismatch"}})); continue
@@ -149,6 +152,86 @@ def test_second_process_steers_hosted_worker_through_its_own_server(wt_env, fake
     completed = [e for e in events if e.get("method") == "turn/completed"]
     assert completed and completed[0]["params"]["turn"]["steered"] == "STEER-TOKEN-7"
     assert codex_app_worker.find_worker(thread_id) is None
+
+
+@pytest.mark.parametrize("mode", ["legacy", "preclaim", "stop"])
+def test_hosted_drain_gives_first_turn_the_existing_claim_result(
+    wt_env, fake_app_server, monkeypatch, mode
+):
+    from watchtower import codex_app_worker, startup_check
+
+    wt = wt_env
+    home = wt.tmp / "home"
+    brief = home / ".watchtower" / "learnings" / "WT.md"
+    brief.parent.mkdir(parents=True)
+    brief.write_text("Queue handoff\n")
+    monkeypatch.setenv("HOME", str(home))
+    first_turn = wt.tmp / "first-turn.json"
+    monkeypatch.setenv("WT_TEST_FIRST_TURN", str(first_turn))
+    ticket = wt.queue.enqueue(project="WT", title="Fresh fixture", note="Investigate fixture",
+                              repo_path=str(wt.tmp))
+    worker = "wt-00000001"
+    argv = wt.workers.build_drain_command(
+        "WT", "codex", worker, str(wt.tmp), model="gpt-x", preclaim=mode != "legacy",
+    )
+    argv[argv.index("--codex-bin") + 1] = str(fake_app_server)
+    thread_id = "11111111-2222-7333-8444-555555555555"
+    log = wt.tmp / "first-claim.log"
+    wt.queue._log("SPAWN_PLAN", "reconcile_id=fixture cause=initial_staffing "
+                  "eligible_after=0 requested=1 fixture=true", queue="WT")
+    wt.queue._log("SPAWN_START", f"worker_id={worker}", queue="WT")
+    with log.open("wb") as out:
+        proc = subprocess.Popen(argv, cwd=wt.tmp, stdout=out, stderr=subprocess.STDOUT)
+    try:
+        deadline = time.monotonic() + 15
+        if mode != "legacy":
+            while '"type": "thread.started"' not in log.read_text():
+                assert time.monotonic() < deadline and proc.poll() is None, log.read_text()
+                time.sleep(0.05)
+            assert not first_turn.exists()
+            assert wt.queue.get(ticket["ref"])["status"] == "open"
+        if mode == "stop":
+            wt.workers.request_stop(worker)
+        wt.workers.record_worker(proc.pid, "WT", "codex", worker, str(wt.tmp), str(log),
+                                 model="gpt-x")
+        wt.queue._log("SPAWN", f"worker_id={worker} reconcile_id=fixture", queue="WT")
+        wt.queue._log("DISPATCH", f"{ticket['ref']} — spawned worker {worker}", queue="WT")
+        while codex_app_worker.find_worker(thread_id) is None:
+            assert time.monotonic() < deadline and proc.poll() is None, log.read_text()
+            time.sleep(0.05)
+        prompt = json.loads(first_turn.read_text())[0]["text"]
+        saved = wt.queue.get(ticket["ref"])
+        if mode == "legacy":
+            assert "The launcher read the cold-start brief" not in prompt
+            assert saved["status"] == "open"
+        elif mode == "stop":
+            payload = json.loads(prompt.split("\n")[-1])
+            assert saved["status"] == "open"
+            assert payload["initial_claim"] == {"stop": True}
+        else:
+            payload = json.loads(prompt.split("\n")[-1])
+            assert payload["cold_start_brief"] == "Queue handoff\n"
+            assert saved["claimed_by"] == worker and saved["claimed_session_id"] == thread_id
+            assert saved["claim_proc"]["pid"] == proc.pid
+            assert payload["initial_claim"]["ref"] == ticket["ref"]
+            assert payload["initial_claim"]["claimed_by_you"] is True
+            assert len([event for event in saved["history"] if event["event"] == "claim"]) == 1
+        if mode != "stop":
+            # The mock model is still waiting. Evaluate the same monitor as
+            # production would after the 50s reported in CCC-858's receipt.
+            enqueued = startup_check.instant(ticket["created_at"])
+            verdict = startup_check.check(
+                Path(os.environ["WATCHTOWER_ACTIVITY_LOG"]), since=enqueued - 1,
+                now=enqueued + 50, lookup=wt.queue.get,
+            )
+            assert verdict["status"] == ("pass" if mode == "preclaim" else "fail"), verdict
+            assert verdict["real_data"]
+        assert codex_app_worker.steer(thread_id, "done")["ok"]
+        assert proc.wait(10) == 0, log.read_text()
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(15)
 
 
 @pytest.mark.skipif(

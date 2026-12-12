@@ -8,13 +8,15 @@ from pathlib import Path
 import re
 import time
 
+LOCAL_STARTUP_QUEUES = ("WT", "CCC", "DECISIONS-FIX")
+
 
 def instant(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
 
 
 def check(path, *, since, lookup, now=None, threshold=30,
-          queues=("WT", "CCC", "DECISIONS-FIX"), window=86400):
+          queues=LOCAL_STARTUP_QUEUES, window=86400):
     """Single-worker initial staffing only; backlog/reclaims are not startups.
 
     The durable ticket's creation time authenticates ENQUEUE records: test runs
