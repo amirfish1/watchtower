@@ -402,3 +402,17 @@ Keep the timers and the existing `ccc-growth-recheck` script in place.
 For other one-shot filers that need immediate dispatch, use the same scope
 pattern. Batch filers can use `wt add --no-dispatch` when next-tick pickup
 meets their needs.
+
+## WT-144: the rolling window filed the same failed launch twice
+
+WT-143 and WT-144 both recorded CCC-850's first worker, `ccc-82096473`,
+with no first claim. The successful CCC-844 sample aged out between the
+two receipts. The old scheduler compared the whole diagnostic, so that
+change generated a second ticket for the December 11 launch.
+
+For the startup check, the scheduler compares the failed ticket and worker
+pairs against those in the previous alert. A newly failing pair can file
+another ticket. A passing sample aging out, a failed sample aging out, and
+an already-failed launch recording a late claim leave the prior alert in
+place. New alert notes carry the failed launches. The watch registry still
+keeps the full receipt, including passing samples and the 30-second threshold.

@@ -162,6 +162,39 @@ def test_material_change_ignores_volatile_numbers_and_clipped_tokens():
     assert watches._material_change(clipped, long.replace("rows ", "cols "))
 
 
+def test_startup_watch_realerts_only_for_new_failed_launches(env, tmp_path, monkeypatch):
+    q, *_ = env
+    check(tmp_path)
+    watches.register("natural-check", command="python3 -m watchtower.startup_check --since 2026-11-26T14:07:26Z",
+                     cwd=str(tmp_path), where="test host", schedule="daemon every minute", every=60,
+                     queue="WATCH-FAIL", replace=True, reason="exercise startup evidence")
+    ref = close(env, tmp_path)
+    items = [q.get(ref)]
+
+    def run(samples, *failed):
+        evidence = json.dumps(dict(samples=samples, slow_or_unclaimed=list(failed), threshold_s=30))
+        monkeypatch.setattr(watches, "_execute", lambda _: dict(status="fail", real_data=True, evidence=evidence))
+        result = watches.run("natural-check", items=items)[0]
+        assert result["evidence"] == evidence
+        return result["failure_ref"]
+
+    first_launch = dict(ref="CCC-850", worker="ccc-82096473", age_s=336, enqueue_to_claim_s=None)
+    healthy = [dict(ref="CCC-844"), dict(ref="CCC-846")]
+    first = run(healthy, first_launch)
+    assert q.close(first, resolution="Repaired filer lifetime")["status"] == "closed"
+    # WT-144: CCC-844 aged out of the window. The failed launch did not change.
+    assert run(healthy[1:], dict(first_launch, age_s=25576)) == first
+    assert run([dict(ref="WT-144")], dict(first_launch, enqueue_to_claim_s=41)) == first
+
+    second_launch = dict(first_launch, worker="ccc-next")
+    second = run([], first_launch, second_launch)
+    assert second != first and q.get(second)["status"] == "open"
+    assert "CCC-844" not in q.get(first)["note"]
+    assert q.close(second, resolution="Investigated second launch")["status"] == "closed"
+    # Aging out a failed launch does not make the remaining failure new.
+    assert run([], second_launch) == second
+
+
 def test_shared_watch_rearms_once_when_originals_change(env, tmp_path):
     from watchtower import related
 

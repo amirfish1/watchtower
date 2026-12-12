@@ -420,6 +420,34 @@ def _strip_failure_footer(text):
     return text.removesuffix(_FAILURE_FOOTER).removesuffix(_CI_FAILURE_FOOTER)
 
 
+def _startup_failures(evidence):
+    """Return startup observations keyed by the ticket and first worker."""
+    if not isinstance(evidence, str):
+        return {}
+    try:
+        receipt = json.loads(evidence)
+    except ValueError:
+        return {}
+    rows = receipt.get("slow_or_unclaimed") if isinstance(receipt, dict) else None
+    if not isinstance(rows, list) or not all(
+            isinstance(row, dict) and all(isinstance(row.get(k), str) and row[k]
+                                          for k in ("ref", "worker")) for row in rows):
+        return {}
+    return {(row["ref"], row["worker"]): row for row in rows}
+
+
+def _should_rearm(previous, evidence, pending_after_failure, startup_failures):
+    if startup_failures:
+        _, _, filed = previous.get("note", "").partition("\nEvidence: ")
+        prior_failures = _startup_failures(_strip_failure_footer(filed))
+        if prior_failures:
+            # Healthy samples roll in and out, and a missing claim can arrive
+            # late. Neither is evidence of another failed launch.
+            return bool(startup_failures.keys() - prior_failures.keys())
+    return ((pending_after_failure and _new_failure_evidence(previous, evidence)) or
+            (previous.get("status") == "closed" and _material_change(previous, evidence)))
+
+
 def _execution_key(spec):
     """What a check actually executes and where its failures are filed.
 
@@ -434,6 +462,7 @@ _ACTIONS_RUN = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/actions/runs/(
                           re.ASCII)
 _CI_INCIDENT_PREFIX = "watch-ci:"
 _BYM_CI_COMMAND = re.compile(r"\bbym_hosted_next_test_watch\.py\b")
+_STARTUP_COMMAND = re.compile(r"(?:^|\s)-m\s+watchtower\.startup_check(?:\s|$)")
 WATCH_LINK_WORKER = "watchtower-watch"
 _WATCH_FAILURE_PREFIX = "Registered check "
 
@@ -657,6 +686,10 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
     hosted_ci = bool(_hosted_ci_run(result["evidence"]) or _BYM_CI_COMMAND.search(spec["command"]))
     if result["status"] in ("fail", "error"):
         previous = (by_ref.get(failure_ref) or q.get(failure_ref)) if failure_ref else None
+        evidence = result["evidence"]
+        startup_failures = (_startup_failures(evidence)
+                            if result.get("real_data") is True and _STARTUP_COMMAND.search(spec["command"])
+                            else {})
         # The first binding anchors the key even while its origin is reopened.
         anchor = peers[0][0]
         dedupe_key = f"watch:{anchor}:{episode}"
@@ -674,8 +707,7 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
         elif previous_key.startswith("watch:") and previous_key.endswith(f":{episode}"):
             # A closed alert covered only the evidence it filed; a check
             # that stays red must still surface materially new evidence.
-            if (pending_after_failure and _new_failure_evidence(previous, result["evidence"])) or (
-                    previous.get("status") == "closed" and _material_change(previous, result["evidence"])):
+            if _should_rearm(previous, evidence, pending_after_failure, startup_failures):
                 dedupe_key = f"watch:{anchor}:{episode + 1}"
                 predecessor = failure_ref
             else:
@@ -686,12 +718,16 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
         if result.get("real_data") is not True and hosted_ci:
             evidence_quality = "Real data: False\n"
         footer = _CI_FAILURE_FOOTER if hosted_ci else _FAILURE_FOOTER
+        if startup_failures:
+            # Keep passing samples in the full registry receipt. They can
+            # otherwise push failed launches past the ticket note's cap.
+            evidence = json.dumps(dict(slow_or_unclaimed=list(startup_failures.values())), sort_keys=True)
         failure = q.enqueue(project=spec["queue"], source="wt-watch",
                             dedupe_key=dedupe_key, dedupe_while_active=predecessor,
                             title=f"Watch {spec['name']} failed ({spec['origin']})",
                             note=f"Originals: {origins}\nCheck: {names}\n"
                                  f"Command: {spec['command']}\nWhere: {spec['where']}\n{evidence_quality}"
-                                 f"Evidence: {result['evidence']}{footer}")
+                                 f"Evidence: {evidence}{footer}")
         if incident_key:
             failure = _record_ci_contributors(q, failure, group)
         if failure["ref"] != failure_ref:
