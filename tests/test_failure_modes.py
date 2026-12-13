@@ -102,6 +102,15 @@ def test_missing_engine_binary_sets_a_cooldown_so_the_reconciler_stops_retrying(
             "engine binary broken",
         ),
         ("/usr/local/bin/codex: line 3: node: command not found", "engine binary broken"),
+        ('{"type":"error","error":"Cannot find module grok"}', "engine binary broken"),
+        (
+            '{"type":"tool_call_update","rawOutput":{"output_for_prompt":'
+            '"/old/path: No such file or directory"}}\n'
+            'permission required: Execute `wt claim` was not run, as a headless run '
+            'cannot ask for approval\n'
+            '{"type":"end","stopReason":"cancelled"}',
+            "engine headless tool approval denied",
+        ),
     ],
 )
 def test_launch_failure_log_is_classified_into_an_actionable_reason(
@@ -124,6 +133,19 @@ def test_agent_prose_mentioning_authentication_is_not_an_auth_failure(wt_env, tm
         "- **Delayed authentication:** a card that finishes its 3D Secure check "
         "last now wins.\n"
         "- **Tests:** a crash after the Stripe write and a failed mark.\n"
+    )
+    assert wt_env.workers._classify_launch_failure_log(log) is None
+
+
+@pytest.mark.parametrize("stop_reason", ["completed", "cancelled"])
+def test_grok_tool_errors_do_not_report_a_broken_engine(wt_env, tmp_path, stop_reason):
+    log = tmp_path / "grok.log"
+    log.write_text(
+        '{"type":"tool_call_update","status":"failed","rawOutput":'
+        '{"output_for_prompt":"/old/path: No such file or directory"}}\n'
+        '{"type":"text","data":"permission required: Execute `wt claim` was not '
+        'run, as a headless run cannot ask for approval"}\n'
+        f'{{"type":"end","stopReason":"{stop_reason}"}}\n'
     )
     assert wt_env.workers._classify_launch_failure_log(log) is None
 

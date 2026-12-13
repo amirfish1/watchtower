@@ -43,8 +43,11 @@ FAKE_GROK = textwrap.dedent("""
 """)
 
 
-@pytest.mark.parametrize("mode", ["before", "claimed", "stop", "empty"])
-def test_fresh_grok_dispatch_hands_the_first_claim_to_the_engine(wt_env, monkeypatch, mode):
+@pytest.mark.parametrize("queue, mode", [
+    ("CCC", "before"), ("CCC", "claimed"), ("CCC", "stop"), ("CCC", "empty"),
+    ("OPS", "claimed"),
+])
+def test_fresh_grok_dispatch_hands_the_first_claim_to_the_engine(wt_env, monkeypatch, queue, mode):
     from watchtower import startup_check
 
     wt = wt_env
@@ -52,18 +55,18 @@ def test_fresh_grok_dispatch_hands_the_first_claim_to_the_engine(wt_env, monkeyp
     fake.write_text(f"#!{sys.executable}\n" + FAKE_GROK)
     fake.chmod(0o700)
     home = wt.tmp / "home"
-    brief = home / ".watchtower" / "learnings" / "CCC.md"
+    brief = home / ".watchtower" / "learnings" / f"{queue}.md"
     brief.parent.mkdir(parents=True)
     brief.write_text("Queue handoff\n")
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("WT_TEST_GROK_ROOT", str(wt.tmp))
     monkeypatch.setenv("WT_TEST_WT_REPO", str(Path(__file__).resolve().parents[1]))
-    wt.config.set_repo_path("CCC", str(wt.tmp))
-    wt.config.set_auto_drain("CCC", True)
-    wt.config.set_desired_workers("CCC", 1)
-    wt.config.set_engine("CCC", "grok")
-    wt.config.set_model("CCC", "grok-4.7")
-    wt.config.set_effort("CCC", "medium")
+    wt.config.set_repo_path(queue, str(wt.tmp))
+    wt.config.set_auto_drain(queue, True)
+    wt.config.set_desired_workers(queue, 1)
+    wt.config.set_engine(queue, "grok")
+    wt.config.set_model(queue, "grok-4.7")
+    wt.config.set_effort(queue, "medium")
 
     spawn_env = wt.workers._spawn_env
     fixture_env = {key: value for key, value in os.environ.items()
@@ -86,7 +89,7 @@ def test_fresh_grok_dispatch_hands_the_first_claim_to_the_engine(wt_env, monkeyp
     monkeypatch.setattr(wt.workers, "_LAUNCH_FAILURE_GRACE_S", 6 if mode in ("before", "claimed") else 0)
     observe = wt.workers._wait_for_immediate_launch_failure
     children = []
-    ticket = wt.queue.enqueue(project="CCC", note="Cold Grok fixture", title="Cold Grok fixture")
+    ticket = wt.queue.enqueue(project=queue, note="Cold Grok fixture", title="Cold Grok fixture")
 
     def observe_child(proc, **kwargs):
         children.append(proc)
@@ -98,7 +101,7 @@ def test_fresh_grok_dispatch_hands_the_first_claim_to_the_engine(wt_env, monkeyp
 
     monkeypatch.setattr(wt.workers, "_wait_for_immediate_launch_failure", observe_child)
     try:
-        reason = wt.workers.dispatch_after_enqueue("CCC", ticket["ref"])
+        reason = wt.workers.dispatch_after_enqueue(queue, ticket["ref"])
         assert "spawned worker" in reason, reason
         (proc,) = children
         assert len(wt.workers._load()["workers"]) == 1
@@ -134,7 +137,7 @@ def test_fresh_grok_dispatch_hands_the_first_claim_to_the_engine(wt_env, monkeyp
             enqueued = startup_check.instant(ticket["created_at"])
             verdict = startup_check.check(
                 Path(os.environ["WATCHTOWER_ACTIVITY_LOG"]), since=enqueued - 1,
-                now=enqueued + 262, lookup=wt.queue.get,
+                now=enqueued + 262, lookup=wt.queue.get, queues=(queue,), engine="grok",
             )
             assert verdict["status"] == ("fail" if mode == "before" else "pass"), verdict
             assert verdict["real_data"], verdict

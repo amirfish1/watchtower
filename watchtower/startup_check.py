@@ -16,7 +16,7 @@ def instant(value):
 
 
 def check(path, *, since, lookup, now=None, threshold=30,
-          queues=LOCAL_STARTUP_QUEUES, window=86400):
+          queues=LOCAL_STARTUP_QUEUES, engine=None, window=86400):
     """Single-worker initial staffing only; backlog/reclaims are not startups.
 
     The durable ticket's creation time authenticates ENQUEUE records: test runs
@@ -52,7 +52,8 @@ def check(path, *, since, lookup, now=None, threshold=30,
                 plans[rid[1]] = (stamp, queue)
         elif event == "SPAWN_START":
             wid = re.search(r"worker_id=(\S+)", text)
-            if wid:
+            launched_engine = re.search(r"\bengine=(\S+)", text)
+            if wid and (engine is None or (launched_engine and launched_engine[1] == engine)):
                 starts[wid[1]] = (stamp, queue)
         elif event == "SPAWN":
             wid = re.search(r"worker_id=(\S+)", text)
@@ -129,11 +130,14 @@ def main(argv=None):
     parser.add_argument("--log", default=str(Path.home()/".watchtower/activity.log"))
     parser.add_argument("--since", required=True, help="ISO UTC monitoring baseline")
     parser.add_argument("--threshold", type=float, default=30)
+    parser.add_argument("--queue", action="append", help="limit to this queue (repeatable)")
+    parser.add_argument("--engine", help="limit to workers launched with this engine")
     args = parser.parse_args(argv)
     from . import queue
     try:
         result = check(args.log, since=instant(args.since), lookup=queue.get,
-                       threshold=args.threshold)
+                       threshold=args.threshold, engine=args.engine,
+                       queues=tuple(name.upper() for name in args.queue) if args.queue else LOCAL_STARTUP_QUEUES)
     except Exception as exc:
         result = dict(status="fail", real_data=False,
                       evidence=f"startup evidence unreadable: {type(exc).__name__}: {exc}")

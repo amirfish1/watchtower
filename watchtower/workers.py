@@ -4086,6 +4086,41 @@ def _app_server_socket_timeout(text: str) -> bool:
     return False
 
 
+_BROKEN_ENGINE_BINARY_RE = re.compile(
+    r"cannot find module|modulenotfounderror|command not found|exec format error|"
+    r"no such file or directory",
+    re.IGNORECASE,
+)
+
+
+def _classify_launch_environment_failure(text: str) -> str:
+    """Read launcher diagnostics without treating tool output as engine errors."""
+    approval_denied = False
+    stop_reason = None
+    binary_broken = False
+    for line in text.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            if (line.startswith("permission required: ")
+                    and line.endswith(" was not run, as a headless run cannot ask for approval")):
+                approval_denied = True
+            elif _BROKEN_ENGINE_BINARY_RE.search(line):
+                binary_broken = True
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "end":
+            stop_reason = event.get("stopReason")
+        if event.get("type") == "error" or event.get("method") == "error":
+            binary_broken = binary_broken or bool(_BROKEN_ENGINE_BINARY_RE.search(line))
+    if approval_denied and stop_reason == "cancelled":
+        return "engine headless tool approval denied"
+    if binary_broken:
+        return "engine binary broken"
+    return ""
+
+
 def _classify_launch_failure_log(
     log_path: Path, now: Optional[float] = None
 ) -> Optional[Dict[str, Any]]:
@@ -4116,20 +4151,8 @@ def _classify_launch_failure_log(
         reason = "engine authentication required"
     elif _AUTH_FAILED_RE.search(lower):
         reason = "engine authentication failed"
-    elif (
-        "cannot find module" in lower
-        or "modulenotfounderror" in lower
-        or "command not found" in lower
-        or "exec format error" in lower
-        or "no such file or directory" in lower
-    ):
-        # The binary exists and is executable, so engine_available() says yes,
-        # but it falls over before it can do anything -- a half-installed npm
-        # package (hermes INTAKE's missing @openai/codex-linux-x64), a wrapper
-        # pointing at a moved interpreter, a wrong-arch build. Checked last:
-        # these phrases are generic enough that a real auth/quota message
-        # mentioning them should still classify as auth/quota.
-        reason = "engine binary broken"
+    else:
+        reason = _classify_launch_environment_failure(text)
     if not reason and _app_server_socket_timeout(text):
         reason = "engine app-server socket timeout"
     if not reason:
@@ -9092,6 +9115,13 @@ def spawn_workers(
     from . import config
     from .startup_check import LOCAL_STARTUP_QUEUES
     config.require_work_queue(queue)
+    preclaim_queues = (*LOCAL_STARTUP_QUEUES, "OPS") if engine == "grok" else LOCAL_STARTUP_QUEUES
+    preclaim = (
+        engine in ("codex", "grok")
+        and queue.upper() in preclaim_queues
+        and not (kind or extra_instructions)
+        and config.backend(queue) == "file"
+    )
     agy_account = antigravity_accounts.worker_account() if engine == "antigravity" else ""
     repo_path = repo_path or os.getcwd()
     if not model and inherit_queue_model:
@@ -9120,8 +9150,7 @@ def spawn_workers(
             argv = build_drain_command(
                 queue, engine, worker_id, repo_path, model, goal=goal, effort=effort,
                 antigravity_account_id=agy_account,
-                preclaim=(engine in ("codex", "grok") and queue.upper() in LOCAL_STARTUP_QUEUES
-                          and not (kind or extra_instructions) and config.backend(queue) == "file"),
+                preclaim=preclaim,
             )
         except CodexSandboxError as e:
             # WT-61: fail closed -- never fall back to danger-full-access.
