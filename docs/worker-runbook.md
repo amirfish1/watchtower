@@ -192,6 +192,10 @@ no timer, no worker slot, and no periodic reclaims. GitHub issues carry an
 explicit release_wait gate. Every active host must run WT-87 or later;
 the former year-9999 compatibility timer is retired.
 
+If `wt await-release` lists retained dependencies, verify they are all
+satisfied and no longer needed before running `wt edit REF --clear-after`.
+Keep any unfinished dependency in place.
+
 ```bash
 wt await-release REF --worker ID --repo /path/to/repo --commit SHA \
   --release-branch origin/next --target 'github:OWNER/REPO:Production – bookyourmat-app' \

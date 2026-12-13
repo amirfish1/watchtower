@@ -36,8 +36,15 @@ def _legacy_defer(item):
 def require_parkable(item, worker, expected_defer=None):
     if item.get("status") not in ("open", "in_progress"):
         raise ValueError(f"{item.get('ref')} is {item.get('status')}; only open/in-progress can await release")
-    if item.get("needs_input") or item.get("blocked_by") or item.get("duplicate_of"):
-        raise ValueError("resolve the question/dependencies/duplicate before awaiting release")
+    if item.get("needs_input") or item.get("duplicate_of"):
+        raise ValueError("resolve the question or duplicate before awaiting release")
+    if dependencies := item.get("blocked_by"):
+        raise ValueError(
+            f"{item['ref']} still records dependencies ({', '.join(dependencies)}). "
+            "If all are satisfied and no longer needed, clear them with "
+            f"`wt edit {item['ref']} --clear-after`, then retry. "
+            "Keep any unfinished dependency in place."
+        )
     if item.get("pipeline_foreign") or item.get("supervision") or q._plan_active_unlocked(item):
         raise ValueError("active plan/supervision owns the ticket; complete it before awaiting release")
     if (item.get("pending_answer") or {}).get("state") in q.ANSWER_INFLIGHT:
@@ -66,8 +73,11 @@ def validate_target(target):
 def validate_wait(item, wait):
     """A release generation cannot turn into a future-evidence holding pen."""
     reason = str(wait.get("reason") or "")
-    if re.search(r"(?i)natural|future (?:event|evidence)|post.release|acceptance remains|evidence window", reason):
-        raise ValueError("awaiting_release is release-only; natural/future evidence needs close + --watch")
+    if re.search(r"(?i)natural|future (?:event|evidence)|acceptance remains|evidence window", reason):
+        raise ValueError(
+            "awaiting_release is release-only. Use --live-check for a one-time check "
+            "after the containing deployment. Future natural evidence needs close + --watch."
+        )
     prior = (item.get("release_event") or {}).get("wait") or {}
     commit = str(wait.get("commit") or "")
     if (commit and prior.get("target") == wait.get("target")

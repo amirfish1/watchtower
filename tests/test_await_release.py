@@ -415,6 +415,42 @@ def test_release_rejects_evidence_parking(env, repo, reason):
     assert q.get(ref)["status"] == "in_progress"
 
 
+def test_release_allows_one_post_release_acceptance_check(env, repo):
+    q, cli, _, _, name, _ = env
+    ref = _ticket(q, name)
+    reason = "Production predates the fix. This incident carries the post-release acceptance check."
+    progress = "After deployment, run the exact synthetic-studio request once."
+    assert cli.main(["await-release", ref, "--worker", "w1", "--repo", repo["path"],
+                     "--commit", repo["merged"], "--release-branch", "origin/next",
+                     "--target", "ccc:dashboard", "--reason", reason,
+                     "--live-check", "--progress", progress]) == 0
+    item = q.get(ref)
+    assert item["status"] == "awaiting_release"
+    assert item["release_wait"]["live_check"] is True
+    assert any(h.get("text") == progress for h in item["history"])
+
+
+def test_release_explains_retained_after_close_dependency(env, repo, capsys):
+    q, cli, _, _, name, _ = env
+    prerequisite = _ticket(q, name, worker="child-worker")
+    q.close(prerequisite, "child-worker", resolution={"summary": "Complete", "no_code": True})
+    ref = q.enqueue(project=name, note="Verify release", blocked_by=[prerequisite],
+                    blocked_by_until_closed=[prerequisite])["ref"]
+    q.claim_by_ref(ref, "w1")
+    command = ["await-release", ref, "--worker", "w1", "--repo", repo["path"],
+               "--commit", repo["merged"], "--release-branch", "origin/next",
+               "--target", "ccc:dashboard", "--reason", "Waiting for the containing build"]
+
+    assert cli.main(command) == 1
+    error = capsys.readouterr().err
+    assert prerequisite in error
+    assert f"wt edit {ref} --clear-after" in error
+    assert q.get(ref)["blocked_by_until_closed"] == [prerequisite]
+    assert cli.main(["edit", ref, "--clear-after"]) == 0
+    assert cli.main(command) == 0
+    assert q.get(ref)["status"] == "awaiting_release"
+
+
 def test_observed_generation_gets_one_live_check_and_cannot_repark(env, repo):
     q, _, _, _, name, r = env
     ref = park(env, repo)
