@@ -32,7 +32,9 @@ FAKE_GROK = textwrap.dedent("""
 
     # Hold the simulated first response until the test has checked durable
     # ownership and the production watch. Then finish via the real worker CLI.
+    deadline = time.monotonic() + 30
     while not (root / "finish").exists():
+        assert time.monotonic() < deadline, "Fixture did not release the model"
         time.sleep(0.05)
     receipt = json.loads(prompt.splitlines()[-1])["initial_claim"]
     if receipt.get("ref"):
@@ -44,7 +46,7 @@ FAKE_GROK = textwrap.dedent("""
 
 
 @pytest.mark.parametrize("queue, mode", [
-    ("CCC", "before"), ("CCC", "claimed"), ("CCC", "stop"), ("CCC", "empty"),
+    ("CCC", "before"), ("CCC", "claimed"), ("CCC", "installed"), ("CCC", "stop"), ("CCC", "empty"),
     ("OPS", "claimed"),
 ])
 def test_fresh_grok_dispatch_hands_the_first_claim_to_the_engine(wt_env, monkeypatch, queue, mode):
@@ -101,9 +103,20 @@ def test_fresh_grok_dispatch_hands_the_first_claim_to_the_engine(wt_env, monkeyp
 
     monkeypatch.setattr(wt.workers, "_wait_for_immediate_launch_failure", observe_child)
     try:
-        reason = wt.workers.dispatch_after_enqueue(queue, ticket["ref"])
-        assert "spawned worker" in reason, reason
-        (proc,) = children
+        proc = None
+        if mode == "installed":
+            def stale_dispatch(*_):
+                pytest.fail("The embedded process has retained the old launcher")
+
+            monkeypatch.setattr(wt.workers, "dispatch_after_enqueue", stale_dispatch)
+            with monkeypatch.context() as child_env:
+                # Keep the isolated paths in the real dispatcher and worker.
+                child_env.delenv("PYTEST_CURRENT_TEST")
+                wt.workers.dispatch_from_installed_code(queue, ticket["ref"])
+        else:
+            reason = wt.workers.dispatch_after_enqueue(queue, ticket["ref"])
+            assert "spawned worker" in reason, reason
+            (proc,) = children
         assert len(wt.workers._load()["workers"]) == 1
         (worker,) = wt.workers._load()["workers"]
         assert not worker["fifo"]
@@ -114,7 +127,7 @@ def test_fresh_grok_dispatch_hands_the_first_claim_to_the_engine(wt_env, monkeyp
             prompt = wt.tmp / "prompt"
             deadline = time.monotonic() + 15
             while not prompt.exists():
-                assert time.monotonic() < deadline and proc.poll() is None, Path(worker["log"]).read_text()
+                assert time.monotonic() < deadline, Path(worker["log"]).read_text()
                 time.sleep(0.05)
             payload = json.loads(prompt.read_text().splitlines()[-1])
             assert payload["cold_start_brief"] == "Queue handoff\n"
@@ -127,13 +140,13 @@ def test_fresh_grok_dispatch_hands_the_first_claim_to_the_engine(wt_env, monkeyp
                 assert saved["claimed_by"] == "other-fixture-worker"
             else:
                 assert saved["claimed_by"] == worker["worker_id"]
-                assert saved["claim_proc"]["pid"] == proc.pid
+                assert saved["claim_proc"]["pid"] == worker["pid"]
                 assert saved["claim_proc"]["engine"] == "grok"
                 assert saved["claim_proc"]["bound"] == "record"
                 assert saved["claimed_session_id"] == payload["initial_claim"]["claimed_session_id"]
                 assert payload["initial_claim"]["claimed_by_you"] is True
                 assert len([e for e in saved["history"] if e["event"] == "claim"]) == 1
-        if mode in ("before", "claimed"):
+        if mode in ("before", "claimed", "installed"):
             enqueued = startup_check.instant(ticket["created_at"])
             verdict = startup_check.check(
                 Path(os.environ["WATCHTOWER_ACTIVITY_LOG"]), since=enqueued - 1,
@@ -147,12 +160,18 @@ def test_fresh_grok_dispatch_hands_the_first_claim_to_the_engine(wt_env, monkeyp
             assert sample["ref"] == ticket["ref"] and sample["worker"] == worker["worker_id"]
         if mode != "before":
             (wt.tmp / "finish").touch()
-            assert proc.wait(10) == 0, Path(worker["log"]).read_text()
-        if mode == "claimed":
+            if proc is not None:
+                assert proc.wait(10) == 0, Path(worker["log"]).read_text()
+        if mode in ("claimed", "installed"):
+            deadline = time.monotonic() + 10
             closed = wt.queue.get(ticket["ref"])
+            while closed["status"] != "closed" and time.monotonic() < deadline:
+                time.sleep(0.05)
+                closed = wt.queue.get(ticket["ref"])
             assert closed["status"] == "closed"
             assert closed["resolution"]["session_id"] == saved["claimed_session_id"]
     finally:
+        (wt.tmp / "finish").touch()
         for proc in children:
             if proc.poll() is None:
                 proc.terminate()

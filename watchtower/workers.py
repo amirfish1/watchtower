@@ -6936,6 +6936,24 @@ def _startup_timing(queue: str, phase: str, ref: str = ""):
             pass  # diagnostics must never prevent staffing
 
 
+def dispatch_from_installed_code(queue: str, ref: str = "") -> None:
+    """Dispatch from the current installation when called by an embedded server.
+
+    A long-running server can retain the old worker launcher after WatchTower
+    updates on disk. Use the same interpreter and installation, with fresh
+    imports, and leave staffing, locking and logging to normal dispatch.
+    """
+    subprocess.run(
+        [sys.executable, "-I", "-c",
+         "import sys; sys.path.insert(0, sys.argv.pop(1)); "
+         "from watchtower.workers import dispatch_after_enqueue; "
+         "dispatch_after_enqueue(*sys.argv[1:])",
+         str(Path(__file__).resolve().parent.parent), queue, ref],
+        stdin=subprocess.DEVNULL,
+        check=True,
+    )
+
+
 def dispatch_after_enqueue(queue: str, ref: str = "") -> str:
     """Decide + act on what a newly-filed ticket needs, and log the decision.
 
