@@ -3379,7 +3379,9 @@ def test_build_grok_uses_supported_one_shot_json_mode(wt):
     assert argv[:2] == ["grok", "-p"]
     assert "--input-format" not in argv
     assert argv[argv.index("--output-format") + 1] == "streaming-json"
+    assert "--always-approve" in argv
     assert "Drain the Q" in argv[2]
+    assert "one-shot run (grok)" in argv[2]
 
 
 def test_build_devin_is_one_shot_print_without_claude_flags(wt):

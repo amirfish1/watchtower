@@ -1322,6 +1322,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
     session_uuid = (
         os.environ.get("CODEX_THREAD_ID", "").strip()
         or os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
+        or os.environ.get("WT_GROK_SESSION_ID", "").strip()
     )
     codex_thread_id = os.environ.get("CODEX_THREAD_ID", "").strip()
     claude_session_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
@@ -1417,7 +1418,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
     # Both explicit and automatic claims honor a reconciler stop.
     if item.get("stop"):
         if args.json:
-            print(json.dumps({"stop": True}))
+            print(json.dumps(item))
         else:
             print("STOP: reconciler requested shutdown; exiting")
         return 0
@@ -2725,6 +2726,8 @@ def cmd_close(args: argparse.Namespace) -> int:
         session_uuid, engine = codex_thread_id, "codex"
     elif claude_session_id:
         session_uuid, engine = claude_session_id, "claude"
+    elif os.environ.get("WT_GROK_SESSION_ID", "").strip():
+        session_uuid, engine = os.environ["WT_GROK_SESSION_ID"].strip(), "grok"
     else:
         session_uuid, engine = "", ""
     transcript_path = messages.locate_transcript(session_uuid, engine) if session_uuid else ""

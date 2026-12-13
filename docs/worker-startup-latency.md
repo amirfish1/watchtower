@@ -444,3 +444,30 @@ that time excludes the production six-second launch observation. It also
 verifies that a stop signal prevents assignment. The production watch keeps
 the 30-second threshold. Model response time after assignment remains outside
 the claim measurement.
+
+## WT-146: Grok headless mode refused its first claim
+
+CCC-873 enqueued at 21:25:06 UTC on December 13. The first Grok process
+started one second later. Its tool log shows that the combined brief and
+claim command needed an approval that headless mode could not request. Four
+replacements logged the same refusal. The first durable ticket claim arrived
+225 seconds after enqueue under a replacement's ID without a live process or
+session binding. The startup watch correctly recorded that the first worker
+never claimed the ticket.
+
+WatchTower starts Grok workers in its documented unattended mode. Each worker
+is a one-shot process. Fresh drains from the monitored local queues share the
+Codex launcher claim path. The launcher waits for WatchTower to register its
+PID, reads the queue brief, and runs the ordinary claim with that worker's
+session ID and claim filters. Grok reads the result from a prompt file on
+stdin and inherits the same PID. This keeps large receipts out of the process
+arguments and carries empty and stop results through the existing worker
+protocol. Grok's installed guide, `docs/user-guide/22-permissions-and-safety.md`,
+describes the per-process mode and the deny rules and hooks it respects.
+
+In a paired isolated replay with the normal launch observation and the real
+startup check, the old worker had no claim at 262 seconds. The patched
+worker's claim was durable in 6 seconds, before the fixture allowed a first
+model response. The same worker closed the fixture ticket with its recorded
+session ID. Separate runs covered an empty queue and a stop before assignment.
+The existing 30-second watch covers natural startup after adoption.

@@ -213,7 +213,8 @@ def _spawn_env(worker_id: str = "", verify: bool = False, *, session_id: str = "
     # but engines that set neither (devin) inherited the spawner's, so their
     # `wt claim` recorded the spawner's session as claimed_session_id and a
     # later `wt answer` was delivered to the wrong session (CCC-1153).
-    for key in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "WT_MESSAGE_ENVELOPE"):
+    for key in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "WT_GROK_SESSION_ID",
+                "WT_MESSAGE_ENVELOPE"):
         env.pop(key, None)
     env["WT_WORKER_COMMIT"] = "1"
     # WT-61: a sandboxed codex worker gets an isolated store, never the real one.
@@ -391,6 +392,11 @@ DEVIN_IDLE_CONTRACT = (
     "Do NOT poll or sleep-loop. After the idle audit, end your turn and exit "
     "immediately. This is a one-shot run (devin -p); do not wait for a wake "
     "message. "
+)
+
+GROK_IDLE_CONTRACT = (
+    "Do NOT poll or sleep-loop. After the idle audit, end your turn and exit "
+    "immediately. This is a one-shot run (grok); do not wait for a wake message. "
 )
 
 KIMI_RESUME_CONTRACT = (
@@ -746,11 +752,12 @@ _ENGINE_BIN = {
     "codex": "codex",
     "kimi": "kimi",
     "devin": "devin",
+    "grok": "grok",
 }
 
 # Engines whose workers are one-shot processes (goal in argv, DEVNULL stdin,
 # exit when done) rather than FIFO-fed live processes like claude.
-_ONE_SHOT_ENGINES = ("codex", "kimi", "devin")
+_ONE_SHOT_ENGINES = ("codex", "kimi", "devin", "grok")
 
 
 def _resolve_engine_bin(engine: str) -> str:
@@ -6123,11 +6130,12 @@ def drain_goal(
             CODEX_IDLE_CONTRACT if engine == "codex"
             else KIMI_IDLE_CONTRACT if engine == "kimi"
             else DEVIN_IDLE_CONTRACT if engine == "devin"
+            else GROK_IDLE_CONTRACT if engine == "grok"
             else CLAUDE_IDLE_CONTRACT
         ),
         resume_contract=(
             CODEX_RESUME_CONTRACT if engine == "codex"
-            else KIMI_RESUME_CONTRACT if engine == "kimi"
+            else KIMI_RESUME_CONTRACT if engine in ("kimi", "grok")
             else DEVIN_RESUME_CONTRACT if engine == "devin"
             else CLAUDE_RESUME_CONTRACT
         ).format(runbook=_worker_runbook_ref()),
@@ -6263,20 +6271,25 @@ def build_drain_command(
             argv += ["--model", model]
         return argv
     if engine == "grok":
-        # Grok Build does not accept Claude's --input-format flag.  Like Kimi,
-        # run the drain goal as one prompt and emit its supported ACP NDJSON.
-        argv = [
-            bin_name,
-            "-p",
-            goal or drain_goal(queue, worker_id, repo_path, engine=engine),
-            "--output-format",
-            "streaming-json",
-        ]
+        # Match the trusted unattended worker policy. Grok's headless default
+        # asks for tool approval, which no one can grant over this transport.
+        # Its deny rules, hooks and sandbox settings are configured separately.
+        goal = goal or drain_goal(queue, worker_id, repo_path, engine=engine)
+        options = ["--output-format", "streaming-json", "--always-approve"]
         if model:
-            argv += ["--model", model]
+            options += ["--model", model]
         if effort:
-            argv += ["--effort", effort]
-        return argv
+            options += ["--effort", effort]
+        executable = _resolve_engine_bin(engine) if preclaim else ""
+        if executable:
+            return [
+                sys.executable, "-I", "-c",
+                "import sys; sys.path.insert(0, sys.argv.pop(1)); "
+                "from watchtower.initial_claim import run_grok; sys.exit(run_grok(*sys.argv[1:]))",
+                str(Path(__file__).resolve().parent.parent),
+                queue, worker_id, executable, goal, *options,
+            ]
+        return [bin_name, "-p", goal, *options]
     if engine == "antigravity":
         # AGY supports stream-json input, but its print flag requires an
         # attached (empty) prompt before any other flags. Its NDJSON envelope
@@ -9107,7 +9120,7 @@ def spawn_workers(
             argv = build_drain_command(
                 queue, engine, worker_id, repo_path, model, goal=goal, effort=effort,
                 antigravity_account_id=agy_account,
-                preclaim=(engine == "codex" and queue.upper() in LOCAL_STARTUP_QUEUES
+                preclaim=(engine in ("codex", "grok") and queue.upper() in LOCAL_STARTUP_QUEUES
                           and not (kind or extra_instructions) and config.backend(queue) == "file"),
             )
         except CodexSandboxError as e:
