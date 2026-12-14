@@ -843,6 +843,37 @@ def test_terminal_supervision_claim_expires_but_suppression_and_scope_survive(en
     assert answered.get('pending_answer')  # answer routes to the replacement, not the cancelled session
 
 
+def test_undeliverable_supervision_lease_expires_without_reclaim(env, monkeypatch):
+    """OPS-1732: a takeover that never reaches its session must not shield the claim."""
+    a = adopt(env)
+    ref = a['ticket']
+    monkeypatch.setattr(liveness, 'deliver', lambda *a, **kw: {'ok': False, 'error': 'unreachable'})
+    t.reconcile()
+    def stuck(i, r):
+        r['state'] = 'pending_delivery'
+        r['intent']['state'] = 'queued'
+    t._update(ref, a['generation'], stuck)
+    item = q.get(ref)
+    now = time.time()
+    assert liveness.assess(item, {ref: item}, liveness.ResolverContext(now))['action'] == ''
+    later = now + liveness.stall_s() + liveness.RECENT_SESSION_S + 120
+    action = liveness.assess(item, {ref: item}, liveness.ResolverContext(later))
+    assert action['action'] == 'reopen'
+    assert 'unobserved local claim' in action['reason']
+    recovered = q.recover_claim(ref, expect=liveness._expect(item, {ref: item}),
+                                action='reopen', reason=action['reason'])
+    assert recovered['status'] == 'open' and not recovered.get('claimed_by')
+    assert recovered['supervision']['state'] == 'cancelled'
+    assert recovered['supervision']['ownership_released_at']
+    assert recovered['supervision']['intent']['state'] == 'cancelled'
+    assert recovered['supervision']['authorization_scope'] == item['supervision']['authorization_scope']
+    t.reconcile()
+    again = q.get(ref)
+    assert again['status'] == 'open' and not again.get('claimed_by')
+    assert again['supervision']['state'] == 'cancelled'
+    assert q.count_claimable(project='TEST') == 1
+
+
 def test_supervision_generation_change_fences_claim_recovery(env):
     a=adopt(env); ref=a['ticket'];t.cancel(SID)
     item=q.get(ref);expect=liveness._expect(item,{ref:item})

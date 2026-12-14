@@ -1365,8 +1365,21 @@ def assess(item: Dict[str, Any], by_ref: Optional[Dict[str, Dict[str, Any]]] = N
     supervision = item.get("supervision") or {}
     if q.supervision_owns(item) and (supervision.get("state") not in ("cancelled", "completed")
                                    or item.get("status") != "in_progress" or item.get("needs_input")):
-        out.update(owner="takeover", verdict="retained", reason="Same-session supervision owns recovery")
-        return out
+        # Same-session supervision keeps the claim while the session is proven
+        # at work or still inside the ordinary stall lease. An unproven local
+        # claim idle for stall_s is parking (WT-89): fall through so the
+        # backstop can reopen it. audit-no-parking flags that shape one sweep
+        # later. A person block and an unreadable process scan stay retained.
+        expired = False
+        if (item.get("status") == "in_progress" and not item.get("needs_input")
+                and supervision.get("state") in ("pending_delivery", "paused_unreachable", "running")
+                and ctx.ps() is not None):
+            v = claim_owner(item, ctx)
+            idle = now - max(_store_activity(item), _file_activity(item, ctx))
+            expired = v.verdict != "alive" and idle >= stall
+        if not expired:
+            out.update(owner="takeover", verdict="retained", reason="Same-session supervision owns recovery")
+            return out
     if (item.get("pipeline_foreign") and item.get("status") == "in_review"
             and not item.get("needs_input")):
         # The shared hold identifies the owner but only its sidecar knows

@@ -8944,10 +8944,22 @@ def _recover_reopen_unlocked(it: Dict[str, Any], now: str, reason: str) -> None:
     E14), keeping ``gate_feedback`` and the session handle."""
     edge_from = _pa_edge_start(it)
     supervision = it.get("supervision") or {}
-    if supervision.get("state") in ("cancelled", "completed") and supervision_owns(it):
+    if supervision and supervision_owns(it):
+        # A reopen ends this session's claim. Leaving non-terminal supervision
+        # in place lets the next takeover tick claim the ticket straight back
+        # (takeover._tick re-claims an open ticket), which is how an
+        # undeliverable ambient claim stayed parked (OPS-1732).
+        released_reason = "Terminal supervision has no live worker; ordinary claim lease expired"
+        if supervision.get("state") not in ("cancelled", "completed"):
+            intent = supervision.get("intent") if isinstance(supervision.get("intent"), dict) else None
+            if intent is not None and intent.get("state") not in ("confirmed", "cancelled"):
+                intent["state"] = "cancelled"
+            supervision["state"] = "cancelled"
+            supervision["reason"] = "Same-session supervision had no live worker; claim lease expired"
+            released_reason = supervision["reason"]
         supervision["ownership_released_at"] = now
         _append_history(it, "supervision_lease_released", by=_by("system"), at=now,
-                        reason="Terminal supervision has no live worker; ordinary claim lease expired",
+                        reason=released_reason,
                         generation=supervision.get("generation"),
                         authorization_scope=supervision.get("authorization_scope"),
                         held_answer=supervision.get("held_answer") or "")
