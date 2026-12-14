@@ -47,6 +47,8 @@ if args[:1] != ["api"]:
 method = args[args.index("-X") + 1] if "-X" in args else "GET"
 path = [a for a in args[1:] if a.startswith("repos/") or a == "user"][0]
 payload = json.loads(sys.stdin.read() or "{}") if "--input" in args else {}
+if os.environ.get("FAKE_GH_BLANK_VIEW") and method == "GET" and path.count("/") == 4:
+    save(); sys.stdout.write("\n"); sys.exit(0)
 if limit := os.environ.get("FAKE_GH_RATELIMIT"):
     if limit == "server":
         save(); print("gh: Server Error (HTTP 502)", file=sys.stderr); sys.exit(1)
@@ -198,6 +200,17 @@ def test_issue_view_falls_back_only_on_primary_rest_exhaustion(rest_gh, monkeypa
         b._run(["issue", "close", "1", "--repo", "o/r"])
     assert sum(c[:2] == ["issue", "view"] for c in _state(state)["commands"]) == 1
     assert len(recorded) == 2
+
+
+def test_blank_rest_view_falls_back_to_issue_command(rest_gh, monkeypatch):
+    b, state = rest_gh
+    monkeypatch.setenv("FAKE_GH_BLANK_VIEW", "1")
+    monkeypatch.setenv("FAKE_GH_GRAPHQL_VIEW", "1")
+    view = ["issue", "view", "7", "--repo", "o/r", "--json", "number,state,comments"]
+    assert json.loads(b._run(view)) == {
+        "number": 7, "state": "CLOSED", "comments": [{"body": "reply"}],
+    }
+    assert any(command[:2] == ["issue", "view"] for command in _state(state)["commands"])
 
 
 def test_rest_view_skips_known_empty_comments(rest_gh):

@@ -2433,7 +2433,11 @@ class GitHubIssuesBackend:
             parsed = _parse_issue_argv(list(args))
             if parsed is not None:
                 proc = self._run_rest_issue(parsed, body)
-                if not _rest_primary_limit(proc):
+                rest_unreadable = (
+                    parsed["verb"] == "view" and parsed["json"] and proc.returncode
+                    and (proc.stderr or "") == "REST issue response was not JSON"
+                )
+                if not _rest_primary_limit(proc) and not rest_unreadable:
                     return proc
                 if parsed["verb"] == "view" and parsed["json"]:
                     rest_limit = proc
@@ -2533,7 +2537,14 @@ class GitHubIssuesBackend:
             proc = self._gh_api("GET", path)
             if proc.returncode != 0:
                 return proc
-            raw_issue = json.loads(proc.stdout or "{}")
+            # A 200 with a blank or non-JSON body is not an issue. Parsing it
+            # used to raise and kill the caller (a Grok launcher's first claim).
+            # Hand back a failure so a --json view can use the gh issue path.
+            try:
+                raw_issue = json.loads((proc.stdout or "").strip())
+            except json.JSONDecodeError:
+                return subprocess.CompletedProcess(
+                    proc.args, 1, "", "REST issue response was not JSON")
             issue = _rest_issue_to_gh(raw_issue)
             fields = [f for f in str(p["json"] or "").split(",") if f]
             if "comments" in fields and raw_issue.get("comments") == 0:
