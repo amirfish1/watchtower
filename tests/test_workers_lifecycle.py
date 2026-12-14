@@ -1331,6 +1331,20 @@ def test_usage_limit_cooldown_covers_every_queue_on_the_same_login(codex_account
     assert "WT:codex" not in data
 
 
+def test_grok_balance_cooldown_covers_every_queue(codex_account, monkeypatch):
+    """OPS-1719: one empty Grok balance, not a launch and an alert per queue."""
+    wt = codex_account
+    monkeypatch.setenv("GROK_HOME", str(wt.tmp / "grok-home"))
+    log = wt.tmp / "balance.log"
+    log.write_text("402")
+    wt.workers._record_launch_failure(
+        queue="OPS", engine="grok", worker_id="ops-1", pid=0, log_path=log,
+        reason=wt.workers._GROK_BALANCE_REASON)
+
+    shared = wt.workers.active_launch_failure_cooldown("CCC", "grok")
+    assert shared and shared["shared_from"] == "OPS"
+
+
 def test_usage_limit_cooldown_is_not_shared_with_another_codex_login(codex_account, monkeypatch):
     wt = codex_account
     log = wt.tmp / "limit.log"

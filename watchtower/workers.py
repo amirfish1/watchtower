@@ -3963,6 +3963,10 @@ def _engine_account(engine: str) -> str:
             home = Path(os.environ.get("CLAUDE_CONFIG_DIR")
                         or (Path.home() / ".claude")).expanduser()
             return "claude:" + str(home.resolve())
+        if engine == "grok":
+            home = Path(os.environ.get("GROK_HOME")
+                        or (Path.home() / ".grok")).expanduser()
+            return "grok:" + str(home.resolve())
     except (OSError, RuntimeError):
         return ""
     return ""
