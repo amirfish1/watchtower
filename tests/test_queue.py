@@ -380,10 +380,11 @@ def test_cli_close_records_session_engine_and_transcript(wt, monkeypatch, tmp_pa
 
 
 def test_cli_close_without_session_env_omits_engine_and_transcript(wt, monkeypatch, capsys):
-    """No CLAUDE_CODE_SESSION_ID/CODEX_THREAD_ID (e.g. a human closing from a
-    plain shell) must not fabricate attribution fields."""
+    """No session id (a human closing from a plain shell, or a Grok worker
+    whose own WT_GROK_SESSION_ID is cleared) must not fabricate attribution."""
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
     monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    monkeypatch.delenv("WT_GROK_SESSION_ID", raising=False)
 
     item = wt.q.enqueue(project="EVT", note="no session env", source="test")
     assert wt.cli.main(
