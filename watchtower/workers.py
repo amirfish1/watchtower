@@ -435,6 +435,26 @@ ANNOUNCE_TICKET = (
 
 # Style contract for the mandatory close --summary, injected into both goal
 # templates. No braces: safe for the templates' .format() calls.
+# Shared with handoff prompts. The question stays first for compact list rows.
+OWNER_BRIEF_GUIDANCE = (
+    "For an owner decision, write the decision brief yourself when you block. "
+    "Check the original request, history, latest directions and current evidence first. "
+    "Put the entire brief in --question, under 4000 characters, in plain language. "
+    "Start with the one concrete question and any required question tag. "
+    "Then use these exact labels, one per line, with a short answer after each:\n"
+    "What happened: original request, material progress and evidence\n"
+    "Last word: latest relevant owner and customer directions with dates and channel when known\n"
+    "Why blocked: specific missing authority or information\n"
+    "Recommendation: concrete next action and criteria\n"
+    "Why not: strongest argument against it\n"
+    "Confidence: 0 to 1 for the recommendation and why\n"
+    "Time relevance: 0 to 1 based on current evidence and why, never age alone\n"
+    "Impact and risk: rate scope and risk separately L/M/H with reasons\n"
+    "Your call: exact reply options or information needed\n"
+    "Say unknown when unsupported. Preserve holds, omit secrets, and keep any required "
+    "pitch or approval details. Scores grant no authority. "
+)
+
 # Every `wt block` says who it waits on, so the owner's list holds only what
 # needs the owner. Wording only: it grants nothing. No braces (see above).
 WAIT_TARGET_CONTRACT = (
@@ -454,6 +474,7 @@ WAIT_TARGET_CONTRACT = (
     "pass `--decide-by` (ISO time with a UTC offset, or `none`) and "
     "`--if-unanswered` (what happens if nobody answers, or `none`). This "
     "does not change what needs the owner's approval. "
+    + OWNER_BRIEF_GUIDANCE +
     "After a release is observed, perform one live acceptance check. Keep "
     "working on a reproducible failure; future natural evidence belongs to "
     "close + a registered --watch. Never repark an observed release. "

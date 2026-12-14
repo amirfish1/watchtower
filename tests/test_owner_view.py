@@ -414,3 +414,13 @@ def test_worker_briefs_tell_workers_to_name_a_wait_target():
     assert "does not change what needs the owner's approval" in workers.WAIT_TARGET_CONTRACT
     src = open(workers.__file__).read()
     assert src.count("+ MINOR_BLOCK_CONTRACT + WAIT_TARGET_CONTRACT + INTEGRATION_CONTRACT +") == 2
+
+
+def test_both_worker_goals_require_owner_brief_at_block_time():
+    from watchtower import workers
+    for goal in (workers.DRAIN_GOAL_TEMPLATE, workers.RUN_ONCE_GOAL_TEMPLATE):
+        assert goal.count(workers.OWNER_BRIEF_GUIDANCE) == 1
+        assert "entire brief in --question" in goal
+        for field in ("What happened", "Last word", "Why blocked", "Recommendation",
+                      "Why not", "Confidence", "Time relevance", "Impact and risk", "Your call"):
+            assert "\n" + field + ":" in goal
