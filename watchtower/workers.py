@@ -3139,7 +3139,9 @@ def release_idle_workers(max_idle_s: float = RELEASE_IDLE_S,
     return released
 
 
-_ZOMBIE_QUOTA_REASON = "engine usage limit"
+_USAGE_LIMIT_REASON = "engine usage limit"
+_GROK_BALANCE_REASON = "Grok Build usage balance exhausted (HTTP 402)"
+_QUOTA_FAILURE_REASONS = frozenset({_USAGE_LIMIT_REASON, _GROK_BALANCE_REASON})
 
 
 def _zombie_worker_has_progress(items, worker, failure_reason):
@@ -3152,7 +3154,7 @@ def _zombie_worker_has_progress(items, worker, failure_reason):
         ):
             return True
         # A real usage limit still retires the worker once its claim is clear.
-        if (status == "closed" and started and failure_reason != _ZOMBIE_QUOTA_REASON
+        if (status == "closed" and started and failure_reason not in _QUOTA_FAILURE_REASONS
                 and str(item.get("closed_at") or "") >= started
                 and identities.intersection((item.get("closed_by"), item.get("closed_session_id")))):
             return True
@@ -3216,7 +3218,7 @@ def release_zombie_workers(queue: Optional[str] = None,
         if _worker_released(w):
             continue
         failure_reason = _classify_zombie_log(str(w.get("log") or ""))
-        quota_blocked = failure_reason == _ZOMBIE_QUOTA_REASON
+        quota_blocked = failure_reason in _QUOTA_FAILURE_REASONS
         if q_name not in stuck_queues and not quota_blocked:
             continue
 
@@ -3256,7 +3258,7 @@ def release_zombie_workers(queue: Optional[str] = None,
                         locked.append((worker, failure_reason, age_s))
                 if not locked:
                     continue
-                quota_only = all(reason == _ZOMBIE_QUOTA_REASON for _, reason, _ in locked)
+                quota_only = all(reason in _QUOTA_FAILURE_REASONS for _, reason, _ in locked)
                 items = _q.list_items(
                     project=q_name, status="in_progress" if quota_only else None,
                     fresh=True, strict=True, readonly=True, require_complete_open=True,
@@ -3287,7 +3289,7 @@ def release_zombie_workers(queue: Optional[str] = None,
                 worker_id=worker_id,
                 pid=int(w.get("pid") or 0),
                 log_path=log_path,
-                reason=(failure_reason if failure_reason == _ZOMBIE_QUOTA_REASON
+                reason=(failure_reason if failure_reason in _QUOTA_FAILURE_REASONS
                         else f"zombie worker: {failure_reason}"),
                 model=str(w.get("model") or ""),
             )
@@ -4053,7 +4055,11 @@ def _zombie_engine_auth_failed(text: str) -> bool:
 
 
 def _quota_exhausted(text: str, *, structured_only: bool = False) -> bool:
-    """Provider exhaustion, including Claude's spend wall and structured errors.
+    return _quota_failure_reason(text, structured_only=structured_only) is not None
+
+
+def _quota_failure_reason(text: str, *, structured_only: bool = False) -> Optional[str]:
+    """Return the reason shown by a provider exhaustion diagnostic.
 
     Structured output must be an actual error, not a tool result quoting an
     error string. Plain CLI diagnostics remain supported unless
@@ -4071,7 +4077,7 @@ def _quota_exhausted(text: str, *, structured_only: bool = False) -> bool:
             if (_CLAUDE_WEEKLY_LIMIT_RE.match(line.strip())
                     or _DEVIN_FREE_LIMIT_RE.match(line)
                     or any(phrase in line.lower() for phrase in phrases)):
-                return True
+                return _USAGE_LIMIT_REASON
             continue
         if not isinstance(event, dict):
             continue
@@ -4087,13 +4093,13 @@ def _quota_exhausted(text: str, *, structured_only: bool = False) -> bool:
             continue
         if (event.get("type") == "error"
                 and "grok build usage balance exhausted" in str(event.get("message") or "").lower()):
-            return True
+            return _GROK_BALANCE_REASON
         lower = json.dumps(event).lower()
         if _CLAUDE_WEEKLY_LIMIT_RE.search(lower) or any(phrase in lower for phrase in phrases):
-            return True
+            return _USAGE_LIMIT_REASON
         if event.get("error") == "rate_limit" or event.get("api_error_status") == 429:
-            return True
-    return False
+            return _USAGE_LIMIT_REASON
+    return None
 
 
 def _app_server_socket_timeout(text: str) -> bool:
@@ -4153,10 +4159,9 @@ def _classify_launch_failure_log(
     except OSError:
         return None
     lower = text.lower()
-    reason = ""
+    reason = _quota_failure_reason(text)
     retry_at = None
-    if _quota_exhausted(text):
-        reason = "engine usage limit"
+    if reason:
         retry_at = _parse_usage_retry_at(text, now=now)
     elif "http 503" in lower or "upstream connect error" in lower:
         reason = "engine api unavailable"
@@ -4207,8 +4212,9 @@ def _classify_zombie_log(log_path: str, lines: int = ZOMBIE_LOG_SCAN_LINES) -> O
                 or recent.count("not exist or you may not have access") >= 2):
             return "repeated model_not_found"
         # Usage / auth / connectivity failures that would also stall a worker.
-        if _quota_exhausted(tail):
-            return "engine usage limit"
+        quota_reason = _quota_failure_reason(tail)
+        if quota_reason:
+            return quota_reason
         if _zombie_engine_auth_failed(tail):
             return "engine authentication failure"
         if "http 503" in recent or "upstream connect error" in recent:
@@ -4327,7 +4333,7 @@ def _record_launch_failure(
         rec["exit_code"] = exit_code
     if session_id:
         rec["session_id"] = session_id
-    if reason == "engine usage limit":
+    if reason in _QUOTA_FAILURE_REASONS:
         account = _engine_account(engine)
         if account:
             rec["account"] = account
@@ -4350,8 +4356,9 @@ def _record_launch_failure(
         )
     except Exception:
         pass
-    if consecutive >= _LAUNCH_FAILURE_ALERT_STREAK and not rec.get("alerted_ref"):
-        _alert_repeated_launch_failure(rec)
+    if (not rec.get("alerted_ref")
+            and (reason == _GROK_BALANCE_REASON or consecutive >= _LAUNCH_FAILURE_ALERT_STREAK)):
+        _alert_launch_failure(rec)
     return rec
 
 
@@ -4397,8 +4404,8 @@ def _alert_launch_failure_queue(queue: str) -> str:
     return queue
 
 
-def _alert_repeated_launch_failure(rec: Dict[str, Any]) -> str:
-    """File one ticket when a queue's workers keep dying on launch.
+def _alert_launch_failure(rec: Dict[str, Any]) -> str:
+    """File one ticket for a launch failure streak or confirmed Grok balance outage.
 
     Without this the reconciler's only reaction to an engine that is down is a
     cooldown: correct, but entirely silent. The failure record itself is the
@@ -4410,29 +4417,30 @@ def _alert_repeated_launch_failure(rec: Dict[str, Any]) -> str:
     engine = str(rec.get("engine") or "")
     consecutive = int(rec.get("consecutive") or 0)
     reason = str(rec.get("reason") or "worker launch failed")
+    if reason == _GROK_BALANCE_REASON:
+        title = f"{queue}: {reason}"
+        text = (
+            f"{queue}'s Grok worker reported {reason}. WatchTower placed Grok "
+            "in cooldown and will use the default worker if fallback is enabled and available.\n\n"
+            f"  worker log: {rec.get('log') or '(none)'}\n"
+            f"  cooldown until: {rec.get('cooldown_until_human') or '(none)'}"
+        )
+    else:
+        title = f"{queue} workers keep dying on launch ({engine or 'claude'})"
+        text = (
+            f"WatchTower recorded {consecutive} consecutive launch failures for "
+            f"{queue} on {engine or 'claude'}. Classified reason: {reason}.\n\n"
+            f"  last worker log: {rec.get('log') or '(none)'}\n"
+            f"  cooldown until: {rec.get('cooldown_until_human') or '(none)'}\n\n"
+            "Check the engine binary, login, plan, quota, and queue model. "
+            "The streak clears when WatchTower records a successful session on the engine."
+        )
     try:
         from . import queue as _q
         item = _q.enqueue(
-            note=(
-                f"{queue}: {consecutive} consecutive worker launch failures "
-                f"[{engine or 'claude'}] — {reason}"
-            ),
-            title=f"{queue} workers keep dying on launch ({engine or 'claude'})",
-            text=(
-                f"The reconciler has spawned {consecutive} workers in a row for "
-                f"queue {queue} on engine {engine or 'claude'} and every one of "
-                f"them died before it could claim anything. Classified reason: "
-                f"{reason}.\n\n"
-                f"Nothing on {queue} is moving while this lasts, and the "
-                f"reconciler will keep backing off rather than fixing it. Check "
-                f"the engine itself first (binary installed and runnable, login "
-                f"valid, plan active, quota available, queue model accepted "
-                f"by this login):\n"
-                f"  last worker log: {rec.get('log') or '(none)'}\n"
-                f"  cooldown until:  {rec.get('cooldown_until_human') or '(none)'}\n\n"
-                f"Once the engine works again the streak clears on the first "
-                f"worker that establishes a session; no manual reset needed."
-            ),
+            note=f"{queue} [{engine or 'claude'}] — {reason}",
+            title=title,
+            text=text,
             project=_alert_launch_failure_queue(queue),
             source="wt",
             item_type="bug",
@@ -4533,10 +4541,12 @@ def _postmortem_launch_failure(
             text = Path(log_path).read_text(errors="replace")
         except OSError:
             return None
-        if (reason != "engine usage limit"
-                or not _quota_exhausted(text, structured_only=True)):
+        if (reason not in _QUOTA_FAILURE_REASONS
+                or _quota_failure_reason(text, structured_only=True) != reason):
             return None
-    if required_reason and reason != required_reason:
+    if required_reason and reason != required_reason and not (
+        required_reason == _USAGE_LIMIT_REASON and reason in _QUOTA_FAILURE_REASONS
+    ):
         return None
     if cooldown and cooldown.get("reason") == reason:
         return cooldown
@@ -4553,7 +4563,7 @@ def _postmortem_launch_failure(
 
 
 _SWAP_ON_SIGHT_REASONS = frozenset({
-    "engine usage limit",
+    *_QUOTA_FAILURE_REASONS,
     "engine subscription has no access",
     "engine rejected the queue's model",
 })
@@ -4754,7 +4764,7 @@ def _shared_quota_cooldown(
     best_until = 0.0
     for key, rec in data.items():
         if (key == own or not isinstance(rec, dict)
-                or rec.get("reason") != "engine usage limit"
+                or rec.get("reason") not in _QUOTA_FAILURE_REASONS
                 or str(rec.get("engine") or "claude") != engine
                 or not rec.get("account")):
             continue
@@ -4793,7 +4803,7 @@ def _quota_cooldown_lifted(rec: Dict[str, Any], until: float) -> bool:
     per account, not per queue, so the account's live headroom is the evidence.
     The different-reset check keeps a stale pre-limit reading of the SAME
     window from lifting the cooldown into a respawn loop."""
-    if rec.get("reason") != "engine usage limit":
+    if rec.get("reason") not in _QUOTA_FAILURE_REASONS:
         return False
     from . import headroom
     engine = str(rec.get("engine") or "claude")

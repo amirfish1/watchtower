@@ -494,8 +494,9 @@ escalates in four steps as the same failure repeats:
    `engine exited immediately (exit N): <last log line>`. That fallback is the load-bearing
    part: WATCHTOWER-29 was an *unclassified* failure (a half-installed codex
    npm package), and "no phrase matched" used to mean "no cooldown at all".
-3. **Say so.** At `_LAUNCH_FAILURE_ALERT_STREAK` consecutive failures,
-   `_alert_repeated_launch_failure` files a ticket about the outage. A cooldown
+3. **Say so.** A Grok Build balance-exhausted error files a ticket naming HTTP
+   402 on the first failure. For other causes, `_alert_launch_failure` files
+   a ticket at `_LAUNCH_FAILURE_ALERT_STREAK` consecutive failures. A cooldown
    is correct but silent, and silence is what let hermes INTAKE grind for five
    days. The ref is written back onto the failure record, so one outage files
    one ticket however long it lasts; the streak (and the alert) clear when a

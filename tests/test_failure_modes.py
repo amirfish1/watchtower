@@ -32,6 +32,11 @@ import pytest
 
 
 QUEUE = "FAILQ"
+_GROK_BALANCE_MESSAGE = (
+    'Internal error: {\n  "message": "API error (status 402 Payment Required): '
+    'Grok Build usage balance exhausted",\n  "http_status": 402\n}'
+)
+_GROK_BALANCE_REASON = "Grok Build usage balance exhausted (HTTP 402)"
 
 
 # =========================================================================== #
@@ -153,13 +158,9 @@ def test_grok_tool_errors_do_not_report_a_broken_engine(wt_env, tmp_path, stop_r
 @pytest.mark.parametrize("event_type", ["error", "tool_call_update", "text"])
 def test_only_grok_engine_error_reports_exhausted_balance(wt_env, tmp_path, event_type):
     log = tmp_path / "grok.log"
-    log.write_text(json.dumps({
-        "type": event_type,
-        "message": 'Internal error: {\n  "message": "API error (status 402 Payment Required): '
-                   'Grok Build usage balance exhausted",\n  "http_status": 402\n}',
-    }))
+    log.write_text(json.dumps({"type": event_type, "message": _GROK_BALANCE_MESSAGE}))
 
-    expected = {"reason": "engine usage limit", "retry_at": None} if event_type == "error" else None
+    expected = {"reason": _GROK_BALANCE_REASON, "retry_at": None} if event_type == "error" else None
     assert wt_env.workers._classify_launch_failure_log(log) == expected
     assert wt_env.workers._quota_exhausted(log.read_text(), structured_only=True) == (event_type == "error")
 
@@ -542,6 +543,45 @@ def _expire_cooldown(wt_env, queue=QUEUE, engine="codex"):
         rec["cooldown_until"] = time.time() - 1
         rec["failed_at"] = time.time() - 60
         wt_env.workers._save_launch_failures(data)
+
+
+def test_late_grok_balance_failure_falls_back_and_alerts_once(
+    wt_env, fake_bin, tmp_path, monkeypatch
+):
+    fake_bin("claude")
+    fake_bin("grok")
+    monkeypatch.setattr(wt_env.config, "fallback_chain", lambda: ["claude"])
+    wt_env.config.set_engine(QUEUE, "grok")
+    wt_env.config.set_fallback_to_default_worker(QUEUE, True)
+    wt_env.config.set_auto_drain(QUEUE, True)
+    wt_env.config.set_grace_s(QUEUE, 0)
+    wt_env.queue.enqueue(note="work", project=QUEUE, source="test")
+    log = tmp_path / "grok.log"
+    log.write_text(json.dumps({"type": "error", "message": _GROK_BALANCE_MESSAGE}))
+    worker = {
+        "worker_id": "failq-grok-one",
+        "pid": 2**31 - 1,
+        "queue": QUEUE,
+        "engine": "grok",
+        "session_id": "11111111-1111-1111-1111-111111111111",
+        "log": str(log),
+    }
+    wt_env.workers.WORKERS_FILE.write_text(json.dumps({"workers": [worker]}))
+
+    result = wt_env.workers.reconcile_once()
+
+    first = wt_env.workers.active_launch_failure_cooldown(QUEUE, "grok")
+    assert first["consecutive"] == 1
+    assert first["reason"] == _GROK_BALANCE_REASON
+    assert [record["engine"] for record in result["spawned"]] == ["claude"]
+    alert_ref = first["alerted_ref"]
+    assert _GROK_BALANCE_REASON in wt_env.queue.get(alert_ref)["title"]
+
+    _expire_cooldown(wt_env, engine="grok")
+    second = wt_env.workers._postmortem_launch_failure(dict(worker, worker_id="failq-grok-two"))
+    assert second["consecutive"] == 2
+    assert second["alerted_ref"] == alert_ref
+    assert sum(_GROK_BALANCE_REASON in item["title"] for item in wt_env.queue.list_items()) == 1
 
 
 def test_a_queue_with_no_fallback_engine_is_parked_not_looped(wt_env, no_engines):
