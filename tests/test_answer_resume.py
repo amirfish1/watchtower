@@ -546,3 +546,26 @@ def test_held_comment_is_bound_to_its_ticket_claim(wt, tmp_path, monkeypatch):
     assert [(m["ticket"], m["ticket_session"]) for m in parked] == [
         (item["ref"], sid)
     ]
+
+
+def test_answering_a_hold_on_an_orphan_reopened_ticket_returns_it_to_the_pool(wt):
+    """OPS-1714: the orphan reopen keeps the dead session handle; answering a
+    later staffing hold must not leave an in_progress ticket nobody holds."""
+    _cli, q, _workers = wt
+    item = q.enqueue(project="THROUGHPUT", note="work")
+    ref = item["ref"]
+    q.claim_next("w-dead", project="THROUGHPUT",
+                 session_uuid="11111111-2222-3333-4444-555555555555")
+    with q._FileLock(q._lock_path()):
+        data = q._load_unlocked()
+        it = data["items"][0]
+        q._recover_reopen_unlocked(it, q._now_iso(), "worker gone")
+        q._recover_escalate_unlocked(it, q._now_iso(), "unstaffed")
+        q._save_unlocked(data)
+
+    q.answer(ref, "hold cleared", session_id="routines-1")
+
+    got = q.get(ref)
+    assert got["status"] == "open"
+    assert not got.get("claimed_by")
+    assert q.claim_next("w-next", project="THROUGHPUT")["ref"] == ref

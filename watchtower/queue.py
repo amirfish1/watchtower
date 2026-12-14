@@ -10079,7 +10079,10 @@ def _answer_impl(ident: Any, text: str, session_id: str = "", *, by_kind: str = 
                 if (it.get("status") == PARKED_STATUS and it.get("parked")
                         and not stage_retry):
                     _write_pending_answer_unlocked(it, text, now, by_kind=by_kind)
-                elif it.get("status") == "in_progress" and not it.get("claimed_session_id"):
+                elif it.get("status") == "in_progress" and not (
+                        it.get("claimed_session_id") and it.get("claimed_by")):
+                    # An orphan reopen keeps the dead session handle with no
+                    # claimant (OPS-1714); nobody is left to resume.
                     it["status"] = "open"
                     it["claimed_by"] = None
                     it["claimed_machine"] = None
