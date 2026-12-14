@@ -150,6 +150,20 @@ def test_grok_tool_errors_do_not_report_a_broken_engine(wt_env, tmp_path, stop_r
     assert wt_env.workers._classify_launch_failure_log(log) is None
 
 
+@pytest.mark.parametrize("event_type", ["error", "tool_call_update", "text"])
+def test_only_grok_engine_error_reports_exhausted_balance(wt_env, tmp_path, event_type):
+    log = tmp_path / "grok.log"
+    log.write_text(json.dumps({
+        "type": event_type,
+        "message": 'Internal error: {\n  "message": "API error (status 402 Payment Required): '
+                   'Grok Build usage balance exhausted",\n  "http_status": 402\n}',
+    }))
+
+    expected = {"reason": "engine usage limit", "retry_at": None} if event_type == "error" else None
+    assert wt_env.workers._classify_launch_failure_log(log) == expected
+    assert wt_env.workers._quota_exhausted(log.read_text(), structured_only=True) == (event_type == "error")
+
+
 def test_worker_that_dies_unauthenticated_is_recorded_not_registered(wt_env, fake_bin):
     """The headline case: the engine is installed, the login has expired. The
     worker exits immediately; WatchTower must classify it as an auth failure

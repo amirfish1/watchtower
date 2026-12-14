@@ -4085,6 +4085,9 @@ def _quota_exhausted(text: str, *, structured_only: bool = False) -> bool:
                         and isinstance(event["params"].get("error"), dict)))
         if not is_error:
             continue
+        if (event.get("type") == "error"
+                and "grok build usage balance exhausted" in str(event.get("message") or "").lower()):
+            return True
         lower = json.dumps(event).lower()
         if _CLAUDE_WEEKLY_LIMIT_RE.search(lower) or any(phrase in lower for phrase in phrases):
             return True
