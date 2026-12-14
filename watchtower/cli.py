@@ -1082,6 +1082,17 @@ def cmd_add(args: argparse.Namespace) -> int:
 
 
 def _cmd_add(args: argparse.Namespace) -> int:
+    from . import config
+
+    customer_report = (getattr(args, "customer_report", "") or "").strip()
+    if not customer_report and config.require_customer_report(q._norm_project(args.queue)):
+        print(f"error: {args.queue} requires --customer-report with the original customer report ID or link. "
+              "File an internal audit finding in the internal queue.", file=sys.stderr)
+        return 1
+    if customer_report and (len(customer_report) > 1000 or any(c.isspace() for c in customer_report)):
+        print("error: --customer-report requires a single report ID or link, not the message text", file=sys.stderr)
+        return 1
+
     if getattr(args, "run", False):
         conflict = ("--claim" if getattr(args, "claim", False) else
                     "--group-parent" if getattr(args, "group_parent", False) else "")
@@ -1109,12 +1120,16 @@ def _cmd_add(args: argparse.Namespace) -> int:
                 "notifications sent before it's known/registered will fail",
                 file=sys.stderr,
             )
+    note = args.note or args.title or ""
+    ticket_text = args.text or ""
+    if customer_report and (note or ticket_text):
+        ticket_text = f"Customer report reference: {customer_report}\n\n{ticket_text or note}"
     try:
         item = q.enqueue(
             project=args.queue,
             title=args.title or "",
-            note=args.note or (args.title or ""),
-            text=args.text or "",
+            note=note,
+            text=ticket_text,
             url=args.url or "",
             lane=args.lane,
             source="wt",
@@ -5957,6 +5972,9 @@ def cmd_config(args: argparse.Namespace) -> int:
         enabled = args.headroom_dispatch == "on"
         config.set_headroom_dispatch(args.queue, enabled)
         changed.append(f"headroom_dispatch={'on' if enabled else 'off'}")
+    if getattr(args, "require_customer_report", None) is not None:
+        config.set_require_customer_report(q._norm_project(args.queue), args.require_customer_report == "on")
+        changed.append(f"require_customer_report={args.require_customer_report}")
     if getattr(args, "notify_events", None) is not None:
         raw = str(args.notify_events).strip().lower()
         if raw == "default":
@@ -7921,6 +7939,8 @@ def build_parser() -> argparse.ArgumentParser:
         subparser.add_argument("--note", default="")
         subparser.add_argument("--text", default="")
         subparser.add_argument("--url", default="")
+        subparser.add_argument("--customer-report", default="", metavar="ID_OR_LINK",
+                               help="reference to the original customer report, without its message text")
         subparser.add_argument("--lane", default="normal", choices=list(q.VALID_LANES))
         subparser.add_argument("--depth", default="", choices=list(q.VALID_DEPTHS) + [""],
                                help="every ticket requires thorough investigation, a "
@@ -9206,6 +9226,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "changed). off = always launch on the queue engine. "
                         "Unset inherits CCC spawn-defaults "
                         "worker_headroom_dispatch (default off)")
+    s.add_argument("--require-customer-report", choices=["on", "off"],
+                   help="require an original customer report reference for wt add and wt take on this queue")
     s.add_argument("--notify-events", default=None, dest="notify_events",
                    help="comma-separated events a ticket's submitter is "
                         "notified about after wt add --subscribe: claimed,closed,needs_input,"

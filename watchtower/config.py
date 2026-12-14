@@ -377,6 +377,16 @@ def get_queue_config(queue: str) -> Dict[str, Any]:
     return dict(_queue_entry(queue))
 
 
+def require_customer_report(queue: str) -> bool:
+    return _queue_entry(queue).get("require_customer_report") is True
+
+
+def set_require_customer_report(queue: str, enabled: bool) -> None:
+    data = _load()
+    data.setdefault(queue, {})["require_customer_report"] = enabled
+    _save(data)
+
+
 def set_backend(queue: str, backend: str) -> Dict[str, Any]:
     backend = str(backend or "file").strip().lower()
     if backend not in VALID_BACKENDS:

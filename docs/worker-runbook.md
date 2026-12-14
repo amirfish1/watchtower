@@ -124,6 +124,15 @@ The audit (Tier 2):
 
 ## Definition of done
 
+### Filing customer reports
+
+Put a report in the customer queue when the customer explicitly raised the
+issue. For manual filing to a queue configured with
+`wt config -q QUEUE --require-customer-report on`, pass `--customer-report`
+with the original report's message ID or link. Use a reference without
+copying the message. File discoveries made during an internal audit in the
+internal queue, even when the repair involves a customer.
+
 ### Read related work before implementing (WT-83)
 
 Every successful `wt claim` includes `related` in JSON, or a related-work list

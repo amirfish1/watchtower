@@ -978,6 +978,31 @@ def test_cli_enqueue_and_status(store, capsys):
     assert "CLOSED: CLI-1" in out
 
 
+def test_cli_customer_queue_requires_original_report_reference(store, capsys):
+    import watchtower.queue as q
+    from watchtower.cli import main
+
+    assert main(["config", "-q", "REPORTED", "--require-customer-report", "on"]) == 0
+    capsys.readouterr()
+    audit_filing = ["add", "-q", "reported", "--title", "Audit follow-up", "--no-dispatch"]
+    assert main(audit_filing) == 1
+    assert "File an internal audit finding in the internal queue." in capsys.readouterr().err
+    assert main(["take", "-q", "REPORTED", "--title", "Audit follow-up"]) == 1
+    assert main([*audit_filing, "--customer-report", "the whole message"]) == 1
+    assert q.list_items(project="REPORTED") == []
+
+    assert main([
+        "add", "-q", "REPORTED", "--title", "Customer issue", "--text", "Customer-facing symptom",
+        "--customer-report", "sms:original-message-id", "--no-dispatch",
+    ]) == 0
+    item = q.get("REPORTED-1")
+    assert item["note"] == "Customer issue"
+    assert item["text"] == "Customer report reference: sms:original-message-id\n\nCustomer-facing symptom"
+
+    assert main(["add", "-q", "INTERNAL", "--title", "Audit follow-up", "--no-dispatch"]) == 0
+    assert q.get("INTERNAL-1")["note"] == "Audit follow-up"
+
+
 def test_cli_edit_patches_fields_without_refiling(store, capsys):
     import watchtower.queue as q
     from watchtower.cli import main
