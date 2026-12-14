@@ -592,3 +592,18 @@ wt block REF --worker ID --question "Raise babysit-queue function memory from 10
 - `--prev-value` is required and the `--undo` must contain it (the exact edit that restores it).
 - Only a dollar figure at or under the cap is exempt from the floor; stripe, refund,
   invoice, price or charge words still veto. Check with `wt gate-check REF`.
+
+### Optional owner escalation review
+
+An operator can install an executable at
+`~/.config/watchtower/before-owner-block`. The CLI passes one JSON object
+on stdin with `ticket`, `worker`, `question` and `still_needs_owner`. Keep
+questions private. Exit zero to allow normal processing or return nonzero
+with actionable feedback on stderr. Errors and timeouts (15 seconds) stop
+the write. Explicit external waits and implicit awaiting-client waits skip
+review. Without the executable the CLI behaves as before.
+
+After a rejection, follow the feedback within the existing authorization.
+If an owner decision remains necessary, retry with
+`--still-needs-owner "what was tried and what only the owner can decide"`.
+The hook reviews the retry too. Review never grants permission.

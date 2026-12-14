@@ -3500,6 +3500,28 @@ def cmd_landing_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def _review_owner_block(args: argparse.Namespace) -> None:
+    """Optional operator-installed review before any owner wait is written."""
+    target = getattr(args, "wait_on", "")
+    if target == "external" or (not target and getattr(args, "kind", "") == "awaiting-client"):
+        return
+    hook = Path.home() / ".config" / "watchtower" / "before-owner-block"
+    if not hook.exists():
+        return
+    reason = getattr(args, "still_needs_owner", "").strip()
+    data = {"ticket": args.ref, "question": args.question, "worker": args.worker,
+            "still_needs_owner": reason}
+    try:
+        result = subprocess.run([str(hook)], input=json.dumps(data), text=True,
+                                capture_output=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f"owner review unavailable: {exc}") from exc
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or "owner review rejected the block")
+    if reason and reason not in args.question:
+        args.question += "\nReason for escalation: " + reason
+
+
 def cmd_block(args: argparse.Namespace) -> int:
     """A worker parks a ticket that needs a human decision (WT-28). Stays
     in_progress, bound to its session; flagged needs_input with a question.
@@ -3530,6 +3552,7 @@ def cmd_block(args: argparse.Namespace) -> int:
             return 1
         commit = verified
     try:
+        _review_owner_block(args)
         item = q.block(
             args.ref, session_id=args.worker,
             question=args.question, progress=args.progress,
@@ -8482,6 +8505,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--major-detail", dest="major_detail", default="",
                    help="required with --weight major: one concrete sentence (>=40 chars) on what goes "
                         "wrong or what exactly only the owner can do; vague words are rejected")
+    s.add_argument("--still-needs-owner", default="",
+                   help="evidence for escalating after local review of an owner block")
     s.add_argument("--wait-on", dest="wait_on", default="", choices=["owner", "external"],
                    help="who must decide: owner = a decision only the owner "
                         "can make (red 'needs you'); external = a client/studio/vendor "
