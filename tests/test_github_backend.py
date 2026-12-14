@@ -763,6 +763,35 @@ def _memo_backend(tmp_path, monkeypatch, issues, **kwargs):
     return backend, raw, conversions, usage_dir
 
 
+def test_owner_filter_reads_past_the_shared_open_snapshot_limit(tmp_path, monkeypatch):
+    _install_fake_gh(tmp_path, monkeypatch)
+    config, q = _reload_isolated(tmp_path, monkeypatch)
+    config.set_backend("GHI", "github")
+    config.set_github_repo("GHI", "test-owner/test-repo")
+    _drainable(config)
+    from tests.legacy_blocks import block as legacy_block
+
+    refs = [q.enqueue(project="GHI", note=f"Issue {i}")["ref"] for i in range(3)]
+    legacy_block(q, refs[-1], question="Use the new design?", wait_on="owner")
+    backend = q._github_backend_for_project("GHI")
+    raw = backend._list_issues("open")
+    capped = raw[:2]
+    monkeypatch.setenv("WATCHTOWER_GH_LIST_LIMIT", "2")
+    monkeypatch.setattr(backend, "_list_issues", lambda state, **kw: capped if state == "open" else [])
+    requested = []
+
+    def fetch(args):
+        requested.append(int(args[args.index("--limit") + 1]))
+        return json.dumps(raw)
+
+    monkeypatch.setattr(backend, "_run", fetch)
+    assert len(backend.list_items()) == 2
+    assert [item["ref"] for item in backend.list_items(needs_owner=True)] == refs[-1:]
+    assert [item["ref"] for item in backend.list_items(needs_owner=True)] == refs[-1:]
+    assert len(backend.list_items()) == 2
+    assert requested == [4]
+
+
 def test_list_items_memo_reuses_unchanged_listing(tmp_path, monkeypatch):
     """WT-16: a tick lists each queue dozens of times off one cached issue
     list; the converted result is reused, and callers get private copies."""

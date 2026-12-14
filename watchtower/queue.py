@@ -277,6 +277,17 @@ def current_wait(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if str(w.get("block_at") or "") != str(item.get("blocked_at") or ""):
         return None
     return w
+
+
+def ticket_needs_owner(item: Dict[str, Any]) -> bool:
+    """Whether the current ticket block requires an owner decision."""
+    from .owner_view import classify
+
+    return bool(item.get("needs_input") and item.get("status") != "closed"
+                and not item.get("closed_at") and not item.get("duplicate_of")
+                and classify(item) == "owner")
+
+
 DEP_VERDICTS = ("ok", "waiting", "stuck")
 # ``pending_answer.state`` (WT-28). ``none`` = no record; ``affinity_expired``
 # is projection-only (``affinity`` past its reservation), never stored.
@@ -2656,6 +2667,7 @@ def list_items(
     snapshot_only: bool = False,
     readonly: bool = False,
     require_complete_open: bool = False,
+    needs_owner: bool = False,
 ) -> List[Dict[str, Any]]:
     """List tickets; snapshot_only is a best-effort local hint, never write authority.
 
@@ -2664,6 +2676,7 @@ def list_items(
     never modify a returned ticket; an unscoped copy costs ~0.25 s.
     ``require_complete_open=True`` rejects a potentially capped GitHub open
     list. Combine it with ``fresh=True, strict=True`` for release decisions.
+    ``needs_owner=True`` selects only outstanding owner decisions.
     """
     if project:
         backend = _github_backend_for_project(project)
@@ -2673,10 +2686,11 @@ def list_items(
                 **({"blocked_only": True} if blocked_only else {}),
                 **({"snapshot_only": True} if snapshot_only else {}),
                 **({"require_complete_open": True} if require_complete_open else {}),
+                **({"needs_owner": True} if needs_owner else {}),
             )
     # Scoped readers need private results, not a private copy of every queue's
     # archive. The normalized memo is immutable to this filtering operation.
-    scoped = bool(project or status or lane)
+    scoped = bool(project or status or lane or needs_owner)
     data = _load_unlocked(strict=strict or raise_on_error,
                           **({"readonly": True} if blocked_only or scoped or readonly else {}))
     items = data.get("items", [])
@@ -2698,6 +2712,8 @@ def list_items(
     if project:
         proj = _norm_project(project)
         items = [it for it in items if it.get("project") == proj]
+    if needs_owner:
+        items = [it for it in items if ticket_needs_owner(it)]
     if scoped and not blocked_only and not readonly:
         import copy
         items = copy.deepcopy(items)
@@ -2712,6 +2728,7 @@ def list_items(
                             **({"blocked_only": True} if blocked_only else {}),
                             **({"snapshot_only": True} if snapshot_only else {}),
                             **({"require_complete_open": True} if require_complete_open else {}),
+                            **({"needs_owner": True} if needs_owner else {}),
                         )
                     )
                 except Exception as e:

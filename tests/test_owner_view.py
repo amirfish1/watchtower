@@ -93,6 +93,37 @@ def test_current_wait_beats_a_stale_owner_question(env):
     assert q.get(ref)["needs_input"] and view["blocked"] == 1
 
 
+def test_list_needs_owner_uses_current_wait_on_both_backends(env):
+    q, _cli, _answers, _owner_view, name = env
+    refs = {kind: _ticket(q, name, kind, worker="w-" + kind) for kind in
+            ("owner", "external", "worker", "dependency", "unclassified", "answered", "closed", "pitch")}
+    for kind in ("owner", "external", "worker", "dependency", "answered", "closed"):
+        legacy_block(q, refs[kind], session_id="w-" + kind, question="Current question?",
+                     wait_on=kind if kind in q.WAIT_ON else "owner")
+    legacy_block(q, refs["unclassified"], session_id="w-unclassified", question="Historical question?")
+    legacy_block(q, refs["pitch"], session_id="w-pitch", question="Approve pitch?", kind="rationale")
+    q.answer(refs["answered"], "Proceed")
+    q.close(refs["closed"], resolution="finished")
+    assert {it["ref"] for it in q.list_items(project=name)} == set(refs.values())
+    expected = {refs["owner"], refs["pitch"]}
+    assert {it["ref"] for it in q.list_items(project=name, needs_owner=True)} == expected
+    assert {it["ref"] for it in q.list_items(needs_owner=True)} == expected
+    assert q.list_items(status="closed", project=name, needs_owner=True) == []
+    assert {it["ref"] for it in q.list_items(project=name)} == set(refs.values())
+    legacy_wait(q, refs["owner"], "worker")
+    assert {it["ref"] for it in q.list_items(project=name, needs_owner=True)} == {refs["pitch"]}
+
+
+def test_old_wait_generation_cannot_imply_owner():
+    from watchtower.queue import ticket_needs_owner
+
+    item = {"status": "awaiting_answer", "needs_input": True, "blocked_at": "new",
+            "wait": {"on": "owner", "block_at": "old"}}
+    assert not ticket_needs_owner(item)
+    item["wait"]["block_at"] = "new"
+    assert ticket_needs_owner(item)
+
+
 def test_owner_context_is_stored_and_needs_a_time_zone(env):
     q, _cli, _a, ov, name = env
     ref = _ticket(q, name)

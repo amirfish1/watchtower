@@ -3490,8 +3490,11 @@ class GitHubIssuesBackend:
         blocked_only: bool = False,
         snapshot_only: bool = False,
         require_complete_open: bool = False,
+        needs_owner: bool = False,
     ) -> List[Dict[str, Any]]:
         from . import usage
+        if needs_owner and status == "closed":
+            return []
         open_raw = (
             self._list_issues("open", fresh=fresh, strict=strict,
                               **({"snapshot_only": True} if snapshot_only else {}))
@@ -3502,7 +3505,7 @@ class GitHubIssuesBackend:
         closed_raw = (
             self._list_issues("closed", fresh=fresh, strict=strict,
                               **({"snapshot_only": True} if snapshot_only else {}))
-            if status in (None, "closed") else None
+            if not needs_owner and status in (None, "closed") else None
         )
         # A tick lists every GitHub queue dozens of times off the same cached
         # issue lists (WT-16). Reuse the converted result while the raw lists
@@ -3511,7 +3514,7 @@ class GitHubIssuesBackend:
         from . import github_pipeline
         memo_key = (
             # OPS-201: a sidecar-only transition changes eligibility too.
-            self._memo_config(), status, lane, blocked_only, github_pipeline.signature(),
+            self._memo_config(), status, lane, blocked_only, needs_owner, github_pipeline.signature(),
         )
         # The converted items (before usage) depend only on the raw lists, the
         # config and the sidecar; usage ledgers change far more often (any
@@ -3543,6 +3546,18 @@ class GitHubIssuesBackend:
             return items
         valid_until = now + _LIST_ITEMS_MEMO_TTL_S
         issues: List[Dict[str, Any]] = list(open_raw or [])
+        if needs_owner and not snapshot_only and len(issues) >= _list_limit():
+            # The work snapshot can omit older open tickets. Widen this read
+            # independently so it never changes the scheduler's list cache.
+            limit = _list_limit()
+            while len(issues) >= limit:
+                limit *= 2
+                issues = json.loads(self._run([
+                    "issue", "list", *self._repo_args(), "--state", "open",
+                    "--json", _LIST_JSON_FIELDS, "--limit", str(limit),
+                ]))
+                if not isinstance(issues, list):
+                    raise GitHubBackendError("gh issue list returned a non-list")
         if self.auto_drain and self.grace_s > 0:
             for issue in issues:
                 age = _age_seconds(issue.get("createdAt"))
@@ -3578,6 +3593,9 @@ class GitHubIssuesBackend:
             items = [it for it in items if it.get("status") == status]
         if lane:
             items = [it for it in items if it.get("lane") == lane]
+        if needs_owner:
+            from .queue import ticket_needs_owner
+            items = [it for it in items if ticket_needs_owner(it)]
         bases = sorted(items, key=lambda it: int(it.get("number", 0)))
         items = [self._attach_usage(_copy_listed_item(it)) for it in bases]
         if len(self._LIST_ITEMS_MEMO) >= 512:
