@@ -3487,6 +3487,112 @@ def _worker_pid_identity(w: Dict[str, Any], pid: int) -> str:
     return "match" if engine_bin and engine_bin in head else "mismatch"
 
 
+def cgroup_contains(proc_cgroup_text: str, unit_rel: str) -> bool:
+    """True when a /proc/<pid>/cgroup body is already inside ``unit_rel``.
+
+    ``unit_rel`` is the path systemd reports (``/user.slice/.../watchtower.service``).
+    A child cgroup of that unit counts; a sibling service does not.
+    """
+    unit_rel = str(unit_rel or "").strip()
+    if not unit_rel or unit_rel == "/":
+        return False
+    if not unit_rel.startswith("/"):
+        unit_rel = "/" + unit_rel
+    prefix = unit_rel + "/"
+    for line in str(proc_cgroup_text or "").splitlines():
+        path = line.strip().split(":", 2)[-1]
+        if path == unit_rel or path.startswith(prefix):
+            return True
+    return False
+
+
+def migrate_pid_to_cgroup(pid: int, current_text: str, dest_rel: str, write_pid) -> str:
+    """Move ``pid`` into ``dest_rel`` unless it is already there.
+
+    Returns ``already``, ``moved``, or ``skipped:<reason>``. ``write_pid``
+    performs the write and may raise ``OSError``.
+    """
+    if int(pid or 0) <= 0:
+        return "skipped:no-pid"
+    if not str(dest_rel or "").strip():
+        return "skipped:no-unit-cgroup"
+    if cgroup_contains(current_text, dest_rel):
+        return "already"
+    try:
+        write_pid(int(pid))
+    except OSError as exc:
+        return f"skipped:{type(exc).__name__}"
+    return "moved"
+
+
+_CACHED_WT_CGROUP_PROCS = ""
+
+
+def _watchtower_cgroup_procs_path() -> str:
+    """cgroup.procs of the running watchtower.service, or "" when unknown.
+
+    That unit is KillMode=process. A worker spawned by ``wt add`` inside a
+    Type=oneshot service stays in the oneshot's cgroup, and the default
+    KillMode=control-group signals it the moment the filer exits — the same
+    second SPAWN is logged, before the first claim (OPS-1759).
+    """
+    global _CACHED_WT_CGROUP_PROCS
+    if _CACHED_WT_CGROUP_PROCS:
+        return _CACHED_WT_CGROUP_PROCS
+    try:
+        result = subprocess.run(
+            ["systemctl", "--user", "show", "watchtower.service",
+             "-p", "ControlGroup", "--value"],
+            capture_output=True, text=True, timeout=2,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    rel = (result.stdout or "").strip()
+    if result.returncode != 0 or not rel or rel == "/":
+        return ""
+    if not rel.startswith("/"):
+        rel = "/" + rel
+    procs = "/sys/fs/cgroup" + rel + "/cgroup.procs"
+    if os.path.exists(procs):
+        _CACHED_WT_CGROUP_PROCS = procs
+    return _CACHED_WT_CGROUP_PROCS if os.path.exists(procs) else ""
+
+
+def protect_spawned_worker_cgroup(pid: int) -> str:
+    """Move one just-spawned worker into watchtower.service. Never raises."""
+    pid = int(pid or 0)
+    if pid <= 0:
+        return "skipped:no-pid"
+    try:
+        with open(f"/proc/{pid}/cgroup") as handle:
+            current = handle.read()
+    except OSError as exc:
+        return f"skipped:{type(exc).__name__}"
+    procs = _watchtower_cgroup_procs_path()
+    if not procs:
+        return "skipped:no-unit-cgroup"
+    rel = procs[len("/sys/fs/cgroup"):] if procs.startswith("/sys/fs/cgroup") else ""
+    if rel.endswith("/cgroup.procs"):
+        rel = rel[: -len("/cgroup.procs")]
+
+    def write_pid(value: int) -> None:
+        with open(procs, "w") as handle:
+            handle.write(str(value))
+
+    return migrate_pid_to_cgroup(pid, current, rel, write_pid)
+
+
+def _protect_spawned_worker_cgroup(pid: int, worker_id: str, queue: str) -> str:
+    result = protect_spawned_worker_cgroup(pid)
+    if result != "already":
+        try:
+            from .queue import _log
+            _log("SPAWN_CGROUP", f"worker_id={worker_id} pid={pid} {result}", queue=queue)
+        except Exception:
+            pass
+    return result
+
+
 def _signal_worker(pid: int, sig: int) -> str:
     """Signal a worker and everything it started; returns the scope used.
 
@@ -9324,6 +9430,11 @@ def spawn_workers(
             if launch_failures is not None:
                 launch_failures.append(failure)
             continue
+        # Leave the filer's cgroup before anything else. A oneshot that
+        # called wt add exits as soon as this function returns, and its
+        # default KillMode=control-group would signal this process before
+        # the first claim (OPS-1759).
+        _protect_spawned_worker_cgroup(proc.pid, worker_id, queue)
         # SPAWN is emitted only after observation (and, for a fleet pass,
         # after staffing other queues). Record actual process creation too,
         # otherwise those audit timestamps misrepresent enqueue-to-start.
@@ -9446,6 +9557,7 @@ def spawn_run_once_worker(
     finally:
         logf.close()
         _close_fd_quiet(child_stdin_fd)
+    _protect_spawned_worker_cgroup(proc.pid, worker_id, queue)
     if fifo_path is not None:
         if not write_to_worker_fifo(fifo_path, goal, engine=engine,
                                     timeout_s=_goal_write_timeout_s()):
