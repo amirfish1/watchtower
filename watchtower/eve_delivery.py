@@ -3,7 +3,13 @@ from contextlib import closing
 from datetime import datetime
 import json
 from pathlib import Path
+import re
 import sqlite3
+
+
+_BOUNDARY = ("close", "closed", "reopen", "reopened")
+_LEFT_OUT = re.compile(r"([A-Za-z][A-Za-z ]{0,40}?) was left out", re.I)
+_PROVIDER = re.compile(r"\b[A-Z0-9]{16,}\b")
 
 
 def _rows(path):
@@ -17,6 +23,13 @@ def _ms(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000
 
 
+def _kind(event):
+    by = event.get("by")
+    if isinstance(by, dict):
+        return str(by.get("kind") or "")
+    return ""
+
+
 def check_close(store, before, after):
     """Run at the SQLite write boundary, including accept, force and bulk closes."""
     tenant = before.get("client_id")
@@ -27,19 +40,7 @@ def check_close(store, before, after):
         return
     ref = before["ref"]
     try:
-        config = json.loads(policy.read_text())
-        if tenant not in config["clients"]:
-            return
-        data = Path(config["data"])
-        requests = [r for r in _rows(data / "requests.jsonl")
-                    if r.get("tenantId") == tenant and (r.get("ticketRef") or "").split(":")[0] == ref]
-        seed = data / "intake-seeds" / (tenant + ".json")
-        if not requests and seed.exists():
-            requests = [r for r in json.loads(seed.read_text())["requests"]
-                        if r.get("tenantId") == tenant and (r.get("ticketRef") or "").split(":")[0] == ref]
-        if requests and all(r.get("fromTeam") is True for r in requests):
-            return
-        if len(requests) == 1 and _confirmed(data, before, requests[0]):
+        if _basis(policy, before):
             return
     except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error) as exc:
         raise ValueError(f"{ref}: cannot verify Eve delivery. Reconcile privately before closing.") from exc
@@ -47,8 +48,55 @@ def check_close(store, before, after):
                      "receipt before any send. Use --final only for an authorized, verified result.")
 
 
-def _confirmed(data, ticket, request):
-    tenant, ref = ticket["client_id"], ticket["ref"]
+def close_basis(store, ticket):
+    """Read-only close reason: owner-handled, receipt, final, staff, or ''."""
+    policy = store.with_suffix(".eve-delivery.json")
+    if not policy.exists() or not ticket.get("client_id"):
+        return ""
+    return _basis(policy, ticket)
+
+
+def _basis(policy, ticket):
+    config = json.loads(policy.read_text())
+    if ticket.get("client_id") not in config["clients"]:
+        return ""
+    data = Path(config["data"])
+    ref = ticket["ref"]
+    tenant = ticket["client_id"]
+    requests = [r for r in _rows(data / "requests.jsonl")
+                if r.get("tenantId") == tenant and (r.get("ticketRef") or "").split(":")[0] == ref]
+    seed = data / "intake-seeds" / (tenant + ".json")
+    if not requests and seed.exists():
+        requests = [r for r in json.loads(seed.read_text())["requests"]
+                    if r.get("tenantId") == tenant and (r.get("ticketRef") or "").split(":")[0] == ref]
+    if requests and all(r.get("fromTeam") is True for r in requests):
+        return "staff"
+    if len(requests) != 1:
+        return ""
+    return _request_basis(data, ticket, requests[0])
+
+
+def _request_basis(data, ticket, request):
+    route = _route(data, ticket, request)
+    if route is None:
+        return ""
+    # A subject the coordinator says was left out is never treated as covered
+    # by a combined customer delivery, even when that answer also cites one.
+    if _owner_claim(ticket, request):
+        transport, chat = route
+        created = request.get("createdAt") or ticket.get("created_at")
+        if _seen_after(data, transport, chat, _ms(created)):
+            return "owner-handled"
+        return ""
+    if _final_proof(data, ticket, request, route):
+        return "final"
+    if _reconciled(data, ticket, request, route):
+        return "receipt"
+    return ""
+
+
+def _route(data, ticket, request):
+    tenant = ticket["client_id"]
     routes = []
     for channel in ("imessage", "whatsapp"):
         links = data / (channel + "-links.json")
@@ -58,24 +106,144 @@ def _confirmed(data, ticket, request):
     if request.get("chatId") or request.get("transport"):
         routes = [r for r in routes if r == (request.get("transport"), request.get("chatId"))]
     if len(routes) != 1:
-        return False
-    transport, chat = routes[0]
+        return None
+    return routes[0]
+
+
+def _since(ticket, data, transport, chat, *, honor_handoff):
+    """Anchor for a receipt. System reopens are administrative and do not move it.
+
+    A later handoff still invalidates a plain finalDelivery. An answer that cites
+    a provider id keeps the original send time, so that handoff does not erase it.
+    """
     since = _ms(ticket["created_at"])
-    for event in ticket.get("history", []):
-        if event.get("event") in ("close", "closed", "reopen", "reopened"):
-            since = max(since, _ms(event["at"]))
-    for row in _rows(data / (transport + "-outbox.jsonl")):
-        if (row.get("tenantId") == tenant and row.get("chatId") == chat and row.get("handoff")
-                and row.get("live") and ref in [row.get("ticketRef"), *(row.get("ticketRefs") or [])]):
-            since = max(since, _ms(row["at"]))
-    uri = (data / "worker-updates.sqlite").as_uri() + "?mode=ro"
+    for event in ticket.get("history") or []:
+        if not isinstance(event, dict) or event.get("event") not in _BOUNDARY:
+            continue
+        if _kind(event) == "system":
+            continue
+        at = event.get("at")
+        if isinstance(at, str) and at:
+            since = max(since, _ms(at))
+    if honor_handoff:
+        path = data / (transport + "-outbox.jsonl")
+        ref = ticket["ref"]
+        if path.exists():
+            for row in _rows(path):
+                refs = [row.get("ticketRef"), *(row.get("ticketRefs") or [])]
+                if (row.get("tenantId") == ticket["client_id"] and row.get("chatId") == chat
+                        and row.get("handoff") and row.get("live") and ref in refs):
+                    since = max(since, _ms(row["at"]))
+    return since
+
+
+def _answers(ticket):
+    for event in ticket.get("history") or []:
+        if isinstance(event, dict) and event.get("event") == "answer":
+            text = event.get("text")
+            if isinstance(text, str):
+                yield text
+
+
+def _owner_claim(ticket, request):
+    title = str(request.get("title") or "")
+    return any(_left_out_matches(text, title) for text in _answers(ticket))
+
+
+def _left_out_matches(text, title):
+    match = _LEFT_OUT.search(text)
+    if not match:
+        return False
+    low = text.lower()
+    if "answered" not in low or "directly" not in low:
+        return False
+    words = [word for word in re.findall(r"[A-Za-z]+", match.group(1)) if len(word) > 3]
+    if not words:
+        return False
+    return all(word.lower() in title.lower() for word in words)
+
+
+def _provider_ids(ticket):
+    found = []
+    for text in _answers(ticket):
+        if "covers this ticket" not in text.lower():
+            continue
+        for provider_id in _PROVIDER.findall(text):
+            if provider_id not in found:
+                found.append(provider_id)
+    return found
+
+
+def _seen_after(data, transport, chat, after_ms):
+    path = data / (transport + "-seen.json.sqlite")
+    if not path.exists():
+        return False
+    uri = path.as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
-        for (raw,) in db.execute("SELECT result FROM worker_updates WHERE result LIKE '%finalDelivery%'"):
+        row = db.execute(
+            "SELECT 1 FROM events WHERE chat = ? AND phase = 'done' AND received > ? LIMIT 1",
+            (chat, after_ms),
+        ).fetchone()
+    return row is not None
+
+
+def _cited_on_outbox(data, transport, tenant, chat, ids):
+    path = data / (transport + "-outbox.jsonl")
+    if not path.exists():
+        return []
+    wanted = set(ids)
+    found = []
+    for row in _rows(path):
+        mids = row.get("messageIds")
+        if (row.get("tenantId") != tenant or row.get("chatId") != chat or row.get("live") is not True
+                or row.get("delivery") is not True or not isinstance(mids, list)):
+            continue
+        for provider_id in mids:
+            if provider_id in wanted and provider_id not in found:
+                found.append(provider_id)
+    return found
+
+
+def _result_matches(data, *, chat, since, ids, final):
+    path = data / "worker-updates.sqlite"
+    if not path.exists():
+        return False
+    uri = path.as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+        if final is not None:
+            query, args = "SELECT result FROM worker_updates WHERE result LIKE '%finalDelivery%'", ()
+        else:
+            query = "SELECT result FROM worker_updates WHERE " + " OR ".join("result LIKE ?" for _ in ids)
+            args = tuple("%" + provider_id + "%" for provider_id in ids)
+        for (raw,) in db.execute(query, args):
             result = json.loads(raw)
-            ids = result.get("messageIds")
-            if (result.get("finalDelivery") == dict(tenantId=tenant, transport=transport, ref=ref)
-                    and result.get("chatId") == chat and result.get("ok") is True and result.get("live") is True
-                    and result.get("confirmedAt", 0) > since and isinstance(ids, list) and ids
-                    and all(isinstance(i, str) and i.strip() for i in ids)):
+            mids = result.get("messageIds")
+            if not (result.get("chatId") == chat and result.get("ok") is True and result.get("live") is True
+                    and result.get("confirmedAt", 0) > since and isinstance(mids, list) and mids
+                    and all(isinstance(mid, str) and mid.strip() for mid in mids)):
+                continue
+            if final is not None:
+                if result.get("finalDelivery") == final:
+                    return True
+            elif any(provider_id in mids for provider_id in ids):
                 return True
     return False
+
+
+def _final_proof(data, ticket, request, route):
+    transport, chat = route
+    since = _since(ticket, data, transport, chat, honor_handoff=True)
+    final = dict(tenantId=ticket["client_id"], transport=transport, ref=ticket["ref"])
+    return _result_matches(data, chat=chat, since=since, ids=(), final=final)
+
+
+def _reconciled(data, ticket, request, route):
+    ids = _provider_ids(ticket)
+    if not ids:
+        return False
+    transport, chat = route
+    cited = _cited_on_outbox(data, transport, ticket["client_id"], chat, ids)
+    if not cited:
+        return False
+    since = _since(ticket, data, transport, chat, honor_handoff=False)
+    return _result_matches(data, chat=chat, since=since, ids=cited, final=None)

@@ -929,3 +929,189 @@ def test_eve_close_needs_final_provider_receipt_even_on_force(wt, tmp_path):
         q.close(ref)
     outbox.write_text("")
     assert q.close(ref)["status"] == "closed"
+
+
+def _eve_fixture(q, tmp_path, *, title, history, seen_at=None):
+    import sqlite3
+    import time
+
+    item = q.enqueue(project="TEST", note="customer", source="test", client_id="sample")
+    ref = item["ref"]
+    q._db_path().with_suffix(".eve-delivery.json").write_text(json.dumps(
+        dict(data=str(tmp_path), clients=["sample"])))
+    created = item["created_at"]
+    request = dict(tenantId="sample", ticketRef=ref, chatId="group", transport="whatsapp",
+                   title=title, createdAt=created)
+    (tmp_path / "requests.jsonl").write_text(json.dumps(request))
+    (tmp_path / "whatsapp-links.json").write_text('{"group":"sample"}')
+    (tmp_path / "whatsapp-outbox.jsonl").write_text("")
+    db = sqlite3.connect(tmp_path / "worker-updates.sqlite")
+    db.execute("CREATE TABLE IF NOT EXISTS worker_updates(result TEXT)")
+    db.commit()
+    db.close()
+    if seen_at is not None:
+        seen = sqlite3.connect(tmp_path / "whatsapp-seen.json.sqlite")
+        seen.execute("CREATE TABLE events(chat TEXT, phase TEXT, received INTEGER)")
+        seen.execute("INSERT INTO events VALUES ('group', 'done', ?)", (seen_at,))
+        seen.commit()
+        seen.close()
+    stored = q.get(ref)
+    stored["history"] = list(stored.get("history") or []) + history
+    with q._FileLock(q._lock_path()):
+        q.migrate_store()
+        conn = q._connect(q._db_path())
+        with conn:
+            conn.execute(q._ITEM_UPSERT, q._item_row(stored))
+        conn.close()
+    return ref, int(time.time() * 1000)
+
+
+def test_eve_system_reopen_keeps_final_delivery_human_reopen_does_not(wt, tmp_path):
+    import sqlite3
+
+    q = wt.q
+    ref, now = _eve_fixture(q, tmp_path, title="Verify staff-only chat", history=[
+        {"event": "reopen", "at": "2099-01-01T00:00:00Z", "by": {"kind": "system"}},
+    ])
+    proof = dict(ok=True, live=True, chatId="group", messageIds=["PROVIDERID0123456789"],
+                 confirmedAt=now + 1000,
+                 finalDelivery=dict(tenantId="sample", ref=ref, transport="whatsapp"))
+    db = sqlite3.connect(tmp_path / "worker-updates.sqlite")
+    with db:
+        db.execute("INSERT INTO worker_updates VALUES (?)", (json.dumps(proof),))
+    db.close()
+    assert q.close(ref)["status"] == "closed"
+
+    ref, now = _eve_fixture(q, tmp_path, title="Verify staff-only chat", history=[
+        {"event": "reopen", "at": "2099-01-01T00:00:00Z", "by": {"kind": "human"}},
+    ])
+    proof["finalDelivery"] = dict(tenantId="sample", ref=ref, transport="whatsapp")
+    proof["confirmedAt"] = now + 1000
+    db = sqlite3.connect(tmp_path / "worker-updates.sqlite")
+    with db:
+        db.execute("INSERT INTO worker_updates VALUES (?)", (json.dumps(proof),))
+    db.close()
+    with pytest.raises(ValueError, match="final customer delivery"):
+        q.close(ref)
+    assert q.get(ref)["status"] == "open"
+
+
+def test_eve_combined_receipt_closes_without_final_delivery_or_later_handoff(wt, tmp_path):
+    import sqlite3
+
+    q = wt.q
+    provider = "3EB07DCF41001FAE5D50CC"
+    answer = ("Settled. One combined message " + provider + " covers this ticket. "
+              "Do not send anything else.")
+    ref, now = _eve_fixture(q, tmp_path, title="Check pending approval for reschedules", history=[
+        {"event": "answer", "at": "2026-12-15T23:05:12Z", "by": {"kind": "worker"}, "text": answer},
+        {"event": "reopen", "at": "2026-12-15T23:06:19Z", "by": {"kind": "system"}},
+    ])
+    outbox = tmp_path / "whatsapp-outbox.jsonl"
+    outbox.write_text(json.dumps(dict(
+        tenantId="sample", chatId="group", live=True, delivery=True, at="2026-12-15T23:04:42Z",
+        messageIds=[provider])) + "\n" + json.dumps(dict(
+        tenantId="sample", chatId="group", live=True, handoff="s", ticketRef=ref,
+        at="2099-01-01T00:00:00Z")) + "\n")
+    db = sqlite3.connect(tmp_path / "worker-updates.sqlite")
+    with db:
+        db.execute("INSERT INTO worker_updates VALUES (?)", (json.dumps(dict(
+            ok=True, live=True, chatId="group", messageIds=[provider], confirmedAt=now + 1000)),))
+    db.close()
+    from watchtower.eve_delivery import close_basis
+    assert close_basis(q._db_path(), q.get(ref)) == "receipt"
+    assert q.close(ref)["status"] == "closed"
+
+
+def test_eve_combined_receipt_rejects_a_missing_or_unconfirmed_provider(wt, tmp_path):
+    import sqlite3
+
+    q = wt.q
+    provider = "3EB07DCF41001FAE5D50CC"
+    answer = "Settled. Message " + provider + " covers this ticket."
+    ref, now = _eve_fixture(q, tmp_path, title="Check intake reminders", history=[
+        {"event": "answer", "at": "2026-12-15T23:05:12Z", "text": answer},
+    ])
+    result = dict(ok=True, live=True, chatId="group", messageIds=[provider], confirmedAt=now + 1000)
+    db = sqlite3.connect(tmp_path / "worker-updates.sqlite")
+    with db:
+        db.execute("INSERT INTO worker_updates VALUES (?)", (json.dumps(result),))
+    db.close()
+    with pytest.raises(ValueError, match="final customer delivery"):
+        q.close(ref)
+    (tmp_path / "whatsapp-outbox.jsonl").write_text(json.dumps(dict(
+        tenantId="sample", chatId="group", live=True, delivery=True,
+        messageIds=["OTHERPROVIDERID000001"])))
+    with pytest.raises(ValueError, match="final customer delivery"):
+        q.close(ref)
+
+
+def test_eve_left_out_subject_is_owner_handled_not_the_combined_message(wt, tmp_path):
+    import sqlite3
+
+    q = wt.q
+    provider = "3EB07DCF41001FAE5D50CC"
+    answer = ("Staff chat was left out because Amir answered Neda on it directly. "
+              "Message " + provider + " covers this ticket.")
+    ref, now = _eve_fixture(
+        q, tmp_path, title="Verify staff-only chat in BookYourMat", history=[
+            {"event": "answer", "at": "2026-12-15T23:05:12Z", "text": answer},
+        ])
+    (tmp_path / "whatsapp-outbox.jsonl").write_text(json.dumps(dict(
+        tenantId="sample", chatId="group", live=True, delivery=True, messageIds=[provider])))
+    db = sqlite3.connect(tmp_path / "worker-updates.sqlite")
+    with db:
+        db.execute("INSERT INTO worker_updates VALUES (?)", (json.dumps(dict(
+            ok=True, live=True, chatId="group", messageIds=[provider], confirmedAt=now + 1000)),))
+    db.close()
+    from watchtower.eve_delivery import close_basis
+    assert close_basis(q._db_path(), q.get(ref)) == ""
+    with pytest.raises(ValueError, match="final customer delivery"):
+        q.close(ref)
+
+    seen = sqlite3.connect(tmp_path / "whatsapp-seen.json.sqlite")
+    seen.execute("CREATE TABLE events(chat TEXT, phase TEXT, received INTEGER)")
+    seen.execute("INSERT INTO events VALUES ('group', 'done', 1)")
+    seen.commit()
+    assert close_basis(q._db_path(), q.get(ref)) == ""
+    seen.execute("INSERT INTO events VALUES ('group', 'done', ?)", (now + 1000,))
+    seen.commit()
+    seen.close()
+    assert close_basis(q._db_path(), q.get(ref)) == "owner-handled"
+    assert q.close(ref)["status"] == "closed"
+
+
+def test_eve_left_out_phrase_does_not_block_a_different_request(wt, tmp_path):
+    import sqlite3
+
+    q = wt.q
+    provider = "3EB07DCF41001FAE5D50CC"
+    answer = ("Staff chat was left out because Amir answered Neda on it directly. "
+              "Message " + provider + " covers this ticket.")
+    ref, now = _eve_fixture(
+        q, tmp_path, title="Check pending approval for after-hours reschedules", history=[
+            {"event": "answer", "at": "2026-12-15T23:05:12Z", "text": answer},
+        ])
+    (tmp_path / "whatsapp-outbox.jsonl").write_text(json.dumps(dict(
+        tenantId="sample", chatId="group", live=True, delivery=True, messageIds=[provider])))
+    db = sqlite3.connect(tmp_path / "worker-updates.sqlite")
+    with db:
+        db.execute("INSERT INTO worker_updates VALUES (?)", (json.dumps(dict(
+            ok=True, live=True, chatId="group", messageIds=[provider], confirmedAt=now + 5000)),))
+    db.close()
+    from watchtower.eve_delivery import close_basis
+    assert close_basis(q._db_path(), q.get(ref)) == "receipt"
+    assert q.close(ref)["status"] == "closed"
+
+    ref, now = _eve_fixture(
+        q, tmp_path, title="Check pending approval for after-hours reschedules", history=[
+            {"event": "answer", "at": "2026-12-15T23:05:12Z", "text": answer},
+            {"event": "reopen", "at": "2099-01-01T00:00:00Z", "by": {"kind": "worker"}},
+        ])
+    (tmp_path / "requests.jsonl").write_text(json.dumps(dict(
+        tenantId="sample", ticketRef=ref, chatId="group", transport="whatsapp",
+        title="Check pending approval for after-hours reschedules",
+        createdAt=q.get(ref)["created_at"])))
+    with pytest.raises(ValueError, match="final customer delivery"):
+        q.close(ref)
+    assert q.get(ref)["status"] == "open"
