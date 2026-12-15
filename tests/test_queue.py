@@ -892,3 +892,40 @@ def test_sync_duplicates_prescan_still_repairs_a_stale_follower(wt):
     assert q.sync_duplicates() == [follower]
     assert q.get(follower)["duplicate_result"]["ref"] == original
     assert q.sync_duplicates() == []
+
+
+def test_eve_close_needs_final_provider_receipt_even_on_force(wt, tmp_path):
+    import sqlite3
+    import time
+
+    q = wt.q
+    item = q.enqueue(project="TEST", note="customer", source="test", client_id="sample")
+    ref = item["ref"]
+    q._db_path().with_suffix(".eve-delivery.json").write_text(json.dumps(
+        dict(data=str(tmp_path), clients=["sample"])))
+    request = dict(tenantId="sample", ticketRef=ref, chatId="group", transport="whatsapp")
+    (tmp_path / "requests.jsonl").write_text(json.dumps(request))
+    (tmp_path / "whatsapp-links.json").write_text('{"group":"sample"}')
+    outbox = tmp_path / "whatsapp-outbox.jsonl"
+    outbox.write_text("")
+    db = sqlite3.connect(tmp_path / "worker-updates.sqlite")
+    db.execute("CREATE TABLE worker_updates(result TEXT)")
+    proof = dict(ok=True, live=True, chatId="group", messageIds=["provider-id"],
+                 confirmedAt=int(time.time()*1000)+100,
+                 finalDelivery=dict(tenantId="sample", ref=ref, transport="whatsapp"))
+    for patch in (dict(finalDelivery=None), dict(chatId="other"), dict(live=False),
+                  dict(messageIds=[]), dict(confirmedAt=1), dict(ok=False),
+                  dict(finalDelivery=dict(proof["finalDelivery"], ref="TEST-2"))):
+        with db:
+            db.execute("INSERT INTO worker_updates VALUES (?)", (json.dumps(dict(proof, **patch)),))
+        with pytest.raises(ValueError, match="final customer delivery"):
+            q.close(ref, force=True)
+        assert q.get(ref)["status"] == "open"
+    with db:
+        db.execute("INSERT INTO worker_updates VALUES (?)", (json.dumps(proof),))
+    db.close()
+    outbox.write_text(json.dumps(dict(request, handoff="s", live=True, at="2099-01-01T00:00:00Z")))
+    with pytest.raises(ValueError, match="final customer delivery"):
+        q.close(ref)
+    outbox.write_text("")
+    assert q.close(ref)["status"] == "closed"

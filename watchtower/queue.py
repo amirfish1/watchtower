@@ -1404,6 +1404,9 @@ def _save_store(data: Dict[str, Any]) -> None:
             row = _item_row(it)
             seen.add(row[0])
             if existing.get(row[0]) != row[5]:
+                if row[3] == "closed" and row[0] in existing:
+                    from .eve_delivery import check_close
+                    check_close(db, json.loads(existing[row[0]]), it)
                 conn.execute(_ITEM_UPSERT, row)
                 _index_item(conn, it)
         gone = set(existing) - seen
