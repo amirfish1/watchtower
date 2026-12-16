@@ -25,7 +25,7 @@ import functools
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from . import github_history_archive as gha
 from .config import CATCH_ALL_LABEL
@@ -1859,6 +1859,25 @@ def _effective_type(value: Any) -> str:
     return s if s in ("bug", "feature") else DEFAULT_ITEM_TYPE
 
 
+def _label_type(labels: Iterable[str]) -> str:
+    """Type implied by plain GitHub labels, for issues filed outside ``wt``."""
+    names = {str(label).strip().lower() for label in labels}
+    if "bug" in names:
+        return "bug"
+    if "feature" in names or _label_readiness(names):
+        return "feature"
+    return ""
+
+
+def _label_readiness(labels: Iterable[str]) -> str:
+    """``needs shaping`` (or ``<prefix>: needs shaping``) marks an unshaped idea."""
+    for label in labels:
+        name = str(label).rsplit(":", 1)[-1].strip().lower().replace(" ", "-")
+        if name == "needs-shaping":
+            return "needs-shaping"
+    return ""
+
+
 def _prio_rank(it: Dict[str, Any]) -> int:
     return {"p0": 0, "p1": 1, "p2": 2, "p3": 3, "p4": 4}.get(
         it.get("priority", ""), 5
@@ -2857,8 +2876,9 @@ class GitHubIssuesBackend:
             "selector": "",
             "screenshot_path": "",
             "repo_path": self.repo_path,
-            "type": _effective_type(meta.get("type")),
-            "readiness": _norm_choice(meta.get("readiness", ""), VALID_READINESS),
+            "type": _effective_type(meta.get("type") or _label_type(labels)),
+            "readiness": _norm_choice(
+                meta.get("readiness") or _label_readiness(labels), VALID_READINESS),
             "priority": _norm_choice(meta.get("priority", ""), VALID_PRIORITIES),
             "value": _norm_choice(meta.get("value", ""), VALID_VALUES),
             "confidence": _norm_choice(meta.get("confidence", ""), VALID_CONFIDENCES),

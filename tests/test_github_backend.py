@@ -4941,3 +4941,29 @@ def test_named_refs_round_trip_github_titles_and_metadata(tmp_path, monkeypatch)
     assert 'slug: "renamed-ticket"' in issue["body"]
     q.update("SMALL-BUGS-1:anything", title="Another title")
     assert q.get("SMALL-BUGS-1")["slug"] == "renamed-ticket"
+
+
+def test_plain_labels_set_type_and_readiness_unless_metadata_does(tmp_path, monkeypatch):
+    state = _install_fake_gh(tmp_path, monkeypatch)
+    config, q = _reload_isolated(tmp_path, monkeypatch)
+    _shared_repo_queues(config)
+    from watchtower.github_backend import _body_with_metadata
+    cases = [
+        ([], {}, "bug", ""),
+        (["bug", "feature"], {}, "bug", ""),
+        (["feature"], {}, "feature", ""),
+        (["idea: needs shaping"], {}, "feature", "needs-shaping"),
+        (["needs-shaping"], {}, "feature", "needs-shaping"),
+        (["feature"], {"type": "bug"}, "bug", ""),
+        (["idea: needs shaping"], {"readiness": "ready"}, "feature", "ready"),
+    ]
+    issues = []
+    for n, (labels, meta, _, _) in enumerate(cases, 1):
+        issue = _fake_issue(n, f"Issue {n}", labels=labels)
+        if meta:
+            issue["body"] = _body_with_metadata("Body", meta)
+        issues.append(issue)
+    _write_fake_issues(state, issues)
+    items = {it["number"]: it for it in q.list_items(project="GHC")}
+    assert [(items[n]["type"], items[n]["readiness"]) for n in range(1, len(cases) + 1)] == [
+        (kind, readiness) for _, _, kind, readiness in cases]
