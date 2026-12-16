@@ -584,6 +584,99 @@ def test_late_grok_balance_failure_falls_back_and_alerts_once(
     assert sum(_GROK_BALANCE_REASON in item["title"] for item in wt_env.queue.list_items()) == 1
 
 
+def test_grok_balance_alert_survives_pruning_until_model_output(wt_env, tmp_path, monkeypatch):
+    workers = wt_env.workers
+    monkeypatch.setenv("GROK_HOME", str(tmp_path / "first-account"))
+    log = tmp_path / "grok-402.log"
+    log.write_text(json.dumps({"type": "error", "message": _GROK_BALANCE_MESSAGE}))
+    failed = {"engine": "grok", "pid": 2**31 - 1, "queue": QUEUE, "log": str(log)}
+
+    first = workers._postmortem_launch_failure(failed)
+    after_streak = time.time() + 24 * 60 * 60
+    assert workers.prune_stale_launch_failures(now=after_streak) == [f"{QUEUE}:grok"]
+    assert workers._load_launch_failures() == {}
+    second = workers._postmortem_launch_failure(dict(failed, queue="OTHER"))
+    assert second["alerted_ref"] == first["alerted_ref"]
+    assert second["consecutive"] == 1
+    assert len(wt_env.queue.list_items()) == 1
+
+    # A different login may have its own outage.
+    monkeypatch.setenv("GROK_HOME", str(tmp_path / "second-account"))
+    third = workers._postmortem_launch_failure(dict(failed, queue="SECOND-ACCOUNT"))
+    assert third["alerted_ref"] != first["alerted_ref"]
+    monkeypatch.setenv("GROK_HOME", str(tmp_path / "first-account"))
+
+    # First the worker registers a session without having made a model call.
+    # Then it emits the same structured usage event as a real Grok response.
+    good_log = tmp_path / "grok-model.log"
+    session = {"type": "init", "session_id": "11111111-1111-1111-1111-111111111111"}
+    usage = {"type": "usage", "usage": {"input_tokens": 21, "output_tokens": 5}}
+    recovery = dict(failed, queue="RECOVERY", log=str(good_log),
+                    started_at=workers._iso_from_epoch(second["failed_at"] + 2))
+    good_log.write_text(json.dumps(session) + "\n")
+    workers.WORKERS_FILE.write_text(json.dumps({"workers": [recovery]}))
+    workers.list_workers()
+    assert json.loads(workers._grok_outages_path().read_text())[
+        workers._engine_account("grok")]["alerted_ref"] == first["alerted_ref"]
+
+    good_log.write_text("\n".join(map(json.dumps, (session, usage))) + "\n")
+    workers.WORKERS_FILE.write_text(json.dumps({"workers": [recovery]}))
+    workers.list_workers()
+    assert workers._engine_account("grok") not in json.loads(
+        workers._grok_outages_path().read_text()
+    )
+    _expire_cooldown(wt_env, queue="OTHER", engine="grok")
+    fourth = workers._postmortem_launch_failure(failed)
+    assert fourth["alerted_ref"] not in {first["alerted_ref"], third["alerted_ref"]}
+    assert len(wt_env.queue.list_items()) == 3
+
+
+def test_existing_grok_alert_is_migrated_before_its_cooldown_is_pruned(wt_env, tmp_path):
+    workers = wt_env.workers
+    existing = wt_env.queue.enqueue(note="Existing balance alert", project=QUEUE)
+    workers.LAUNCH_FAILURES_FILE.write_text(json.dumps({f"{QUEUE}:grok": {
+        "engine": "grok",
+        "account": workers._engine_account("grok"),
+        "reason": _GROK_BALANCE_REASON,
+        "alerted_ref": existing["ref"],
+        "cooldown_until": 1,
+        "failed_at": 1,
+    }}))
+    assert workers.active_launch_failure_cooldown(QUEUE, "grok") is None
+    assert workers._load_launch_failures() == {}
+
+    log = tmp_path / "grok-402.log"
+    log.write_text(json.dumps({"type": "error", "message": _GROK_BALANCE_MESSAGE}))
+    repeat = workers._postmortem_launch_failure({
+        "engine": "grok", "queue": "OTHER", "log": str(log),
+    })
+    assert repeat["alerted_ref"] == existing["ref"]
+    assert len(wt_env.queue.list_items()) == 1
+
+
+def test_grok_alert_retry_recovers_a_ref_after_the_queue_write(wt_env, tmp_path, monkeypatch):
+    workers = wt_env.workers
+    write_outages = workers._save_grok_outages
+
+    def interrupt_ref_write(path, outages):
+        if any(outage.get("alerted_ref") for outage in outages.values()):
+            raise OSError("interrupted before saving the alert ref")
+        write_outages(path, outages)
+
+    log = tmp_path / "grok-402.log"
+    log.write_text(json.dumps({"type": "error", "message": _GROK_BALANCE_MESSAGE}))
+    failed = {"engine": "grok", "queue": QUEUE, "log": str(log)}
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(workers, "_save_grok_outages", interrupt_ref_write)
+        workers._postmortem_launch_failure(failed)
+    existing, = wt_env.queue.list_items()
+
+    workers.prune_stale_launch_failures(now=time.time() + 24 * 60 * 60)
+    retry = workers._postmortem_launch_failure(dict(failed, queue="OTHER"))
+    assert retry["alerted_ref"] == existing["ref"]
+    assert len(wt_env.queue.list_items()) == 1
+
+
 def test_a_queue_with_no_fallback_engine_is_parked_not_looped(wt_env, no_engines):
     """When there is nothing to fall back to, the reconciler must stop rather
     than spawn into the same wall for the rest of the week."""

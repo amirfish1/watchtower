@@ -4038,6 +4038,8 @@ def _load_launch_failures() -> Dict[str, Any]:
 
 
 def _save_launch_failures(data: Dict[str, Any]) -> None:
+    # An overwrite or prune can erase the only copy of a pre-upgrade alert.
+    _preserve_legacy_grok_alerts()
     try:
         LAUNCH_FAILURES_FILE.parent.mkdir(parents=True, exist_ok=True)
         tmp = str(LAUNCH_FAILURES_FILE) + ".tmp"
@@ -4076,6 +4078,129 @@ def _engine_account(engine: str) -> str:
     except (OSError, RuntimeError):
         return ""
     return ""
+
+
+def _grok_outages_path() -> Path:
+    return LAUNCH_FAILURES_FILE.with_suffix(".grok-outages.json")
+
+
+def _grok_outages_lock(path: Path):
+    from .storage import file_lock
+
+    return file_lock(path.with_suffix(".lock"))
+
+
+def _save_grok_outages(path: Path, outages: Dict[str, Any]) -> None:
+    from .storage import atomic_destination
+
+    with atomic_destination(path) as temporary:
+        temporary.write_text(json.dumps(outages, indent=2) + "\n")
+
+
+def _load_grok_outages(path: Path) -> Dict[str, Any]:
+    """Load under the outage lock, carrying forward the latest legacy alert per login."""
+    try:
+        outages = json.loads(path.read_text())
+        if not isinstance(outages, dict):
+            raise ValueError(f"expected a Grok outage map in {path}")
+        return outages
+    except FileNotFoundError:
+        outages: Dict[str, Any] = {}
+        for rec in _load_launch_failures().values():
+            if (not isinstance(rec, dict) or rec.get("reason") != _GROK_BALANCE_REASON
+                    or not rec.get("alerted_ref") or not rec.get("account")):
+                continue
+            account = rec["account"]
+            failed_at = rec.get("failed_at") or 0
+            if account not in outages or failed_at > outages[account]["failed_at"]:
+                outages[account] = {"failed_at": failed_at, "alerted_ref": rec["alerted_ref"]}
+        if outages:
+            _save_grok_outages(path, outages)
+        return outages
+
+
+def _preserve_legacy_grok_alerts() -> None:
+    path = _grok_outages_path()
+    if path.exists() or not any(
+        isinstance(rec, dict) and rec.get("reason") == _GROK_BALANCE_REASON
+        and rec.get("alerted_ref") and rec.get("account")
+        for rec in _load_launch_failures().values()
+    ):
+        return
+    try:
+        with _grok_outages_lock(path):
+            _load_grok_outages(path)
+    except (OSError, ValueError):
+        pass  # Keep ordinary cooldown bookkeeping available.
+
+
+def _record_grok_balance_outage(rec: Dict[str, Any]) -> str:
+    from . import queue as _q
+
+    path = _grok_outages_path()
+    account = rec["account"]
+    with _grok_outages_lock(path):
+        outages = _load_grok_outages(path)
+        outage = outages.get(account)
+        if outage is None:
+            outage = {
+                "incident": uuid.uuid4().hex,
+                "project": _alert_launch_failure_queue(rec["queue"]),
+            }
+            outages[account] = outage
+        outage["failed_at"] = max(rec["failed_at"], outage.get("failed_at", 0))
+        _save_grok_outages(path, outages)
+        ref = outage.get("alerted_ref")
+        if ref:
+            return ref
+        project = outage["project"]
+        # Local enqueue is idempotent even if we die after filing and before
+        # writing back the ref. GitHub-backed queues lack enqueue dedupe keys.
+        dedupe = (f"grok-balance-outage:{outage['incident']}"
+                  if _q._github_backend_for_project(project) is None else "")
+        ref = _alert_launch_failure(rec, project=project, dedupe_key=dedupe)
+        if ref:
+            outage["alerted_ref"] = ref
+            _save_grok_outages(path, outages)
+        return ref
+
+
+def _grok_log_has_model_output(log_path: str) -> bool:
+    """Grok can register a session and claim work before its first model call."""
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as log:
+            for line in log:
+                if not line.startswith("{") or '"usage"' not in line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if event.get("type") == "usage" and isinstance(event.get("usage"), dict):
+                    output = event["usage"].get("output_tokens")
+                    if type(output) is int and output > 0:
+                        return True
+    except OSError:
+        pass
+    return False
+
+
+def _observe_grok_balance_recovery(workers: List[Dict[str, Any]]) -> None:
+    from .queue import _iso_ts
+
+    logs = [(w["log"], _iso_ts(w.get("started_at"))) for w in workers
+            if w.get("engine") == "grok" and w.get("log")]
+    if not logs:
+        return
+    path = _grok_outages_path()
+    account = _engine_account("grok")
+    with _grok_outages_lock(path):
+        outages = _load_grok_outages(path)
+        outage = outages.get(account)
+        if outage and any(started > outage["failed_at"] and _grok_log_has_model_output(log)
+                          for log, started in logs):
+            del outages[account]
+            _save_grok_outages(path, outages)
 
 
 def _iso_from_epoch(ts: float) -> str:
@@ -4380,6 +4505,7 @@ def prune_stale_launch_failures(now: Optional[float] = None) -> List[str]:
     incident kept being filed for investigation. Applies the same rule as the
     on-demand prune: the cooldown has ended AND the failure is outside the
     streak window. Returns the dropped keys."""
+    _preserve_legacy_grok_alerts()
     now = time.time() if now is None else now
     data = _load_launch_failures()
     dropped: List[str] = []
@@ -4447,9 +4573,11 @@ def _record_launch_failure(
         account = _engine_account(engine)
         if account:
             rec["account"] = account
+    balance_outage = reason == _GROK_BALANCE_REASON and bool(rec.get("account"))
     prior = data.get(key)
-    if isinstance(prior, dict) and prior.get("alerted_ref"):
-        # Carry the alert across the streak so one outage files one ticket.
+    if (not balance_outage and isinstance(prior, dict) and prior.get("alerted_ref")
+            and (reason == _GROK_BALANCE_REASON or prior.get("reason") != _GROK_BALANCE_REASON)):
+        # Other launch failures still deduplicate within the queue's streak.
         rec["alerted_ref"] = prior["alerted_ref"]
         rec["alerted_consecutive"] = prior.get("alerted_consecutive")
 
@@ -4466,9 +4594,24 @@ def _record_launch_failure(
         )
     except Exception:
         pass
-    if (not rec.get("alerted_ref")
-            and (reason == _GROK_BALANCE_REASON or consecutive >= _LAUNCH_FAILURE_ALERT_STREAK)):
-        _alert_launch_failure(rec)
+    ref = ""
+    if balance_outage:
+        try:
+            ref = _record_grok_balance_outage(rec)
+        except (OSError, ValueError) as exc:
+            from .queue import _log
+            _log("WARN", f"Could not record Grok balance outage: {exc}", queue=queue)
+    elif not rec.get("alerted_ref") and (
+        reason == _GROK_BALANCE_REASON or consecutive >= _LAUNCH_FAILURE_ALERT_STREAK
+    ):
+        ref = _alert_launch_failure(rec)
+    if ref:
+        rec.update(alerted_ref=ref, alerted_consecutive=consecutive)
+        data = _load_launch_failures()
+        stored = data.get(key)
+        if isinstance(stored, dict) and stored.get("failed_at") == now:
+            data[key] = rec
+            _save_launch_failures(data)
     return rec
 
 
@@ -4514,13 +4657,10 @@ def _alert_launch_failure_queue(queue: str) -> str:
     return queue
 
 
-def _alert_launch_failure(rec: Dict[str, Any]) -> str:
-    """File one ticket for a launch failure streak or confirmed Grok balance outage.
-
-    Without this the reconciler's only reaction to an engine that is down is a
-    cooldown: correct, but entirely silent. The failure record itself is the
-    de-dupe key -- the ref is written back onto it so a streak that runs for
-    days files one ticket, not one per tick."""
+def _alert_launch_failure(
+    rec: Dict[str, Any], *, project: str = "", dedupe_key: str = "",
+) -> str:
+    """File an operator ticket for a launch streak or a Grok balance outage."""
     queue = str(rec.get("queue") or "")
     if not queue:
         return ""
@@ -4551,7 +4691,8 @@ def _alert_launch_failure(rec: Dict[str, Any]) -> str:
             note=f"{queue} [{engine or 'claude'}] — {reason}",
             title=title,
             text=text,
-            project=_alert_launch_failure_queue(queue),
+            project=project or _alert_launch_failure_queue(queue),
+            dedupe_key=dedupe_key,
             source="wt",
             item_type="bug",
             priority="p1",
@@ -4561,15 +4702,6 @@ def _alert_launch_failure(rec: Dict[str, Any]) -> str:
     ref = str(item.get("ref") or "")
     if not ref:
         return ""
-    data = _load_launch_failures()
-    key = _launch_failure_key(queue, engine)
-    stored = data.get(key)
-    if isinstance(stored, dict):
-        stored["alerted_ref"] = ref
-        stored["alerted_consecutive"] = consecutive
-        _save_launch_failures(data)
-    rec["alerted_ref"] = ref
-    rec["alerted_consecutive"] = consecutive
     try:
         from watchtower.queue import _log
         _log(
@@ -5875,6 +6007,11 @@ def list_workers(prune: bool = True) -> List[Dict[str, Any]]:
             _postmortem_launch_failure(w)
         except Exception:
             pass  # a post-mortem must never break a plain worker listing
+    if prune:
+        try:
+            _observe_grok_balance_recovery(out)
+        except (OSError, ValueError):
+            pass  # An unreadable outage file must not stop reconciliation.
     return out
 
 

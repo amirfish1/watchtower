@@ -494,13 +494,14 @@ escalates in four steps as the same failure repeats:
    `engine exited immediately (exit N): <last log line>`. That fallback is the load-bearing
    part: WATCHTOWER-29 was an *unclassified* failure (a half-installed codex
    npm package), and "no phrase matched" used to mean "no cooldown at all".
-3. **Say so.** A Grok Build balance-exhausted error files a ticket naming HTTP
-   402 on the first failure. For other causes, `_alert_launch_failure` files
-   a ticket at `_LAUNCH_FAILURE_ALERT_STREAK` consecutive failures. A cooldown
-   is correct but silent, and silence is what let hermes INTAKE grind for five
-   days. The ref is written back onto the failure record, so one outage files
-   one ticket however long it lasts; the streak (and the alert) clear when a
-   worker finally establishes a session.
+3. **Say so.** The first Grok Build HTTP 402 files one ticket per Grok login.
+   The account's alert ref lives in `launch-failures.grok-outages.json` and
+   survives queue cooldown expiry and daemon restarts. The reconciler clears
+   it after a fresh Grok worker on that login reports model output. Grok can
+   register a session or claim a ticket before its first model response.
+   For other causes, `_alert_launch_failure` files a ticket at
+   `_LAUNCH_FAILURE_ALERT_STREAK` consecutive failures, and the ref stays with
+   that queue's failure streak.
 4. **Substitute or park.** Only a queue that opted in with
    `wt config -q <queue> --fallback-to-default-worker on` ("Revert to CCC
    default worker if current model is exhausted"; default **off**) gets a
