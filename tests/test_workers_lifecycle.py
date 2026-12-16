@@ -5518,12 +5518,19 @@ def test_find_claude_session_row_matches_by_session_id(wt, monkeypatch, tmp_path
     "terminal_529", "unconfirmed_delivery", "tool_error", "open_turn", "pending_permission",
     "unconfirmed_tool", "background_task", "changed_claim", "owner_wait", "turn_raced",
     "new_native_turn",
+    "quota_reset", "quota_unconfirmed_delivery", "quota_future_reset", "quota_no_event",
+    "quota_stale_event", "quota_expired_at_failure", "quota_warning", "quota_unknown_window",
+    "quota_secondary_reset", "quota_pending_permission", "quota_unconfirmed_tool",
+    "quota_inherited_task", "quota_changed_claim", "quota_turn_raced", "quota_new_native_turn",
+    "quota_new_transcript",
 ])
 def test_reconcile_recovers_only_the_current_claude_provider_failure(wt, monkeypatch, case):
     from datetime import datetime, timezone
 
     from watchtower import liveness, peer_uds
 
+    quota = case.startswith("quota_")
+    case = case.removeprefix("quota_")
     wt.config.set_auto_drain("Q", True)
     rec = _live_worker(wt, "Q")
     sid, wid = rec["session_id"], rec["worker_id"]
@@ -5545,7 +5552,21 @@ def test_reconcile_recovers_only_the_current_claude_provider_failure(wt, monkeyp
         "queued_turn_count": 0, "safety_stops": 0, "permission_denials": [],
     }
     newer = {"type": "assistant", "message": {"content": [{"type": "text", "text": "working"}]}}
-    events = [{"type": "system", "subtype": "init"}]
+    events = []
+    if quota:
+        # OPS-1852 finished a background check from the prior successful turn.
+        tasks = [{"task_id": "ci-check", "task_type": "local_bash"}]
+        events.extend([
+            {"type": "system", "subtype": "background_tasks_changed", "tasks": tasks},
+            {"type": "result", "subtype": "success", "is_error": False},
+        ])
+        if case != "inherited_task":
+            events.extend([
+                {"type": "system", "subtype": "task_notification",
+                 "task_id": "ci-check", "status": "completed"},
+                {"type": "system", "subtype": "background_tasks_changed", "tasks": []},
+            ])
+    events.append({"type": "system", "subtype": "init"})
     if case == "pending_permission":
         events.append({"type": "control_request", "request": {"subtype": "can_use_tool"}})
     if case == "background_task":
@@ -5565,6 +5586,31 @@ def test_reconcile_recovers_only_the_current_claude_provider_failure(wt, monkeyp
             ]}},
         ])
         failed["permission_denials"] = [{"tool_use_id": "denied-tool"}]
+    if quota:
+        reset = int(failed_at.timestamp()) + {
+            "future_reset": 3600, "expired_at_failure": -1,
+        }.get(case, 40)
+        week = {"status": "allowed_warning", "resetsAt": reset + 7200}
+        if case == "secondary_reset":
+            week["status"] = "rejected"
+        rate_limit = {
+            "type": "rate_limit_event", "uuid": "quota-status", "written_at": failed_at.isoformat(),
+            "rate_limit_info": {
+                "status": "allowed_warning" if case == "warning" else "rejected",
+                "rateLimitType": "unknown" if case == "unknown_window" else "five_hour",
+                "resetsAt": reset, "overageStatus": "rejected",
+                "overageDisabledReason": "out_of_credits", "isUsingOverage": False,
+                "unifiedWindows": {
+                    "five_hour": {"status": "rejected", "resetsAt": reset}, "seven_day": week,
+                },
+            },
+        }
+        if case == "stale_event":
+            events.insert(0, rate_limit)
+        elif case != "no_event":
+            events.append(rate_limit)
+        events.append({"type": "assistant", "api_error_status": 429})
+        failed.update(api_error_status=429, result="Usage limit reached")
     if case == "tool_error":
         failed = {"type": "user", "message": {"content": [
             {"type": "tool_result", "is_error": True, "content": "API Error: 529 Overloaded"},
@@ -5579,13 +5625,17 @@ def test_reconcile_recovers_only_the_current_claude_provider_failure(wt, monkeyp
     log = Path(rec["log"])
     log.write_text("".join(map(wire, events)))
     transcript = Path(rec["_test_activity_path"])
+    if quota and case != "new_transcript":
+        os.utime(transcript, (failed_at.timestamp(), failed_at.timestamp()))
     monkeypatch.setenv("WATCHTOWER_CLAUDE_PROJECTS_DIR", str(transcript.parent.parent))
     monkeypatch.setenv("WATCHTOWER_DELIVERIES_FILE", str(wt.tmp / "deliveries.json"))
     noop_socket = wt.tmp / "peer"
     noop_socket.touch()
     native = {
-        "pid": os.getpid(), "sessionId": sid, "status": "busy",
-        "statusUpdatedAt": (failed_at.timestamp() + (1 if case == "new_native_turn" else -1)) * 1000,
+        "pid": os.getpid(), "sessionId": sid,
+        "status": "idle" if quota and case != "new_native_turn" else "busy",
+        "statusUpdatedAt": (failed_at.timestamp() + (0.002 if quota else -1)
+                            + (2 if case == "new_native_turn" else 0)) * 1000,
         "messagingSocketPath": str(noop_socket), "peerProtocol": 1, "version": "2.1.251",
     }
     monkeypatch.setattr(wt.workers, "_find_claude_session_row", lambda _: native)
@@ -5629,13 +5679,15 @@ def test_reconcile_recovers_only_the_current_claude_provider_failure(wt, monkeyp
         wt.workers.reconcile_once(dry_run=False)
         assert len(frames) == 1
         return
-    if case != "terminal_529":
+    if case not in {"terminal_529", "reset"}:
         assert frames == []
         return
     assert len(frames) == 1
     assert frames[0]["priority"] == "later"
     body = frames[0]["message"]["content"]
     assert ref in body and "Never repeat a denied command" in body
+    if quota:
+        assert "reported reset time has passed" in body
     assert [r["state"] for r in liveness.sweep_deliveries()] == ["confirmed"]
 
 

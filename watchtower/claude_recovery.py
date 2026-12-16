@@ -8,12 +8,15 @@ import json
 import os
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
+from itertools import chain
 from pathlib import Path
 
 
 _TAIL_BYTES = 64 * 1024
 _TURN_BYTES = 4 * 1024 * 1024
 _TRANSIENT_STATUS = {500, 502, 503, 504, 529}
+_QUOTA_WINDOW_SECONDS = {"five_hour": 5 * 3600, "seven_day": 7 * 86400}
 
 
 def _stamp(st):
@@ -26,6 +29,7 @@ class Failure:
     written_at: float
     status: int
     stamp: tuple[int, ...]
+    reset_at: int | None = None
 
     def unchanged(self, log: str) -> bool:
         try:
@@ -72,6 +76,52 @@ def _protected(events, denials):
     return bool(tools or tasks or (denied | denials) - denied_results)
 
 
+def _event_time(event):
+    time = datetime.fromisoformat(event["written_at"].replace("Z", "+00:00"))
+    if time.tzinfo is None:
+        raise ValueError("Claude stream timestamp has no timezone")
+    return time.timestamp()
+
+
+def _quota_reset(turn, failed_at):
+    """Use the latest native quota state within the failed turn."""
+    event = next((ev for ev in turn if ev.get("type") == "rate_limit_event"
+                  and not ev.get("parent_tool_use_id")), None)
+    if not event:
+        return None
+    info = event["rate_limit_info"]
+    if info["status"] != "rejected":
+        return None
+    observed_at = _event_time(event)
+    if observed_at > failed_at:
+        return None
+    limit = info["rateLimitType"]
+    reset = info["resetsAt"]
+    windows = info.get("unifiedWindows", {})
+    primary = windows.get(limit)
+    if primary is not None and (primary.get("status"), primary.get("resetsAt")) != ("rejected", reset):
+        return None
+    rejected = {key: window["resetsAt"] for key, window in windows.items()
+                if window.get("status") == "rejected"}
+    rejected[limit] = reset
+    if any(key not in _QUOTA_WINDOW_SECONDS or type(at) is not int
+           or not failed_at < at <= observed_at + _QUOTA_WINDOW_SECONDS[key]
+           for key, at in rejected.items()):
+        return None
+    return max(rejected.values())
+
+
+def _quota_background_pending(turn, earlier, session_id):
+    # Background tasks can outlive the turn that started them. Claude reports
+    # the whole active set, including on completion before a new turn starts.
+    for event in chain(turn, map(json.loads, earlier)):
+        if (event.get("session_id") == session_id and event.get("type") == "system"
+                and event.get("subtype") == "background_tasks_changed"
+                and not event.get("parent_tool_use_id")):
+            return event.get("tasks") != []
+    return False
+
+
 def terminal_failure(log: str, session_id: str) -> Failure | None:
     """Return proof for the last complete record and its bounded turn.
 
@@ -81,8 +131,20 @@ def terminal_failure(log: str, session_id: str) -> Failure | None:
     if not log or not session_id:
         return None
     try:
+        stamp = _stamp(Path(log).stat())
+    except OSError:
+        return None
+    return _terminal_failure(log, session_id, stamp)
+
+
+@lru_cache(maxsize=128)
+def _terminal_failure(log: str, session_id: str, stamp: tuple[int, ...]) -> Failure | None:
+    # An unchanged terminal log can be observed on every reconcile until reset.
+    try:
         with open(log, "rb") as f:
             st = os.fstat(f.fileno())
+            if _stamp(st) != stamp:
+                return None
             f.seek(max(0, st.st_size - _TAIL_BYTES))
             tail = f.read(_TAIL_BYTES)
             if not tail.endswith(b"\n"):
@@ -94,27 +156,26 @@ def terminal_failure(log: str, session_id: str) -> Failure | None:
                 and not result.get("parent_tool_use_id")
                 and result.get("is_error") is True
                 and result.get("terminal_reason") == "api_error"
-                and result.get("api_error_status") in _TRANSIENT_STATUS
+                and result.get("api_error_status") in _TRANSIENT_STATUS | {429}
                 and result.get("queued_turn_count") == 0
                 and result.get("safety_stops") == 0
                 and isinstance(result.get("uuid"), str) and result["uuid"]
             ):
                 return None
-            written_at = datetime.fromisoformat(result["written_at"].replace("Z", "+00:00"))
-            if written_at.tzinfo is None:
-                return None
+            written_at = _event_time(result)
             denials = {denial["tool_use_id"] for denial in result["permission_denials"]}
             offset = max(0, st.st_size - _TURN_BYTES)
             f.seek(offset)
             if offset:
                 f.readline(_TURN_BYTES)
             lines = f.read(_TURN_BYTES).splitlines()
-            if _stamp(os.fstat(f.fileno())) != _stamp(st):
+            if _stamp(os.fstat(f.fileno())) != stamp:
                 return None
         if not lines or json.loads(lines.pop()) != result:
             return None
         turn = []
-        for raw in reversed(lines):
+        earlier = reversed(lines)
+        for raw in earlier:
             ev = json.loads(raw)
             if not isinstance(ev, dict) or ev.get("session_id") != session_id:
                 return None
@@ -124,8 +185,13 @@ def terminal_failure(log: str, session_id: str) -> Failure | None:
             ):
                 if _protected(reversed(turn), denials):
                     return None
-                return Failure(result["uuid"], written_at.timestamp(),
-                               result["api_error_status"], _stamp(st))
+                status = result["api_error_status"]
+                reset_at = None
+                if status == 429:
+                    reset_at = _quota_reset(turn, written_at)
+                    if reset_at is None or _quota_background_pending(turn, earlier, session_id):
+                        return None
+                return Failure(result["uuid"], written_at, status, stamp, reset_at)
             turn.append(ev)
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         pass

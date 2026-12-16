@@ -2184,13 +2184,28 @@ def _claude_recovery_attempts(worker, item, failure):
     }
 
 
+def _claude_recovery_ready(failure):
+    return time.time() >= max(
+        failure.written_at + _PROVIDER_RECOVERY_GRACE_S, failure.reset_at or 0,
+    )
+
+
+def _claude_recovery_turn_unchanged(worker, failure):
+    if failure.reset_at is not None:
+        # A newer native turn can advance only the durable transcript.
+        if not 0 < _claude_transcript_mtime(worker) <= failure.written_at:
+            return False
+    return failure.unchanged(worker["log"])
+
+
 def _reserve_claude_recovery(worker, item, failure, target):
     """Fence the pending peer write at the last possible moment."""
     from . import queue as q
     wid, pid = worker["worker_id"], worker["pid"]
     current = q.get(item["ref"])
     expect = {key: item.get(key) for key in _RECOVERY_CLAIM_FIELDS}
-    if (not current or not q.claim_expect_holds(current, expect)
+    if (not _claude_recovery_ready(failure)
+            or not current or not q.claim_expect_holds(current, expect)
             or not _recoverable_claude_claim(current, worker)):
         return False
     row = _find_claude_session_row(worker["session_id"])
@@ -2209,6 +2224,8 @@ def _reserve_claude_recovery(worker, item, failure, target):
     status = row.get("status")
     if status != "idle" and not (status == "busy" and 0 < status_at <= failure.written_at):
         return False
+    if failure.reset_at is not None and status != "idle":
+        return False
 
     with _WorkersFileLock():
         data = _load()
@@ -2219,7 +2236,7 @@ def _reserve_claude_recovery(worker, item, failure, target):
         if (any(rec.get(key) != worker.get(key) for key in _RECOVERY_WORKER_FIELDS)
                 or _worker_released(rec) or not _pid_alive(pid)
                 or _worker_pid_identity(rec, pid) != "match"
-                or not failure.unchanged(worker["log"])):
+                or not _claude_recovery_turn_unchanged(worker, failure)):
             return False
         # Reserve before writing. An interrupted or ambiguous socket send
         # cannot trigger a second message for the same failed turn.
@@ -2228,7 +2245,7 @@ def _reserve_claude_recovery(worker, item, failure, target):
             return False
         rec["provider_recovery"] = reservation
         _save(data)
-    return failure.unchanged(worker["log"])
+    return _claude_recovery_turn_unchanged(worker, failure)
 
 
 def _send_claude_recovery(sid, body, guard):
@@ -2260,7 +2277,7 @@ def _recover_claimed_claude_workers(workers, claims):
         claimed_at = q._iso_ts(item["claimed_at"])
         process_at = max(q._iso_ts(worker.get("started_at")), q._iso_ts(worker.get("rebound_at")))
         if (not failure or claimed_at <= 0 or failure.written_at < max(claimed_at, process_at)
-                or failure.written_at > time.time() - _PROVIDER_RECOVERY_GRACE_S
+                or not _claude_recovery_ready(failure)
                 or _claude_recovery_attempts(worker, item, failure) is None):
             continue
 
@@ -2272,8 +2289,13 @@ def _recover_claimed_claude_workers(workers, claims):
             attempted = _reserve_claude_recovery(worker, item, failure, target)
             return attempted
 
+        reason = (
+            "Claude ended your turn at a usage limit (HTTP 429). Its reported reset time has passed."
+            if failure.reset_at is not None else
+            f"Claude ended your turn with a transient provider error (HTTP {failure.status})."
+        )
         message = (
-            f"Claude ended your turn with a transient provider error (HTTP {failure.status}). "
+            f"{reason} "
             f"Check that you are still worker {wid} holding {ref}, claimed at {item['claimed_at']}. "
             "If the claim changed or you already resumed, dismiss this recovery message. "
             "Inspect the existing worktree and verify what previous commands actually did before "
