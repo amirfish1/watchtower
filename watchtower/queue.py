@@ -9032,12 +9032,16 @@ def recover_claim(ident: Any, *, expect: Dict[str, Any], action: str, reason: st
     if backend is not None:
         recover = getattr(backend, "recover_expired_claim", None)
         return recover(ident, expect=expect, reason=reason) if action == "reopen" and callable(recover) else None
+    # The sweep projects dependencies across backends. Fetch external rows
+    # before locking, then combine them with the current local records.
+    dependencies = _dependency_snapshot(ident=ident) if expect.get("fingerprint") else []
     with _FileLock(_lock_path()):
         data = _load_unlocked()
         for it in data["items"]:
             if not _matches(it, ident):
                 continue
-            why = _recover_mismatch(it, expect, data["items"])
+            items = data["items"] + dependencies
+            why = _recover_mismatch(it, expect, items)
             if why:
                 _log("BACKSTOP_SKIP", f"{it.get('ref', '?')} race: {why} (action={action})",
                      queue=str(it.get("project") or ""))
@@ -9057,7 +9061,7 @@ def recover_claim(ident: Any, *, expect: Dict[str, Any], action: str, reason: st
                              evidence=_clip(evidence, 500))
             it["backstop"] = {"state": state, "action": action, "count": count, "at": now}
             from . import liveness as _lv
-            it["backstop"]["fingerprint"] = _lv.fingerprint(it, _refs_index(data["items"]))
+            it["backstop"]["fingerprint"] = _lv.fingerprint(it, _refs_index(items))
             _save_unlocked(data)
             return it
     return None

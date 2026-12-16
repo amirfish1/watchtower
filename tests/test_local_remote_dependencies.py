@@ -1,6 +1,8 @@
 """Real local persistence + offline GitHub issues, for both dependency directions."""
 from tests.legacy_blocks import block as legacy_block, set_wait as legacy_wait
 
+import time
+
 import pytest
 
 from test_github_backend import _install_fake_gh, _reload_isolated, _drainable
@@ -63,6 +65,44 @@ def test_local_dependency_waits_then_wakes(mixed, edit):
     row = health.all_status(project="LOCAL", items=q.list_items(project="LOCAL"), fresh=True)[0]
     assert row["claimable_depth"] == 1 and row["blocked"] == 0
     assert q.claim_next("downstream", project="LOCAL")["ref"] == ref
+
+
+@pytest.mark.parametrize("race", [None, "comment", "dependency_reopened"])
+def test_backstop_rechecks_local_claim_with_github_dependency(mixed, monkeypatch, race):
+    from watchtower import liveness
+
+    q, _ = mixed
+    upstream = parent(q)
+    ref = child(q, blocked_by_until_closed=[upstream])
+    q.claim_by_ref(upstream, "upstream")
+    q.close(upstream, "upstream", resolution={"summary": "accepted", "no_code": True})
+    q.claim_by_ref(ref, "downstream")
+    monkeypatch.setattr(liveness, "claim_owner", lambda *_: liveness.Verdict("dead", "", "process gone", None))
+
+    recover = q.recover_claim
+
+    def apply_after_race(ident, **kwargs):
+        if race == "comment":
+            q.comment(ref, "new progress")
+        elif race == "dependency_reopened":
+            q.reopen(upstream)
+        return recover(ident, **kwargs)
+
+    monkeypatch.setattr(q, "recover_claim", apply_after_race)
+    now = time.time() + liveness.stall_s() + 60
+    acted, = liveness.sweep(now=now, only_ref=ref)
+    assert acted["action"] == "reopen"
+    item = q.get(ref)
+    if race:
+        assert acted["result"] == "race"
+        assert item["status"] == "in_progress" and item["claimed_by"] == "downstream"
+        assert not item.get("backstop")
+    else:
+        assert acted["result"] == "done"
+        assert item["status"] == "open" and not item["claimed_by"]
+        assert item["blocked_by_until_closed"] == [upstream]
+        by_ref = q._refs_index(q.list_items(readonly=True))
+        assert item["backstop"]["fingerprint"] == liveness.fingerprint(item, by_ref)
 
 
 def test_supersession_keeps_cross_backend_and_release_gates(mixed):
