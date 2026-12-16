@@ -358,7 +358,10 @@ def _execute(spec):
             pass
         return dict(status="error", real_data=False, evidence=_TIMEOUT_EVIDENCE)
     try:
-        result = json.loads(out.strip().splitlines()[-1])
+        try:
+            result = json.loads(out.strip().splitlines()[-1])
+        except ValueError:
+            result = json.loads(out)  # one pretty-printed object (jq without -c)
         if result.get("status") not in ("pass", "fail", "pending") or not result.get("evidence"):
             raise ValueError("missing status/evidence")
     except (ValueError, IndexError, AttributeError):

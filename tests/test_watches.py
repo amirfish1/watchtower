@@ -969,3 +969,11 @@ def test_red_watch_on_its_own_closed_failure_ticket_does_not_abort_the_pass(env,
                      "--watch", "natural-check"]) == 0
     again = watches.run("natural-check", items=[q.get(ref), q.get(failure)])
     assert {row["failure_ref"] for row in again} == {failure}
+
+
+def test_receipt_may_be_one_pretty_printed_object(tmp_path):
+    """OPS-1808: `jq` without -c ends on "}", which is not a broken check."""
+    (tmp_path / "receipt.json").write_text(
+        '{\n  "status": "pending",\n  "real_data": false,\n  "evidence": "waiting"\n}\n')
+    result = watches._execute(dict(command="cat receipt.json", cwd=str(tmp_path)))
+    assert result == dict(status="pending", real_data=False, evidence="waiting")
