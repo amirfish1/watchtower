@@ -459,3 +459,44 @@ def test_sigusr1_dumps_all_stacks_from_a_thread_not_the_handler(monkeypatch):
     out = buf.getvalue()
     assert "--- thread wt14-parked" in out
     assert "--- thread MainThread" in out
+
+
+def test_render_index_groups_configured_queues_and_collapses_clear_groups():
+    import watchtower.dashboard as dashboard
+
+    payload = {
+        "queues": [
+            {"queue": "OPS", "group": "Ops", "depth": 1, "state": "stuck",
+             "auto_drain": True, "workers_live": 0},
+            {"queue": "REPO-FIXER", "group": "Ops", "depth": 2, "state": "backlog",
+             "auto_drain": False, "workers_live": 0},
+            {"queue": "SITE-A", "group": "Customers", "depth": 0, "state": "clear",
+             "auto_drain": True, "workers_live": 0},
+            {"queue": "MISC", "group": "", "depth": 0, "state": "clear",
+             "auto_drain": False, "workers_live": 0},
+        ],
+        "workers": [],
+        "ticket_counts": {},
+    }
+
+    page = dashboard.render_index(payload, chat_rows=[])
+
+    assert page.index('<span class="qc-name">Ops</span>') < page.index('<span class="qc-name">Customers</span>')
+    assert page.index('<span class="qc-name">Customers</span>') < page.index('<span class="qc-name">Ungrouped</span>')
+    assert '<details class="queue-category" open>' in page
+    assert page.count('<details class="queue-category" open>') == 1
+    customers = page[page.index('<span class="qc-name">Customers</span>'):]
+    assert '1 queue · clear' in customers
+    clear_bin = page.index('<details class="queue-clear-bin">')
+    assert page.index('href="/q/SITE-A"') > clear_bin
+    assert '<details class="queue-clear-bin" open>' not in page
+
+
+def test_status_payload_includes_queue_group(wt):
+    wt.q.enqueue(project="OPS", note="grouped")
+    wt.config.set_queue_group("OPS", "Ops")
+
+    row = next(row for row in wt.dashboard.status_payload()["queues"]
+               if row["queue"] == "OPS")
+
+    assert row["group"] == "Ops"

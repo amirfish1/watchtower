@@ -434,6 +434,7 @@ def queue_status(
     return {
         "queue": project,
         "kind": "tracker" if tracker else "work",
+        "group": config.queue_group(project),
         "depth": depth,
         "claimable_depth": claimable_depth,
         "machine_placement": machine,

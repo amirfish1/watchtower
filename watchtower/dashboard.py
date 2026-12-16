@@ -661,6 +661,28 @@ _STYLE = """
     @media (min-width: 700px) { .layout { grid-template-columns: 1.8fr 1fr; } }
 
     .queue-list { display: flex; flex-direction: column; gap: 2px; }
+    .queue-category { margin-bottom: 12px; }
+    .queue-category > summary {
+      list-style: none; display: flex; align-items: center; gap: 8px;
+      background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+      padding: 9px 12px; cursor: pointer; user-select: none;
+    }
+    .queue-category > summary::-webkit-details-marker { display: none; }
+    .queue-category > summary:hover { background: var(--panel-2); }
+    .qc-caret { color: var(--muted); font-size: 17px; line-height: 1; transition: transform .12s; }
+    .queue-category[open] .qc-caret { transform: rotate(90deg); }
+    .qc-name { font-size: 12px; font-weight: 800; text-transform: uppercase; letter-spacing: .09em; color: var(--ink); }
+    .qc-meta { margin-left: auto; color: var(--muted); font-size: 11px; }
+    .queue-category-queues { margin-top: 8px; }
+    .queue-clear-bin { margin: 2px 0 8px; }
+    .queue-clear-bin > summary {
+      list-style: none; cursor: pointer; user-select: none;
+      color: var(--muted); font-size: 11.5px; padding: 7px 12px;
+      border: 1px dashed var(--line); border-radius: 10px;
+    }
+    .queue-clear-bin > summary::-webkit-details-marker { display: none; }
+    .queue-clear-bin > summary:hover { color: var(--ink); background: var(--panel); }
+    .queue-clear-queues { margin-top: 8px; }
     .queue-group { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; margin-bottom: 8px; }
     /* WT-26: alarm red (not warn amber) to match .qh-state.stuck and read as
        higher-contrast/higher-urgency than the ordinary "backlog" amber. */
@@ -1076,7 +1098,7 @@ def render_index(payload: Dict[str, Any], chat_rows: Optional[List[Dict[str, Any
             return "backlog"
         return "ready"
 
-    queue_groups = []
+    queue_cards: Dict[str, str] = {}
     for r in rows:
         qname = str(r["queue"])
         qname_safe = html.escape(qname)
@@ -1148,7 +1170,7 @@ def render_index(payload: Dict[str, Any], chat_rows: Optional[List[Dict[str, Any
                 f'      </div>\n'
             )
 
-        queue_groups.append(
+        queue_cards[qname] = (
             f'    <div class="{group_cls}">\n'
             f'{qh}'
             f'{wk_rows}'
@@ -1156,7 +1178,66 @@ def render_index(payload: Dict[str, Any], chat_rows: Optional[List[Dict[str, Any
         )
 
     if rows:
-        queue_list_html = '    <div class="queue-list">\n' + "".join(queue_groups) + "    </div>\n"
+        if any(str(r.get("group") or "").strip() for r in rows):
+            categories: Dict[str, List[Dict[str, Any]]] = {}
+            for r in rows:
+                categories.setdefault(str(r.get("group") or "").strip(), []).append(r)
+
+            def _category_order(item):
+                name, category_rows = item
+                has_stuck = any(r.get("state") == "stuck" for r in category_rows)
+                return (not has_stuck, not bool(name), name.lower())
+
+            category_html = []
+            for group_name, category_rows in sorted(categories.items(), key=_category_order):
+                def _is_clear_row(r: Dict[str, Any]) -> bool:
+                    return (int(r.get("depth") or 0) == 0
+                            and r.get("state") in ("", "clear")
+                            and int(r.get("workers_live") or 0) == 0)
+
+                active_rows = [r for r in category_rows if not _is_clear_row(r)]
+                clear_rows = [r for r in category_rows if _is_clear_row(r)]
+                cards = "".join(queue_cards[str(r["queue"])] for r in active_rows)
+                if clear_rows:
+                    clear_count = len(clear_rows)
+                    clear_cards = "".join(queue_cards[str(r["queue"])] for r in clear_rows)
+                    cards += (
+                        f'        <details class="queue-clear-bin">\n'
+                        f'          <summary>{clear_count} clear queue{"" if clear_count == 1 else "s"}</summary>\n'
+                        f'          <div class="queue-clear-queues">\n{clear_cards}          </div>\n'
+                        f'        </details>\n'
+                    )
+                queue_count = len(category_rows)
+                open_count = sum(int(r.get("depth") or 0) for r in category_rows)
+                stuck_count = sum(1 for r in category_rows if r.get("state") == "stuck")
+                expanded = any(
+                    r.get("state") in ("stuck", "active", "parked")
+                    or int(r.get("workers_live") or 0) > 0
+                    or int(r.get("awaiting_human") or 0) > 0
+                    or int(r.get("awaiting_answer") or 0) > 0
+                    for r in category_rows
+                )
+                meta = [f'{queue_count} queue{"" if queue_count == 1 else "s"}']
+                if open_count:
+                    meta.append(f'{open_count} open')
+                if stuck_count:
+                    meta.append(f'{stuck_count} stuck')
+                if not open_count and not stuck_count:
+                    meta.append("clear")
+                label = group_name or "Ungrouped"
+                category_html.append(
+                    f'      <details class="queue-category"{ " open" if expanded else ""}>\n'
+                    f'        <summary>\n'
+                    f'          <span class="qc-caret" aria-hidden="true">›</span>\n'
+                    f'          <span class="qc-name">{html.escape(label)}</span>\n'
+                    f'          <span class="qc-meta mono">{html.escape(" · ".join(meta))}</span>\n'
+                    f'        </summary>\n'
+                    f'        <div class="queue-category-queues">\n{cards}        </div>\n'
+                    f'      </details>\n'
+                )
+            queue_list_html = '    <div class="queue-list">\n' + "".join(category_html) + "    </div>\n"
+        else:
+            queue_list_html = '    <div class="queue-list">\n' + "".join(queue_cards.values()) + "    </div>\n"
     else:
         queue_list_html = (
             '    <div class="empty">\n'

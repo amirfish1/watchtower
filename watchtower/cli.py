@@ -20,6 +20,7 @@
     wt close <ref>            close a ticket (summary + commit proof required)
     wt reopen <ref>           reopen a closed ticket back to the open pool
     wt drain on|off Q         opt a queue in/out of auto-spawn
+    wt queue archive|group    retire dead queues / set dashboard display groups
     wt workers                list workers the watcher started
     wt block / blocked        park a ticket needing a human / list parked
     wt answer / discuss       answer a blocked ticket / attach to its session
@@ -555,6 +556,36 @@ def cmd_queue_unarchive(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_queue_group(args: argparse.Namespace) -> int:
+    """Show or set a queue's display group (dashboard metadata only)."""
+    from . import config
+    name = args.name
+    if name not in config.all_queues(include_archived=True):
+        print(f"wt: unknown queue {name!r}", file=sys.stderr)
+        return 1
+    if args.clear and args.group is not None:
+        print("wt: pass a group name or --clear, not both", file=sys.stderr)
+        return 2
+    if args.clear:
+        entry = config.set_queue_group(name, "")
+    elif args.group is not None:
+        try:
+            entry = config.set_queue_group(name, args.group)
+        except ValueError as exc:
+            print(f"wt: {exc}", file=sys.stderr)
+            return 2
+    else:
+        entry = config.get_queue_config(name)
+    group = str(entry.get("queue_group") or "") if isinstance(entry, dict) else ""
+    if args.json:
+        print(json.dumps({"queue": name, "group": group}, indent=2))
+    elif args.group is None and not args.clear:
+        print(f"{name}: {group or '(ungrouped)'}")
+    else:
+        print(f"{name}: group {group or 'cleared'}")
+    return 0
+
+
 def cmd_queue_ls(args: argparse.Namespace) -> int:
     from . import config
     rows = []
@@ -565,13 +596,15 @@ def cmd_queue_ls(args: argparse.Namespace) -> int:
         if not (args.archived or args.all) and arch:
             continue
         at = entry.get("archived_at", "") if isinstance(entry, dict) else ""
-        rows.append({"queue": name, "archived": arch, "archived_at": at})
+        group = entry.get("queue_group", "") if isinstance(entry, dict) else ""
+        rows.append({"queue": name, "group": group, "archived": arch, "archived_at": at})
     if args.json:
         print(json.dumps(rows, indent=2))
     else:
         for r in rows:
             tag = f"  archived {r['archived_at']}".rstrip() if r["archived"] else ""
-            print(f"{r['queue']}{tag}")
+            group = f"  [{r['group']}]" if r.get("group") else ""
+            print(f"{r['queue']}{group}{tag}")
         if not rows:
             print("(no queues)")
     return 0
@@ -7790,9 +7823,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser(
         "queue",
-        help="retire or restore a queue (archive / unarchive / ls)",
+        help="retire, restore, list, or group queues",
         description=(
-            "Retire dead queues without deleting history. An archived queue is "
+            "Retire dead queues without deleting history and assign display groups. An archived queue is "
             "hidden from `wt status`, `wt models migrate/unpin`, the dashboard "
             "and the reconciler; `wt find <ref>` still reads its tickets."
         ),
@@ -7810,6 +7843,12 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("name", metavar="QUEUE")
     a.add_argument("--json", action="store_true")
     a.set_defaults(func=cmd_queue_unarchive)
+    a = qs.add_parser("group", help="show or set a queue's display group")
+    a.add_argument("name", metavar="QUEUE")
+    a.add_argument("group", nargs="?", default=None, metavar="GROUP")
+    a.add_argument("--clear", action="store_true", help="remove the queue's display group")
+    a.add_argument("--json", action="store_true")
+    a.set_defaults(func=cmd_queue_group)
     a = qs.add_parser("ls", help="list configured queues")
     a.add_argument("--archived", action="store_true", help="list only archived queues")
     a.add_argument("--all", action="store_true", help="list active and archived queues")

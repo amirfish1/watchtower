@@ -158,6 +158,8 @@ wt close  DEMO-1 --summary "fixed the overlap" --commit <SHA> \
 
 wt drain on DEMO                       # enable auto-drain for a queue
 wt drain off DEMO                      # disable auto-drain
+wt queue group DEMO Ops                 # group queues on the dashboard
+wt queue archive DEMO --apply           # hide a dead queue, keeping its history
 wt set -q DEMO --repo-path /path/to/repo --engine claude
 
 wt workers                             # list workers the watcher started

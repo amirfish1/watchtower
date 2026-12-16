@@ -551,6 +551,26 @@ def is_tracker(queue: str) -> bool:
     return queue_kind(queue) == "tracker"
 
 
+def queue_group(queue: str) -> str:
+    """Optional display grouping for dashboards and queue listings."""
+    return str(_queue_entry(queue).get("queue_group") or "").strip()
+
+
+def set_queue_group(queue: str, group: str) -> Dict[str, Any]:
+    """Set or clear the queue's display group (metadata only)."""
+    group = " ".join(str(group or "").split())
+    if len(group) > 40:
+        raise ValueError("queue group must be at most 40 characters")
+    data = _load()
+    entry = data.setdefault(queue, {})
+    if group:
+        entry["queue_group"] = group
+    else:
+        entry.pop("queue_group", None)
+    _save(data)
+    return entry
+
+
 def require_work_queue(queue: str) -> None:
     if is_tracker(queue):
         raise ValueError(f"{queue} is a tracker queue; worker claims and dispatch are disabled")
