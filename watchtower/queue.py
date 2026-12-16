@@ -5994,7 +5994,12 @@ def _sync_duplicates_unlocked(data: Dict[str, Any]) -> None:
         it["status"] = target_status
         it["updated_at"] = now
         it["closed_at"] = now if complete else None
-        _clear_block(it)
+        if complete:
+            _clear_block(it)
+        else:
+            # Still waiting on the original: keep the recorded wait.
+            it["needs_input"] = False
+            it["block_question"] = ""
         it["gate_feedback"] = snapshot["feedback"] if not complete else ""
         it.pop("gate_pending", None)
         it.pop("gate_stages", None)
@@ -9726,8 +9731,14 @@ def _clear_block(item: Dict[str, Any]) -> None:
         item.pop(field, None)
 
 
-def _refuse_closed_block(item: Dict[str, Any], ident: Any) -> None:
-    if item.get("status") == "closed":
+def _assessment_escalation(item: Dict[str, Any], origin: Any) -> bool:
+    """The one question that belongs on a closed ticket: its post-fix
+    assessment (WT-21) runs after close and could not finish."""
+    return origin == "stage" and (item.get("assessment") or {}).get("status") == "failed"
+
+
+def _refuse_closed_block(item: Dict[str, Any], ident: Any, origin: str = "") -> None:
+    if item.get("status") == "closed" and not _assessment_escalation(item, origin):
         raise ValueError(f"{item.get('ref', ident)} is closed; file a follow-up for the new question")
 
 
@@ -9811,7 +9822,7 @@ def block(
         data = _load_unlocked()
         for it in data["items"]:
             if _matches(it, ident):
-                _refuse_closed_block(it, ident)
+                _refuse_closed_block(it, ident, origin)
                 if origin == "worker" and session_id and not force:
                     _block_owner_guard_unlocked(it, ident, str(session_id))
                 # Block timestamps are episode identities as well as times.
@@ -10713,7 +10724,8 @@ def list_blocked(
            if items is None else items)
     return [it for it in src
             if not config.ticket_is_archived(it)
-            and (include_closed or it.get("status") != "closed")
+            and (include_closed or it.get("status") != "closed"
+                 or _assessment_escalation(it, it.get("block_origin")))
             and _is_blocked(it)]
 
 

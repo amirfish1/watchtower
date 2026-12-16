@@ -4716,7 +4716,7 @@ class GitHubIssuesBackend:
             return None
         if expect and any(item.get(k) != v for k, v in expect.items()):
             return None
-        _q._refuse_closed_block(item, ident)
+        _q._refuse_closed_block(item, ident, origin)
         number = str(item["number"])
         body, meta = _split_body(item.get("_github_body") or item.get("text", ""))
         now = _now_iso()

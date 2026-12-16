@@ -247,6 +247,7 @@ def test_assessor_killed_twice_rotates_token_then_fails(stg):
     it = stg.q.get(ref)
     assert it["assessment"]["status"] == "failed" and it["needs_input"] is True
     assert it["status"] == "closed"
+    assert [i["ref"] for i in stg.q.list_blocked()] == [ref]   # the owner can see it
     assert len(_activity(stg, "STAGE_BLOCK", ref)) == 1
 
 

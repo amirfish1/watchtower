@@ -1055,10 +1055,11 @@ def test_31_local_items_are_untouched():
 
 
 # Each hit audited: usage carries history_base; github_duplicates refuses when
-# degraded; queue's are history_total, the resolved-only duplicate check and the
-# local-only sent_back (the GitHub backend never writes one); github_pipeline
+# degraded; queue's are history_total, the resolved-only duplicate check, the
+# local-only sent_back (the GitHub backend never writes one) and the local-only
+# client_close_revision (two hits on one lookup); github_pipeline
 # counts its overlay; owner_wait_init's prefix compare refuses a partial view.
-ALLOWED = {"usage.py": 1, "github_duplicates.py": 2, "queue.py": 3,
+ALLOWED = {"usage.py": 1, "github_duplicates.py": 2, "queue.py": 5,
            "github_pipeline.py": 1, "owner_wait_init.py": 2}
 
 

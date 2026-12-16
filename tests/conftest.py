@@ -34,6 +34,22 @@ def hermetic_persistent_storage(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def hermetic_git_config(tmp_path_factory, monkeypatch):
+    """A host's global hooks must not rewrite the commits tests make.
+
+    A machine-wide ``prepare-commit-msg`` replaced the ``Agent-Machine``
+    trailer the landing-recheck tests write, failing them on that host only.
+    """
+    # `git bisect run` and hooks export these; a test's `git init` would then
+    # write into the real clone (core.bare, identity, refs).
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    path = tmp_path_factory.mktemp("git-config") / "gitconfig"
+    path.write_text("[user]\n\tname = Test\n\temail = test@example.test\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(path))
+
+
+@pytest.fixture(autouse=True)
 def isolated_watch_scheduler(monkeypatch):
     """Keep reconcile's background scheduler from outliving test storage."""
     from watchtower import watches
