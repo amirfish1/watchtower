@@ -10,6 +10,7 @@ import sqlite3
 _BOUNDARY = ("close", "closed", "reopen", "reopened")
 _LEFT_OUT = re.compile(r"([A-Za-z][A-Za-z ]{0,40}?) was left out", re.I)
 _PROVIDER = re.compile(r"\b[A-Z0-9]{16,}\b")
+_QTAG = re.compile(r"\[Q\d+:[a-z0-9-]+\]", re.I)
 
 
 def _rows(path):
@@ -49,7 +50,7 @@ def check_close(store, before, after):
 
 
 def close_basis(store, ticket):
-    """Read-only close reason: owner-handled, receipt, final, staff, or ''."""
+    """Read-only close reason: owner-handled, receipt, final, staff, private, or ''."""
     policy = store.with_suffix(".eve-delivery.json")
     if not policy.exists() or not ticket.get("client_id"):
         return ""
@@ -78,20 +79,21 @@ def _basis(policy, ticket):
 
 def _request_basis(data, ticket, request):
     route = _route(data, ticket, request)
-    if route is None:
-        return ""
     # A subject the coordinator says was left out is never treated as covered
     # by a combined customer delivery, even when that answer also cites one.
-    if _owner_claim(ticket, request):
+    # That claim also blocks a private settlement until the direct answer is seen.
+    if route is not None and _owner_claim(ticket, request):
         transport, chat = route
         created = request.get("createdAt") or ticket.get("created_at")
         if _seen_after(data, transport, chat, _ms(created)):
             return "owner-handled"
         return ""
-    if _final_proof(data, ticket, request, route):
+    if route is not None and _final_proof(data, ticket, request, route):
         return "final"
-    if _reconciled(data, ticket, request, route):
+    if route is not None and _reconciled(data, ticket, request, route):
         return "receipt"
+    if _private_resolution(ticket):
+        return "private"
     return ""
 
 
@@ -148,6 +150,44 @@ def _answers(ticket):
 def _owner_claim(ticket, request):
     title = str(request.get("title") or "")
     return any(_left_out_matches(text, title) for text in _answers(ticket))
+
+
+def _private_hold(text):
+    """True when this text forbids the client send and settles the ticket privately.
+
+    A claim that a customer message covers the ticket stays on the receipt path.
+    """
+    low = text.lower()
+    if "covers this ticket" in low:
+        return False
+    send_forbidden = "do not send" in low or "no client send" in low
+    settled = "privately" in low and ("settle" in low or "private resolution" in low)
+    return send_forbidden and settled
+
+
+def _qtags(text):
+    return {tag.lower() for tag in _QTAG.findall(text)}
+
+
+def _private_resolution(ticket):
+    """Same question tag on a worker-free human comment and on a routed answer."""
+    human = set()
+    answered = set()
+    for event in ticket.get("history") or []:
+        if not isinstance(event, dict):
+            continue
+        text = event.get("text")
+        if not isinstance(text, str) or not _private_hold(text):
+            continue
+        tags = _qtags(text)
+        if not tags:
+            continue
+        by = event.get("by") if isinstance(event.get("by"), dict) else {}
+        if event.get("event") == "comment" and _kind(event) == "human" and not by.get("worker"):
+            human.update(tags)
+        elif event.get("event") == "answer":
+            answered.update(tags)
+    return bool(human & answered)
 
 
 def _left_out_matches(text, title):

@@ -1115,3 +1115,58 @@ def test_eve_left_out_phrase_does_not_block_a_different_request(wt, tmp_path):
     with pytest.raises(ValueError, match="final customer delivery"):
         q.close(ref)
     assert q.get(ref)["status"] == "open"
+
+
+def test_eve_private_resolution_closes_without_a_customer_receipt(wt, tmp_path):
+    q = wt.q
+    tag = "[Q1807:gut-integration-update]"
+    comment = (tag + " Coordinator decision: do not send the final integration update. "
+               "Settle this ticket privately, with no client send.")
+    answer = (tag + " Do not send the final integration update or queue anything. "
+              "Settle the verification privately.")
+    ref, _now = _eve_fixture(q, tmp_path, title="Verify Stripe, Weave, and Referrizer connections", history=[
+        {"event": "comment", "at": "2026-12-16T01:40:47Z", "by": {"kind": "human"}, "text": comment},
+        {"event": "answer", "at": "2026-12-16T02:55:39Z", "by": {"kind": "worker"}, "text": answer},
+    ])
+    from watchtower.eve_delivery import close_basis
+    assert close_basis(q._db_path(), q.get(ref)) == "private"
+    assert q.close(ref)["status"] == "closed"
+
+
+def test_eve_private_resolution_rejects_a_worker_or_receipt_shaped_claim(wt, tmp_path):
+    q = wt.q
+    tag = "[Q1807:gut-integration-update]"
+    comment = (tag + " Coordinator decision: do not send the final update. "
+               "Settle this ticket privately, with no client send.")
+    answer = (tag + " Do not send anything. Settle the verification privately.")
+    ref, _now = _eve_fixture(q, tmp_path, title="Verify connections", history=[
+        {"event": "answer", "at": "2026-12-16T02:55:39Z", "by": {"kind": "worker"}, "text": answer},
+    ])
+    from watchtower.eve_delivery import close_basis
+    assert close_basis(q._db_path(), q.get(ref)) == ""
+    with pytest.raises(ValueError, match="final customer delivery"):
+        q.close(ref)
+
+    ref, _now = _eve_fixture(q, tmp_path, title="Verify connections", history=[
+        {"event": "comment", "at": "2026-12-16T01:40:47Z",
+         "by": {"kind": "human", "worker": "gut-worker"}, "text": comment},
+        {"event": "answer", "at": "2026-12-16T02:55:39Z", "by": {"kind": "worker"}, "text": answer},
+    ])
+    assert close_basis(q._db_path(), q.get(ref)) == ""
+
+    other = "[Q1999:gut-integration-update]"
+    ref, _now = _eve_fixture(q, tmp_path, title="Verify connections", history=[
+        {"event": "comment", "at": "2026-12-16T01:40:47Z", "by": {"kind": "human"}, "text": comment},
+        {"event": "answer", "at": "2026-12-16T02:55:39Z", "text": other + " Do not send. Settle privately."},
+    ])
+    assert close_basis(q._db_path(), q.get(ref)) == ""
+
+    covered = answer + " Message 3EB07DCF41001FAE5D50CC covers this ticket."
+    ref, _now = _eve_fixture(q, tmp_path, title="Verify connections", history=[
+        {"event": "comment", "at": "2026-12-16T01:40:47Z", "by": {"kind": "human"}, "text": comment},
+        {"event": "answer", "at": "2026-12-16T02:55:39Z", "text": covered},
+    ])
+    assert close_basis(q._db_path(), q.get(ref)) == ""
+    with pytest.raises(ValueError, match="final customer delivery"):
+        q.close(ref)
+    assert q.get(ref)["status"] == "open"
