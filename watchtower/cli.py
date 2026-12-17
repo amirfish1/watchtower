@@ -2409,8 +2409,8 @@ def _resolution_from_args(
         "follow_ups": list(args.follow_up or []),
         "unresolved": list(args.unresolved or []),
     }
-    if getattr(args, "_watch_specs", None):
-        res["watches"] = args._watch_specs
+    if getattr(args, "watch", None):
+        res["watches"] = [{"name": name} for name in args.watch]
     if getattr(args, "commit", ""):
         res["commit"] = args.commit
     if getattr(args, "no_code", False):
@@ -2753,13 +2753,6 @@ def cmd_close(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
-    if getattr(args, "watch", None):
-        try:
-            from . import watches
-            args._watch_specs = watches.snapshots(args.watch, args.ref)
-        except ValueError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 1
     if args.commit:
         verified, error = _verify_close_commit(args.ref, args.commit)
         if error:
@@ -5528,7 +5521,7 @@ def cmd_monitor(args: argparse.Namespace) -> int:
         from . import watches
         try:
             if args.add_source:
-                result = watches.add_source(args.add_source, args.registry)
+                result = watches.add_source(args.add_source, args.registry, user=args.source_user)
             elif args.register:
                 result = watches.register(args.register, command=args.cmd, cwd=args.cwd,
                                           where=args.where, schedule=args.schedule,
@@ -9276,8 +9269,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_config)
 
     s = sub.add_parser("monitor")
-    s.add_argument("--add-source", default="", metavar="SSH_HOST", help="read-only remote watch registry for owner views")
+    s.add_argument("--add-source", default="", metavar="SSH_HOST", help="read-only remote watch registry for owner views and closes")
     s.add_argument("--registry", default="", help="absolute remote watches.json path; never executed locally")
+    s.add_argument("--source-user", default="", help="read as this remote service account via existing sudo -n access")
     s.add_argument("--register", default="", metavar="NAME")
     s.add_argument("--run", default="", metavar="NAME")
     s.add_argument("--list", action="store_true")

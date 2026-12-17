@@ -559,6 +559,43 @@ def test_remote_source_replaces_historical_specs_and_shares_receipts(env, tmp_pa
     assert row['last']['status'] == 'not-run'
 
 
+@pytest.mark.parametrize("availability", ["verified", "unrun", "unavailable", "ambiguous"])
+def test_close_with_remote_watch_keeps_execution_on_source(env, tmp_path, monkeypatch, availability):
+    from types import SimpleNamespace
+    q, cli, _a, _ov, name = env
+    ref = _ticket(q, name)
+    remote = _remote_registry(tmp_path, last=(
+        {} if availability == "unrun" else dict(status="pending", at=9000, evidence="source receipt")
+    ))
+    assert cli.main(["monitor", "--add-source", "macbook", "--registry", "/remote/watches.json",
+                     "--source-user", "watchuser"]) == 0
+    if availability == "ambiguous":
+        watches.add_source("othermac", "/remote/watches.json", user="watchuser")
+
+    original_run = watches.subprocess.run
+
+    def fetch(argv, **kwargs):
+        if argv[0] != "ssh":
+            return original_run(argv, **kwargs)
+        assert argv[-1] == "sudo -n -u watchuser -- cat -- /remote/watches.json"
+        return SimpleNamespace(returncode=int(availability == "unavailable"), stdout=json.dumps(remote))
+
+    monkeypatch.setattr(watches.subprocess, "run", fetch)
+    monkeypatch.setattr(watches, "_execute", lambda spec: pytest.fail("remote execution"))
+    result = cli.main(["close", ref, "--worker", "w1", "--summary", "Verified", "--no-code",
+                       "--watch", "mac-check"])
+    item = q.get(ref)
+    if availability != "verified":
+        assert result == 1 and item["status"] != "closed"
+        return
+    assert result == 0 and item["status"] == "closed"
+    assert item["resolution"]["watches"] == [dict(remote["checks"]["mac-check"], origin=ref)]
+    row = next(row for row in watches.owner_rows([item]) if row["ref"] == ref)
+    assert row["source_host"] == "macbook" and row["last"]["evidence"] == "source receipt"
+    assert watches.run(items=[item]) == []
+    assert not watches._load()["checks"] and not watches._load()["bindings"]
+
+
 def test_remote_never_run_overdue_and_source_failure_are_visible(env, tmp_path, monkeypatch):
     from types import SimpleNamespace
     _q, _cli, _a, ov, _name = env

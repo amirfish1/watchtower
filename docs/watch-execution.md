@@ -65,22 +65,31 @@ WT-90 live repairs:
 This infrastructure repair does not assert that pending natural customer
 acceptance passed. Those checks continue permanently and report actual gaps.
 
-## Cross-host owner views (WT-92)
+## Cross-host watch evidence (WT-92)
 
 Issue close snapshots are historical evidence, not a cross-host registry. Opt in
 to read another host's current registered revisions and receipts with:
 
 ```
 wt monitor --add-source macbook --registry /Users/amirfish/.local/share/watchtower/watches.json
+wt monitor --add-source hermes --source-user hermes \
+  --registry /home/hermes/.local/share/watchtower/watches.json
 ```
 
-This authorizes only a read of that registry using the existing SSH identity
-(BatchMode, 3-second connection and 5-second total timeout). Owner views cache
-reads for 60 seconds, use exact current or audited prior specs to associate
-inherited closes, and share the latest receipt for an identical revision. Existing
+The read uses the existing SSH identity (BatchMode, 3-second connection and
+5-second total timeout). Optional `--source-user` uses existing passwordless
+sudo access to read a private registry as its service account. Reads are
+cached for 60 seconds. Owner views use exact current or audited prior specs to
+associate inherited closes and share the latest receipt for an identical revision. Existing
 empty duplicate bindings also inherit the receipt in the projection. Overdue
 never-run detection uses the executing registry's registration or attachment time,
 regardless of which host displays it. Local registrations retain priority.
+
+A close can attach an already running remote check with `--watch NAME`.
+When the name is absent locally, the close requires one configured available
+source with a run receipt for its current registered revision. An ambiguous
+name or an unavailable sole source leaves the ticket open. The close records
+the normal watch snapshot, and owner views use the source's ongoing receipts.
 
 Remote checks and bindings remain in the source cache, never in the local
 executable registry; viewing the metadata cannot start a check. A failed read

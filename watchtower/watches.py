@@ -153,16 +153,46 @@ def revision_registered_at(data, name):
 
 
 def snapshots(names, ref):
-    """Validate before close; include runnable specification in the resolution."""
+    """Resolve close evidence without importing remote execution authority."""
     with _lock():
-        checks = _load()["checks"]
-        out = []
-        for name in dict.fromkeys(names):
-            if name not in checks:
-                raise ValueError(f"watch {name!r} is not registered; register a runnable check first")
-            _validate_evidence_rule(checks[name])
-            out.append(dict(checks[name], origin=ref))
-        return out
+        data = _load()
+    checks = data["checks"]
+    names = list(dict.fromkeys(names))
+    missing = [name for name in names if name not in checks]
+    if missing:
+        remote_matches = {name: [] for name in missing}
+        unavailable = []
+        for host, source in data.get("sources", {}).items():
+            remote, warning = _source_data(host, source)
+            if warning:
+                unavailable.append(host)
+                continue
+            for name in missing:
+                spec = remote["checks"].get(name)
+                if not spec:
+                    continue
+                # A machine-local close cannot start an unbound remote check.
+                # Require a receipt for the current revision on its host.
+                if any(_same_spec(binding["spec"], spec) and
+                       binding.get("last", {}).get("status") in ("pending", "pass", "fail")
+                       for binding in remote["bindings"].values()):
+                    remote_matches[name].append((host, spec))
+        checks = dict(checks)
+        for name, matches in remote_matches.items():
+            if len(matches) > 1:
+                hosts = ", ".join(host for host, _ in matches)
+                raise ValueError(f"watch {name!r} has multiple verified sources: {hosts}")
+            if not matches:
+                suffix = f"; unavailable sources: {', '.join(unavailable)}" if unavailable else ""
+                raise ValueError(f"watch {name!r} is not registered locally or verified on a configured source{suffix}")
+            checks[name] = matches[0][1]
+    for name in names:
+        _validate_evidence_rule(checks[name])
+    return [dict(checks[name], origin=ref) for name in names]
+
+
+def _same_spec(snapshot, spec):
+    return {k: v for k, v in snapshot.items() if k != "origin"} == spec
 
 
 def _trusted_spec(data, snapshot):
@@ -170,8 +200,7 @@ def _trusted_spec(data, snapshot):
     name = snapshot.get("name")
     current = data["checks"].get(name)
     candidates = [current] + [r["spec"] for r in data.get("revisions", {}).get(name, [])]
-    supplied = {k: v for k, v in snapshot.items() if k != "origin"}
-    return current if current and supplied in candidates else None
+    return current if current and any(_same_spec(snapshot, spec) for spec in candidates) else None
 
 
 def sync(items):
@@ -209,17 +238,20 @@ def sync(items):
         return data
 
 
-def add_source(host, registry):
+def add_source(host, registry, *, user=''):
     """Authorize metadata reads only. Remote specs never enter ``checks``."""
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.@-]*", host):
         raise ValueError("source host must be an SSH host or alias")
     if not registry.startswith("/") or "\n" in registry:
         raise ValueError("source registry must be an absolute path")
+    if user and not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_.-]*", user):
+        raise ValueError("source user must be a service account name")
+    spec = dict(registry=registry, **({"user": user} if user else {}))
     with _lock():
         data = _load()
-        data.setdefault("sources", {})[host] = dict(registry=registry)
+        data.setdefault("sources", {})[host] = spec
         _save(data)
-    return dict(host=host, registry=registry)
+    return dict(host=host, **spec)
 
 
 def _source_data(host, source):
@@ -228,9 +260,12 @@ def _source_data(host, source):
     cache = source.get("cache") or {}
     if now - source.get("attempted_at", 0) >= 60:
         try:
+            command = "cat -- " + shlex.quote(source["registry"])
+            if user := source.get("user"):
+                # The SSH login may not be able to read the daemon's private registry.
+                command = "sudo -n -u " + shlex.quote(user) + " -- " + command
             proc = subprocess.run(
-                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", host,
-                 "cat -- " + shlex.quote(source["registry"])],
+                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", host, command],
                 capture_output=True, text=True, timeout=5)
             if proc.returncode:
                 raise ValueError(f"SSH registry read exited {proc.returncode}")
@@ -238,9 +273,14 @@ def _source_data(host, source):
             if not isinstance(remote, dict) or not all(
                     isinstance(remote.get(k), dict) for k in ("checks", "bindings")):
                 raise ValueError("invalid watch registry")
-            # No source chaining; retain only metadata used in the projection.
-            cache = {k: remote.get(k, {}) for k in
-                     ("checks", "bindings", "revisions", "registered_at")}
+            # No source chaining or receipt histories in the local cache.
+            cache = {k: remote.get(k, {}) for k in ("checks", "revisions", "registered_at")}
+            cache["bindings"] = {
+                key: {k: binding[k] for k in ("spec", "last", "first_real_pass", "attached_at")
+                      if k in binding}
+                for key, binding in remote["bindings"].items()
+                if isinstance(binding, dict) and isinstance(binding.get("spec"), dict)
+            }
             source.update(cache=cache, fetched_at=now, error="")
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             source["error"] = str(exc)
@@ -249,7 +289,7 @@ def _source_data(host, source):
             current = _load()
             # A concurrent source edit must not be overwritten.
             target = current.get("sources", {}).get(host)
-            if target and target["registry"] == source["registry"]:
+            if target and (target["registry"], target.get("user")) == (source["registry"], source.get("user")):
                 target.update(source)
                 _save(current)
     warning = ""
