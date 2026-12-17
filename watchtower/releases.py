@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import time
 import urllib.request
 import urllib.parse
@@ -172,8 +173,64 @@ def _gh(path):
     return json.loads(proc.stdout)
 
 
+def served_spec(target):
+    """Host settings for a target whose live build only its public pages show.
+
+    ``release-targets.json`` beside queue-config.json maps a target name to
+    ``{"vercel_project", "vercel_scope", "branch", "pages": [url, ...]}``. It
+    exists for projects that record no GitHub deployments. A missing or broken
+    file maps nothing, so the other targets keep being observed.
+    """
+    path = config.config_path().with_name("release-targets.json")
+    try:
+        spec = json.loads(path.read_text()).get(target)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, AttributeError) as exc:
+        q._log("RELEASE_TARGETS", f"unreadable {path}: {type(exc).__name__}")
+        return None
+    return spec
+
+
+def _served_deployment(page):
+    request = urllib.request.Request(page, headers={"Cache-Control": "no-cache"})
+    with urllib.request.urlopen(request, timeout=6) as response:
+        html = response.read().decode("utf-8", "replace")
+    found = re.search(r'<html\b[^>]*\bdata-dpl-id="(dpl_[A-Za-z0-9]+)"', html)
+    return found.group(1) if found else ""
+
+
+def probe_served(spec):
+    """Read-only: the Vercel deployment every listed public page is serving.
+
+    The project's production pointer can lag or lead what visitors get, so the
+    pages name the deployment and Vercel only supplies its commit.
+    """
+    served = {_served_deployment(page) for page in spec["pages"]}
+    if len(served) != 1 or not all(served):
+        return "", ""
+    deployment = served.pop()
+    proc = subprocess.run(
+        ["vercel", "api", f"/v13/deployments/{deployment}", "--scope", spec["vercel_scope"], "--raw"],
+        capture_output=True, text=True, timeout=20, cwd=tempfile.gettempdir())
+    if proc.returncode:
+        raise ValueError("Vercel deployment evidence unavailable")
+    meta = json.loads(proc.stdout)
+    source = meta.get("gitSource") or {}
+    if (meta.get("name") != spec["vercel_project"] or meta.get("target") != "production"
+            or meta.get("readyState") != "READY" or not meta.get("aliasAssignedAt")
+            or source.get("ref") != spec["branch"]):
+        return "", ""
+    return str(source.get("sha") or ""), (
+        f"{len(spec['pages'])} public pages serve {deployment}; "
+        f"Vercel {spec['vercel_project']} promoted production from {spec['branch']}")
+
+
 def probe(target):
     """Return (build, source evidence). No successful report means no event."""
+    spec = served_spec(target)
+    if spec:
+        return probe_served(spec)
     if target == "watchtower:local":
         return RUNTIME_BUILD, "WatchTower daemon boot revision"
     match = _GITHUB.fullmatch(target)

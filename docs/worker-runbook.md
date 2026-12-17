@@ -214,6 +214,14 @@ wt await-release REF --worker ID --repo /path/to/repo --commit SHA \
 
 Targets: `github:OWNER/REPO:EXACT_ENVIRONMENT` observes the latest successful
 GitHub deployment; BYM's environment is `Production – bookyourmat-app`.
+A project with no GitHub deployments keeps its target name and gets an entry in
+`release-targets.json` beside `queue-config.json`:
+`{"TARGET": {"vercel_project": "NAME", "vercel_scope": "TEAM", "branch": "main",
+"pages": ["https://public-host/", "https://project.vercel.app/"]}}`. The daemon
+then reads the `data-dpl-id` those pages serve (all must agree) and asks Vercel,
+read-only, for that promoted production deployment's commit. On Hermes this
+covers `github:amirfish1/BYM-Finie:Production – bookyourmat-marketing`; do not
+write a per-ticket reporter for it.
 `ccc:dashboard` reads the running local dashboard's `/api/version` `code_rev`;
 `watchtower:local` uses the daemon's frozen boot revision. Other services/hosts
 can use an HTTP(S) JSON endpoint returning a frozen `code_rev` or `sha`.

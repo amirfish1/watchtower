@@ -509,3 +509,28 @@ def test_release_save_returns_without_revalidating_unrelated_queues(env, repo, m
     ref = park(env, repo)
     assert q.get(ref)["status"] == "awaiting_release"
     assert not calls
+
+
+def test_served_vercel_target_needs_agreeing_pages_and_a_promoted_build(env, monkeypatch, tmp_path):
+    import subprocess
+    from watchtower import config
+    *_, r = env
+    monkeypatch.setattr(config, "config_path", lambda: tmp_path / "queue-config.json")
+    target = "github:owner/repo:Production – site"
+    config.config_path().with_name("release-targets.json").write_text(json.dumps({target: {
+        "vercel_project": "site", "vercel_scope": "team", "branch": "main",
+        "pages": ["https://a.example/", "https://b.example/"]}}))
+    pages = {"https://a.example/": "dpl_new", "https://b.example/": "dpl_old"}
+    meta = {"name": "site", "target": "production", "readyState": "READY",
+            "aliasAssignedAt": 1, "gitSource": {"ref": "main", "sha": "a" * 40}}
+    monkeypatch.setattr(r, "_served_deployment", pages.__getitem__)
+    monkeypatch.setattr(r.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps(meta), ""))
+    monkeypatch.setattr(r, "_gh", lambda path: pytest.fail("a served target must not ask GitHub"))
+    assert r.probe(target) == ("", "")  # the hosts disagree mid-promotion
+    pages["https://b.example/"] = "dpl_new"
+    build, evidence = r.probe(target)
+    assert build == "a" * 40 and "dpl_new" in evidence
+    for unpromoted in ({"aliasAssignedAt": None}, {"target": None}, {"gitSource": {"ref": "next", "sha": "a" * 40}}):
+        meta_before, meta = meta, {**meta, **unpromoted}
+        assert r.probe(target) == ("", "")
+        meta = meta_before
