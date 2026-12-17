@@ -96,3 +96,20 @@ def test_claim_stops_at_cap_and_defers_while_holding_claim(env, monkeypatch):
     q.close("RQ-1", "w-1")  # counts a second ticket
     assert q.claim_next("w-1", project="RQ") == {"stop": True, "reason": "context_budget"}
     assert q.get("RQ-2")["status"] == "open"
+
+
+def test_stop_survives_a_stdout_filter(env, monkeypatch, capsys):
+    """OPS-1922: a worker's jq projection can swallow the stop JSON whole, so
+    the stop is also announced on stderr while stdout stays the same JSON."""
+    import argparse
+    import json
+
+    from watchtower import cli
+
+    monkeypatch.setattr(cli.q, "claim_next",
+                        lambda *a, **kw: {"stop": True, "reason": "context_budget"})
+    args = argparse.Namespace(queue="RQ", worker="w-1", ref=None, json=True)
+    assert cli.cmd_claim(args) == 0
+    out = capsys.readouterr()
+    assert json.loads(out.out) == {"stop": True, "reason": "context_budget"}
+    assert "STOP: do not claim another ticket (context_budget)" in out.err

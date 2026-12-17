@@ -1364,6 +1364,20 @@ def cmd_take(args: argparse.Namespace) -> int:
     return cmd_add(args)
 
 
+def _print_stop_json(payload: Dict[str, Any]) -> None:
+    """Emit a claim's stop response on stdout, and say so on stderr too.
+
+    Workers pipe the JSON through their own ``jq`` projections, which can
+    swallow a stop (a key that yields no values drops the whole object). The
+    empty output then reads as a drained queue while tickets are open
+    (OPS-1922). stderr stays outside that pipe.
+    """
+    print(json.dumps(payload))
+    reason = payload.get("reason")
+    print(f"STOP: do not claim another ticket{f' ({reason})' if reason else ''}",
+          file=sys.stderr)
+
+
 def cmd_claim(args: argparse.Namespace) -> int:
     worker = args.worker or _default_worker_id()
     ref = getattr(args, "ref", None) or None
@@ -1456,7 +1470,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
                 workers._mark_worker_released(worker)
                 _log("STOP", f"{worker} — {why}", queue=args.queue)
                 if args.json:
-                    print(json.dumps({"stop": True}))
+                    _print_stop_json({"stop": True})
                 else:
                     print("STOP: surplus worker (live>desired); exiting")
                 return 0
@@ -1466,7 +1480,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
     # Both explicit and automatic claims honor a reconciler stop.
     if item.get("stop"):
         if args.json:
-            print(json.dumps(item))
+            _print_stop_json(item)
         else:
             print("STOP: reconciler requested shutdown; exiting")
         return 0
