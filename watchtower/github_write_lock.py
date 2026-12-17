@@ -14,7 +14,7 @@ import re
 import threading
 import time
 import uuid
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from . import github_backend as gb
 
@@ -99,6 +99,14 @@ def _check_rest_limit(proc):
 def _fence_path(nonce):
     from .github_pipeline import path
     return path().parent / "gh-write-fences" / nonce
+
+
+def _remember_cleanup(repo, nonce):
+    # Publish the repository while still holding the fence. The daemon can
+    # find the retry without reading every repository on every tick.
+    receipt = _fence_path("cleanup") / f"{nonce}.{quote(repo, safe='')}"
+    receipt.parent.mkdir(exist_ok=True)
+    receipt.touch()
 
 
 def _json(proc):
@@ -214,7 +222,7 @@ def _delete(backend, node_id):
         time.sleep(attempt)
 
 
-def _recover_here(backend, label):
+def _recover_here(backend, label, *, ended_only=False):
     from .github_pipeline import owner_marker
     from .queue import fcntl
     try:
@@ -245,12 +253,97 @@ def _recover_here(backend, label):
             fcntl.flock(fence.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return False
-        if not dead and fence.read() != "ended":
+        if (ended_only or not dead) and fence.read() != "ended":
             return False
         _delete(backend, label["node_id"])
         # Keep the small fence file: a second recoverer may already have
         # opened it, and deleting/recreating its path would split the lock.
     return True
+
+
+class EndedLockRecovery:
+    """One daemon's background sweep of failed label cleanups."""
+
+    def __init__(self, *, stop_event=None):
+        # Check configured repositories on startup for fences written by
+        # older clients, which recorded "ended" without a repository receipt.
+        self._legacy_repos = None
+        self._requested = threading.Event()
+        self._stop = stop_event if stop_event is not None else threading.Event()
+        self._thread = None
+
+    def kick(self):
+        # Coalesce ticks while an API request is still in flight.
+        self._requested.set()
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, name="gh-lock-cleanup", daemon=True)
+            self._thread.start()
+
+    def _run(self):
+        while not self._stop.is_set():
+            before = time.time()
+            requested = self._requested.wait(0.5)
+            if self._stop.is_set():
+                return
+            # A relative wait can pause during suspend. Check the wall clock
+            # so resume prompts a sweep even if reconciliation is still busy.
+            if requested or time.time() - before > 1:
+                self._requested.clear()
+                self.sweep()
+
+    def sweep(self):
+        from . import config, queue
+
+        try:
+            if self._legacy_repos is None:
+                self._legacy_repos = {config.github_repo(project) for project in queue._github_projects()}
+                self._legacy_repos.discard("")
+            receipts = {}
+            for receipt in _fence_path("cleanup").glob("*"):
+                nonce, _, encoded_repo = receipt.name.partition(".")
+                if encoded_repo and re.fullmatch(r"[0-9a-f]{32}", nonce):
+                    receipts.setdefault(unquote(encoded_repo), {})[nonce] = receipt
+            repos = self._legacy_repos | receipts.keys()
+            for repo in sorted(repos, key=lambda repo: (repo not in receipts, repo)):
+                try:
+                    self._sweep_repo(repo, receipts.get(repo, {}))
+                except (gb.GitHubBackendError, OSError) as exc:
+                    print(f"[watchtower] GitHub write lock cleanup for {repo} failed: {exc}", flush=True)
+        except Exception as exc:  # A maintenance failure must leave retries enabled.
+            print(f"[watchtower] GitHub write lock sweep failed: {exc}", flush=True)
+
+    def _sweep_repo(self, repo, receipts):
+        from . import queue
+        from .github_pipeline import owner_marker
+
+        backend = gb.GitHubIssuesBackend("WT", repo=repo, queue_label="watchtower:WT",
+                                         auto_drain=False, partition_by_label=False)
+        with _transaction():
+            previous_graphql = using_graphql()
+            try:
+                try:
+                    label = _read(backend)
+                except _RestPrimaryLimit:
+                    _LOCAL.graphql = True
+                    label = _read(backend)
+                description = str((label or {}).get("description") or "").split()
+                nonce = ""
+                if (len(description) == 4 and description[0] == owner_marker()
+                        and re.fullmatch(r"[0-9a-f]{32}", description[-1])):
+                    nonce = description[-1]
+                    if _recover_here(backend, label, ended_only=True):
+                        queue._log("GH_LOCK_RECOVERED", f"{repo} removed ended label {label['node_id']}")
+                        nonce = ""
+            finally:
+                _LOCAL.graphql = previous_graphql
+
+        for recorded, receipt in receipts.items():
+            if recorded != nonce:
+                receipt.unlink(missing_ok=True)
+        # Keep observing an older owning-host transaction until it ends or
+        # its label disappears. A missing fence is not a recoverable lock.
+        if not nonce or not _fence_path(nonce).is_file():
+            self._legacy_repos.discard(repo)
 
 
 def _acquire(backend, description, repository_id=None):
@@ -328,6 +421,7 @@ def hold(backend):
     with _transaction(), path.open("x+") as fence:
         fcntl.flock(fence.fileno(), fcntl.LOCK_EX)
         _LOCAL.fd = fence.fileno()
+        deleted = False
         try:
             try:
                 repo_id = _graphql_repo(backend)["id"] if previous_graphql else None
@@ -342,14 +436,18 @@ def hold(backend):
                 yield
             finally:
                 _delete(backend, node_id)
+                deleted = True
         finally:
             try:
-                # Written only AFTER the transaction and its synchronous
-                # requests end, including when cleanup failed. A future
-                # writer can retry cleanup without restarting a live daemon;
-                # any inherited child must still release the flock first.
-                fence.write("ended")
-                fence.flush()
+                try:
+                    if not deleted:
+                        # A lost creation reply can also leave our label behind.
+                        _remember_cleanup(backend.repo, nonce)
+                finally:
+                    # A sibling process can retry cleanup once all inherited
+                    # descriptors are closed and the fence records "ended".
+                    fence.write("ended")
+                    fence.flush()
             finally:
                 _LOCAL.fd = previous_fd
                 _LOCAL.graphql = previous_graphql

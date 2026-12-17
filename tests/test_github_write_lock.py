@@ -223,6 +223,82 @@ def test_failed_cleanup_recovers_ended_transaction_in_live_process(tmp_path, mon
     assert json.loads(state.read_text())['mutex_labels'] == {}
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_daemon_recovers_ended_lock_without_an_owning_host_write(tmp_path, monkeypatch, legacy):
+    from watchtower import github_write_lock as lock
+
+    state, q, ref, backend = _setup(tmp_path, monkeypatch)
+    recovery = lock.EndedLockRecovery()
+    if not legacy:
+        recovery.sweep()  # Finish discovery before this transaction starts.
+    original_api = backend._gh_api
+
+    def failed_cleanup(method, path, *args, **kwargs):
+        if path == "graphql":
+            return subprocess.CompletedProcess([], 1, "{}", "gh: Service Unavailable (HTTP 503)")
+        return original_api(method, path, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(backend, "_gh_api", failed_cleanup)
+        mp.setattr(lock, "DELETE_ATTEMPTS", 1)
+        with pytest.raises(gb.GitHubBackendError, match="API failed"):
+            with backend._body_lock():
+                pass
+
+    stranded = json.loads(state.read_text())
+    nonce = stranded["mutex_labels"][lock.LABEL]["description"].split()[-1]
+    fence = lock._fence_path(nonce)
+    assert fence.read_text() == "ended"
+    receipt, = lock._fence_path("cleanup").iterdir()
+    if legacy:
+        receipt.unlink()
+    foreign = tmp_path / "foreign" / "queue.db"
+    with monkeypatch.context() as mp:
+        mp.setenv("WATCHTOWER_STORE", str(foreign))
+        lock.EndedLockRecovery().sweep()
+    assert json.loads(state.read_text()) == stranded
+
+    with fence.open() as child_fence:
+        q.fcntl.flock(child_fence, q.fcntl.LOCK_EX)
+        recovery.sweep()
+        assert json.loads(state.read_text()) == stranded
+    # The original owner is this live process. Only the drained ended fence
+    # permits the daemon to clear the immutable label id.
+    with monkeypatch.context() as mp:
+        mp.setenv("FAKE_LOCK_REST_PRIMARY_LIMIT", "1")
+        recovery.sweep()
+    assert json.loads(state.read_text())["mutex_labels"] == {}
+    assert json.loads(state.read_text())["issues"] == stranded["issues"]
+    assert fence.read_text() == "ended"
+    assert not receipt.exists()
+    monkeypatch.setenv("WATCHTOWER_STORE", str(foreign))
+    assert backend.claim_by_ref(ref, "other-host")["claimed_by"] == "other-host"
+
+
+def test_daemon_cleanup_sweeps_after_suspend_without_a_tick(monkeypatch):
+    from types import SimpleNamespace
+    from watchtower import github_write_lock as lock
+
+    wall_clock = iter([100.0, 100.5, 100.5, 7300.5])
+    monkeypatch.setattr(lock, "time", SimpleNamespace(time=lambda: next(wall_clock)))
+    recovery = lock.EndedLockRecovery()
+    waits = []
+
+    def wait(seconds):
+        waits.append(seconds)
+        return False
+
+    def sweep():
+        assert waits == [0.5, 0.5]
+        raise StopIteration
+
+    monkeypatch.setattr(recovery._requested, "wait", wait)
+    monkeypatch.setattr(recovery, "sweep", sweep)
+    with pytest.raises(StopIteration):
+        recovery._run()
+    assert waits == [0.5, 0.5]
+
+
 def test_server_error_conflict_still_recovers_stranded_lock(tmp_path, monkeypatch):
     """OPS-1037: GitHub answered a taken label name with HTTP 500 and an empty
     body (gh: "unexpected end of JSON input") instead of 422 already_exists.

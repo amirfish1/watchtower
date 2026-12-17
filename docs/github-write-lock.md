@@ -61,11 +61,16 @@ concurrent recoverers cannot lock different inodes for the same acquisition.
 
 There is no time-based stealing: issue API side effects have no server-enforced
 fencing token. The 30s wait limit ends a caller's attempt, not the holder's lock.
-A failed cleanup reports an error and retains its ended-transaction record. A
-later owning-host write retries safe cleanup; a live PID alone is no longer a
-reason to require a daemon restart. Do not restart a daemon merely because
-another host is busy. A locked foreign repo needs an owning-host write after
-that transaction and its request children have ended. If the host is unavailable, preserve the lock and track that dependency.
+A failed cleanup reports an error and retains its ended-transaction fence and a
+local repository receipt. The owning daemon scans for existing locks at startup
+and retries pending cleanup on each reconcile tick, on a CLI wake signal, and
+when its background wait detects system resume. Cleanup runs independently of
+reconciliation and records successful recovery as `GH_LOCK_RECOVERED`. It
+requires an explicit `ended` fence and exclusive descriptor access. A normal
+owning-host write can also recover a dead transaction after its children drain.
+Do not restart a daemon merely because another host is busy. An asleep or
+unavailable owner cannot run recovery. Preserve its lock until it is awake and
+GitHub is reachable.
 
 Never manually delete the reserved label **by name**, expire it, clear a
 foreign/unproven holder, or fall back to a local-only lock. A failed or ambiguous
@@ -110,5 +115,6 @@ Tests: `python3 -m pytest tests/test_github_write_lock.py` uses separate client
 processes, independent homes/stores and local locks, and a shared fake GitHub
 server whose label creation is atomic. It covers one winning claim, foreign
 and stale release/close refusal, crash recovery, an orphan request fence,
-immutable-ID cleanup, failed-cleanup recovery in a live daemon and API permission
-failure without an issue write.
+immutable-ID cleanup, daemon recovery without a new owning-host write (including
+pre-upgrade fences and resume scheduling), and API permission failure without an
+issue write.

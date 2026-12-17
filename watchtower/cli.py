@@ -6471,28 +6471,24 @@ class _TickProfiler:
 
 
 def _daemon_loop(args: argparse.Namespace) -> None:
-    """Own the GitHub-list-cache poller thread's lifetime, then run the tick
-    loop. A ``try/finally`` here (rather than inside the loop itself) is
-    what lets ``_daemon_loop_ticks`` stay exactly the plain ``while True``
-    it always was -- including a test driving it straight into an exception
-    via a monkeypatched ``time.sleep`` still reliably signals the poller
-    thread to stop instead of leaking it into every later test in the
-    process (it is a ``daemon=True`` thread: nothing else ever joins it)."""
+    """Run daemon ticks and signal the GitHub maintenance threads on exit."""
     import threading
-    from . import dashboard, github_backend
+    from . import dashboard, github_backend, github_write_lock
 
     dashboard.install_stack_dump_handler()  # kill -USR1 <pid> -> all stacks on stderr
-    gh_poller_stop = threading.Event()
+    gh_stop = threading.Event()
+    lock_recovery = (None if getattr(args, "dry_run", False)
+                     else github_write_lock.EndedLockRecovery(stop_event=gh_stop))
     threading.Thread(
         target=github_backend.poll_list_caches_forever,
         args=(5.0,),
-        kwargs={"stop_event": gh_poller_stop},
+        kwargs={"stop_event": gh_stop},
         daemon=True,
     ).start()
     try:
-        _daemon_loop_ticks(args)
+        _daemon_loop_ticks(args, lock_recovery=lock_recovery)
     finally:
-        gh_poller_stop.set()
+        gh_stop.set()
 
 
 # Memo TTLs only the long-lived daemon enables (WT-122); every other process
@@ -6513,7 +6509,7 @@ def _enable_daemon_memo_ttls() -> None:
         setattr(importlib.import_module(f"{__package__}.{module}"), attr, ttl)
 
 
-def _daemon_loop_ticks(args: argparse.Namespace) -> None:
+def _daemon_loop_ticks(args: argparse.Namespace, *, lock_recovery=None) -> None:
     # Read before anything can move the tree, so "what this process imported"
     # is compared with "what is installed" on every deploy tick below.
     boot_head, boot_held = _boot_head(), ""
@@ -6550,6 +6546,8 @@ def _daemon_loop_ticks(args: argparse.Namespace) -> None:
     tick_profiler = _TickProfiler()
     while True:
         tick_profiler.tick()
+        if lock_recovery is not None:
+            lock_recovery.kick()
         # Only a real auto-spawn daemon supervises stage sessions (WT-24).
         result = workers.reconcile_once(
             dry_run=dry_run,
@@ -6719,9 +6717,7 @@ def _daemon_loop_ticks(args: argparse.Namespace) -> None:
                 boot_held = _deploy_sync_tick(boot_head, boot_held)
             except Exception as e:  # noqa: BLE001 - never kill the loop
                 print(f"[watchtower] deploy sync failed: {e}", flush=True)
-        # WT-24: sleep until the next tick, but wake early when a CLI transition
-        # queued a stage session (the ticket state is the intent; the wake only
-        # cuts latency) and run a stage-only pass.
+        # WT-24: a CLI stage signal can wake us before the next full tick.
         from . import stages as _stages
         remaining = float(interval)
         supervising = bool(getattr(args, "auto_spawn", False)) and not dry_run
@@ -6729,6 +6725,8 @@ def _daemon_loop_ticks(args: argparse.Namespace) -> None:
             slept_from = time.time()
             if not _stages.sleep_until_wake(remaining, sleep=time.sleep):
                 break
+            if lock_recovery is not None:
+                lock_recovery.kick()
             if not supervising:     # a dry-run / spawn-less daemon never supervises
                 remaining -= max(0.5, time.time() - slept_from)
                 continue
