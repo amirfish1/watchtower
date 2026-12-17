@@ -931,6 +931,20 @@ def test_eve_close_needs_final_provider_receipt_even_on_force(wt, tmp_path):
     assert q.close(ref)["status"] == "closed"
 
 
+def test_eve_gate_covers_eve_tenants_not_every_client_id(wt, tmp_path):
+    q = wt.q
+    internal = q.enqueue(project="TEST", note="release warning", source="test",
+                         client_id="release-gate-stale worktrees/branches-repo-abc")["ref"]
+    unlisted = q.enqueue(project="TEST", note="customer", source="test", client_id="linked")["ref"]
+    q._db_path().with_suffix(".eve-delivery.json").write_text(json.dumps(
+        dict(data=str(tmp_path), clients=["sample"])))
+    (tmp_path / "requests.jsonl").write_text("")
+    (tmp_path / "whatsapp-links.json").write_text('{"group":"linked"}')
+    assert q.close(internal)["status"] == "closed"
+    with pytest.raises(ValueError, match="final customer delivery"):
+        q.close(unlisted, force=True)
+
+
 def _eve_fixture(q, tmp_path, *, title, history, seen_at=None):
     import sqlite3
     import time

@@ -41,12 +41,32 @@ def check_close(store, before, after):
         return
     ref = before["ref"]
     try:
+        if not _eve_managed(policy, tenant):
+            return
         if _basis(policy, before):
             return
     except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error) as exc:
         raise ValueError(f"{ref}: cannot verify Eve delivery. Reconcile privately before closing.") from exc
     raise ValueError(f"{ref}: missing confirmed final customer delivery. Check the original chat and "
                      "receipt before any send. Use --final only for an authorized, verified result.")
+
+
+def _eve_managed(policy, tenant):
+    """Internal producers also use client_id, so it alone does not mean Eve.
+
+    A tenant Eve holds data for stays gated even when the allowlist missed it.
+    """
+    config = json.loads(policy.read_text())
+    if tenant in config["clients"]:
+        return True
+    data = Path(config["data"])
+    if (data / "intake-seeds" / (tenant + ".json")).exists():
+        return True
+    for channel in ("imessage", "whatsapp"):
+        links = data / (channel + "-links.json")
+        if links.exists() and tenant in json.loads(links.read_text()).values():
+            return True
+    return any(r.get("tenantId") == tenant for r in _rows(data / "requests.jsonl"))
 
 
 def close_basis(store, ticket):
