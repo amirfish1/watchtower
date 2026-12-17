@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
+import sqlite3
 import time
 
 LOCAL_STARTUP_QUEUES = ("WT", "CCC", "DECISIONS-FIX")
@@ -31,14 +33,16 @@ def check(path, *, since, lookup, now=None, threshold=30,
         return dict(status="fail", real_data=False, evidence="activity log missing/stale (>10 minutes)")
     enqueues, plans, starts, spawns, claims, dispatches = {}, {}, {}, {}, {}, []
     gated = {}
-    for line in path.open():
+    first_second = datetime.fromtimestamp(cutoff, timezone.utc).isoformat(" ", timespec="seconds")[:19]
+    last_second = datetime.fromtimestamp(now, timezone.utc).isoformat(" ", timespec="seconds")[:19]
+    for line in _window_lines(path, first_second, last_second):
         m = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC\s+(\S+)\s+(\S+)\s+(.*)", line)
         if not m:
             continue
         stamp, queue, event, text = m.groups()
         if queue not in queues:
             continue
-        stamp = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+        stamp = datetime.fromisoformat(stamp).replace(tzinfo=timezone.utc).timestamp()
         if not cutoff <= stamp <= now:
             continue
         if event == "ENQUEUE":
@@ -125,6 +129,31 @@ def check(path, *, since, lookup, now=None, threshold=30,
                 evidence=json.dumps(evidence, sort_keys=True))
 
 
+def _window_lines(path, first_second, last_second):
+    # Writers can append out of timestamp order. Scan the timestamp prefixes
+    # in file order and leave exact, sub-second bounds to the event parser.
+    with path.open() as log:
+        for line in log:
+            if first_second <= line[:19] <= last_second:
+                yield line
+
+
+def _lookup_ticket(ref):
+    """Authenticate an exact log ref without loading unrelated ticket histories."""
+    from . import queue
+
+    db = queue._db_path()
+    project = queue._project_from_ident(ref)
+    if not db.exists() or queue._github_backend_for_project(project) is not None:
+        return queue.get(ref)
+    with closing(sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
+        row = conn.execute(
+            "SELECT item_json FROM items WHERE ref = ? ORDER BY number LIMIT 1",
+            (queue.canonical_ref(ref).upper(),),
+        ).fetchone()
+    return json.loads(row[0]) if row else None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--log", default=str(Path.home()/".watchtower/activity.log"))
@@ -133,9 +162,8 @@ def main(argv=None):
     parser.add_argument("--queue", action="append", help="limit to this queue (repeatable)")
     parser.add_argument("--engine", help="limit to workers launched with this engine")
     args = parser.parse_args(argv)
-    from . import queue
     try:
-        result = check(args.log, since=instant(args.since), lookup=queue.get,
+        result = check(args.log, since=instant(args.since), lookup=_lookup_ticket,
                        threshold=args.threshold, engine=args.engine,
                        queues=tuple(name.upper() for name in args.queue) if args.queue else LOCAL_STARTUP_QUEUES)
     except Exception as exc:

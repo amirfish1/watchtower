@@ -471,3 +471,25 @@ worker's claim was durable in 6 seconds, before the fixture allowed a first
 model response. The same worker closed the fixture ticket with its recorded
 session ID. Separate runs covered an empty queue and a stop before assignment.
 The existing 30-second watch covers natural startup after adoption.
+
+## WT-152: the startup check exceeded its execution deadline
+
+On December 17 at 19:16 UTC, the shared startup command timed out during a
+60-check batch on Hermes. The runner had four threads, and the one-minute
+load rose from 32.45 to 38.98 on 16 logical CPUs while the check ran. The
+separate OPS Grok startup command timed out in the same batch. A later
+standalone baseline completed in 6.58s with seven starts at 7–14s.
+
+The check now filters UTC timestamp prefixes before parsing events. It
+continues to scan in file order because concurrent log writers can append
+timestamps out of order. For each eligible local SQLite ticket, the check
+reads the exact indexed ref on a read-only connection. Legacy JSON and
+GitHub queues use their existing lookup.
+
+With a frozen 275 MB log and 86 MB store under an 8% CPU quota, the old
+command hit the 30-second runner deadline. The new command returned in
+8.41s. The uncapped baseline and capped patched receipt matched apart from
+the evaluation clock, including all seven samples, exclusions and gaps.
+The CPU cap recreates resource pressure for comparison. The production
+timeout log records load and elapsed time, so the historical time spent in
+each phase remains unknown.

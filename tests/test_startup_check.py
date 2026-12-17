@@ -1,7 +1,7 @@
 import json
 import os
 
-from watchtower.startup_check import check, instant
+from watchtower.startup_check import _lookup_ticket, check, instant
 
 
 BASE = instant("2026-11-17T00:00:00Z")
@@ -70,3 +70,33 @@ def test_explicit_run_and_earlier_capacity_gate_are_not_fresh_dispatch(tmp_path)
 def test_later_run_does_not_erase_original_slow_startup(tmp_path):
     result = receipt(tmp_path, claim=45, extra="2026-11-17 00:00:50 UTC WT RUN WT-1 — retry\n")
     assert result["status"] == "fail" and result["real_data"]
+
+
+def test_window_preserves_delayed_appends_and_fractional_cutoff(tmp_path):
+    later_lines = (
+        "2026-11-17 00:03:00 UTC WT CLAIM WT-2 by wt-abcdef1 — future\n"
+        "2026-11-17 00:00:01 UTC WT RUN WT-1 — delayed append\n"
+    )
+    result = receipt(tmp_path, extra=later_lines)
+    evidence = json.loads(result["evidence"])
+    assert evidence["gated"] == {
+        "WT-1": [[BASE + 1, "explicit run, not immediate enqueue dispatch"]],
+    }
+    assert result["status"] == "pending"
+    assert receipt(tmp_path, since=BASE + 0.5)["status"] == "pending"
+
+
+def test_local_startup_lookup_reads_closed_ticket_without_loading_store(wt_env, monkeypatch):
+    from watchtower import queue
+
+    ticket = dict(number=1, project="WT", ref="WT-1", seq=1, status="closed",
+                  created_at="2026-11-17T00:00:00Z")
+    with queue._FileLock(queue._lock_path()):
+        queue._save_unlocked(dict(counter=1, items=[ticket]))
+
+    def fail_store_load(*args, **kwargs):
+        raise AssertionError("startup lookup must not load the full archive")
+
+    monkeypatch.setattr(queue, "_load_unlocked", fail_store_load)
+    assert _lookup_ticket("WT-1")["created_at"] == ticket["created_at"]
+    assert _lookup_ticket("WT-2") is None
