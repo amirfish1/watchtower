@@ -80,13 +80,13 @@ def test_cannot_park_stranded_wrong_owner_or_missing_acceptance(env, repo):
     q, _cli, _a, _ov, name, r = env
     ref = _ticket(q, name)
     kwargs = dict(repo=repo["path"], commit=repo["merged"], branch="origin/next",
-                  target="ccc:dashboard", reason="waiting")
+                  target="ccc:dashboard", reason="waiting", summary="Fixed", verified="focused test passed")
     with pytest.raises(ValueError, match="claimed by"):
         r.park(ref, "wrong", **kwargs)
     with pytest.raises(ValueError, match="no release will carry"):
         r.park(ref, "w1", **dict(kwargs, commit=repo["stranded"]))
-    with pytest.raises(ValueError, match="acceptance evidence"):
-        r.park(ref, "w1", live_check=False, **kwargs)
+    with pytest.raises(ValueError, match="--verified"):
+        r.park(ref, "w1", live_check=False, **dict(kwargs, verified=""))
     assert q.get(ref)["status"] == "in_progress"
 
 
@@ -165,7 +165,7 @@ def test_same_status_new_wait_generation_is_not_overwritten(env, repo):
     q.update_status(ref, "open", reason="different delivery")
     q.claim_by_ref(ref, "w2")
     r.park(ref, "w2", repo=repo["path"], commit=repo["relanded"], branch="origin/next",
-           target="ccc:dashboard", reason="new fix must ship")
+           target="ccc:dashboard", reason="new fix must ship", summary="Fixed", verified="focused test passed")
     assert r.observe("ccc:dashboard", repo["merged"], evidence="old event", items=[stale]) == []
     assert q.get(ref)["release_wait"]["worker"] == "w2"
 
@@ -189,7 +189,7 @@ def test_real_running_build_endpoint_wakes_wait(env, repo):
     try:
         ref = _ticket(q, name)
         r.park(ref, "w1", repo=repo["path"], commit=repo["merged"], branch="origin/next",
-               target=f"http://127.0.0.1:{server.server_port}/api/version", reason="adoption")
+               target=f"http://127.0.0.1:{server.server_port}/api/version", reason="adoption", summary="Fixed", verified="focused test passed")
         assert r.reconcile(force=True) == [dict(ref=ref, status="open")]
         assert q.get(ref)["release_event"]["evidence"].startswith("running build from http:")
     finally:
@@ -287,7 +287,8 @@ def test_await_release_and_observe_cli_round_trip(env, repo, capsys):
     ref = _ticket(q, name)
     args = ["await-release", ref, "--worker", "w1", "--commit", repo["merged"],
             "--release-branch", "origin/next", "--repo", repo["path"],
-            "--target", "ccc:dashboard", "--reason", "adoption", "--live-check", "--json"]
+            "--target", "ccc:dashboard", "--reason", "adoption", "--live-check", "--json",
+            "--summary", "Fixed", "--verified", "focused test passed"]
     assert cli.main(args) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "awaiting_release"
     assert cli.main(["release-observe", "--target", "ccc:dashboard", "--build", repo["merged"],
@@ -318,7 +319,7 @@ def test_new_release_commit_is_fetched_before_build_comparison(env, repo, tmp_pa
     # A deleted release branch must not keep a stale origin/next as proof.
     ref = _ticket(q, name, worker="w2")
     r.park(ref, "w2", repo=repo["path"], commit=repo["merged"], branch="origin/next",
-           target="ccc:dashboard", reason="another ticket release check")
+           target="ccc:dashboard", reason="another ticket release check", summary="Fixed", verified="focused test passed")
     _git(builder, "push", "origin", "--delete", "next")
     assert r.observe("ccc:dashboard", build, evidence="branch was deleted") == []
     assert r.owner_rows([q.get(ref)])[0]["branch_state"] == "unknown"
@@ -342,7 +343,7 @@ def test_release_wait_satisfies_dependents_and_dispatches_once_per_queue(env, re
 
     monkeypatch.setattr(workers, "dispatch_after_enqueue", dispatch)
     r.park(parent, "w1", repo=repo["path"], commit=repo["merged"],
-           branch="origin/next", target="ccc:dashboard", reason="adoption")
+           branch="origin/next", target="ccc:dashboard", reason="adoption", summary="Fixed", verified="focused test passed")
     assert calls == [(name, children[0])]
     assert q.get(parent)["status"] == "awaiting_release"
     assert cli.main(["ls", "-q", name, "--json"]) == 0
@@ -411,7 +412,7 @@ def test_release_rejects_evidence_parking(env, repo, reason):
     ref = _ticket(q, name)
     with pytest.raises(ValueError, match="release-only"):
         r.park(ref, "w1", repo=repo["path"], commit=repo["merged"], branch="origin/next",
-               target="ccc:dashboard", reason=reason)
+               target="ccc:dashboard", reason=reason, summary="Fixed", verified="focused test passed")
     assert q.get(ref)["status"] == "in_progress"
 
 
@@ -423,7 +424,8 @@ def test_release_allows_one_post_release_acceptance_check(env, repo):
     assert cli.main(["await-release", ref, "--worker", "w1", "--repo", repo["path"],
                      "--commit", repo["merged"], "--release-branch", "origin/next",
                      "--target", "ccc:dashboard", "--reason", reason,
-                     "--live-check", "--progress", progress]) == 0
+                     "--live-check", "--progress", progress,
+                     "--summary", "Fixed", "--verified", "focused test passed"]) == 0
     item = q.get(ref)
     assert item["status"] == "awaiting_release"
     assert item["release_wait"]["live_check"] is True
@@ -439,7 +441,8 @@ def test_release_explains_retained_after_close_dependency(env, repo, capsys):
     q.claim_by_ref(ref, "w1")
     command = ["await-release", ref, "--worker", "w1", "--repo", repo["path"],
                "--commit", repo["merged"], "--release-branch", "origin/next",
-               "--target", "ccc:dashboard", "--reason", "Waiting for the containing build"]
+               "--target", "ccc:dashboard", "--reason", "Waiting for the containing build",
+               "--summary", "Fixed", "--verified", "focused test passed"]
 
     assert cli.main(command) == 1
     error = capsys.readouterr().err
@@ -534,3 +537,49 @@ def test_served_vercel_target_needs_agreeing_pages_and_a_promoted_build(env, mon
         meta_before, meta = meta, {**meta, **unpromoted}
         assert r.probe(target) == ("", "")
         meta = meta_before
+
+
+@pytest.mark.parametrize("missing", ["--summary", "--verified", "both"])
+def test_await_release_refuses_empty_summary_or_verified(env, repo, capsys, missing):
+    """WT-154: a fix never parks without what changed and how it was checked."""
+    q, cli, _, _, name, _ = env
+    ref = _ticket(q, name)
+    before = q.get(ref)
+    fields = {"--summary": "Fixed the tap target.", "--verified": "not reproduced, not browser-checked"}
+    if missing == "both":
+        fields = {"--summary": "  ", "--verified": ""}
+    else:
+        fields[missing] = "   "
+    command = ["await-release", ref, "--worker", "w1", "--repo", repo["path"],
+               "--commit", repo["merged"], "--release-branch", "origin/next",
+               "--target", "ccc:dashboard", "--reason", "merged fix", "--live-check"]
+    for flag, value in fields.items():
+        command += [flag, value]
+    assert cli.main(command) == 1
+    err = capsys.readouterr().err
+    for flag in (("--summary", "--verified") if missing == "both" else (missing,)):
+        assert flag in err
+    assert "Nothing was changed" in err
+    after = q.get(ref)
+    assert after["status"] == "in_progress" and not after.get("release_wait")
+    assert after["history"] == before["history"]
+
+
+def test_await_release_posts_summary_and_verification_comment(tmp_path, monkeypatch, repo):
+    """WT-154: the parked fix's summary is a visible GitHub issue comment."""
+    import json as _json
+    import os
+    q, cli, _a, _ov, name = _load(tmp_path, monkeypatch, "github")
+    ref = _ticket(q, name)
+    summary = "Credits-ready message now waits for the booking to finish."
+    verified = "reproduced at 390x844 before; focused test and browser check pass after"
+    assert cli.main(["await-release", ref, "--worker", "w1", "--repo", repo["path"],
+                     "--commit", repo["merged"], "--release-branch", "origin/next",
+                     "--target", "ccc:dashboard", "--reason", "merged fix", "--live-check",
+                     "--summary", summary, "--verified", verified]) == 0
+    state = _json.loads(open(os.environ["FAKE_GH_STATE"]).read())
+    bodies = [c["body"] for issue in state["issues"] for c in issue.get("comments", [])]
+    posted = [b for b in bodies if summary in b]
+    assert len(posted) == 1 and f"Verified: {verified}" in posted[0]
+    entry = [h for h in q.get(ref)["history"] if h.get("event") == "await_release"][-1]
+    assert entry.get("entry_key") and entry["release_wait"]["summary"] == summary

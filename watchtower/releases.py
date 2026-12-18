@@ -98,9 +98,17 @@ def park(ref, worker, *, repo, commit, branch, target, reason, summary="", verif
     validate_wait(item, dict(reason=reason, target=target, commit=commit))
     proof = release_wait.check("release", repo, commit, branch)
     full = release_wait.on_branch(repo, commit, branch)["sha"]
+    # WT-154: a parked fix must say what changed and how it was checked, the
+    # same way wt close needs a resolution. "not reproduced, not
+    # browser-checked" is an honest --verified; an empty one is not.
+    missing = [flag for flag, value in (("--summary", summary), ("--verified", verified))
+               if not str(value or "").strip()]
+    if missing:
+        raise ValueError(
+            f"await-release needs {' and '.join(missing)}: --summary says what the fix "
+            "changed; --verified says how the reported problem was confirmed and how the "
+            "fix was checked (or plainly 'not reproduced, not browser-checked'). Nothing was changed.")
     if not live_check:
-        if not summary.strip() or not verified.strip():
-            raise ValueError("automatic close needs --summary and --verified acceptance evidence")
         # Required gates run through wt close, not through an automatic event.
         if q.effective_gates(item):
             raise ValueError("ticket has required gates; use --live-check and complete via wt close")
@@ -343,6 +351,9 @@ def migrate(*, project=None, apply=False, repo_override="", target_override=""):
             if apply:
                 park(item["ref"], "watchtower-release-migration", repo=repo, commit=commit,
                      branch=branch, target=target, reason=reason, live_check=True,
+                     summary=f"Migrated legacy release defer for {commit} on {branch}.",
+                     verified="not re-verified: carried over from the legacy defer; "
+                              "the live check after release confirms it",
                      progress="Migrated typed release defer: no timer; one live check after release.",
                      expected_defer=reason)
                 report["migrated"].append(row)

@@ -8632,8 +8632,10 @@ def build_parser() -> argparse.ArgumentParser:
     mode = s.add_mutually_exclusive_group()
     mode.add_argument("--live-check", action="store_true", help="default: one worker checks after adoption")
     mode.add_argument("--close-on-release", action="store_true", help="acceptance already proven; needs summary and verified evidence")
-    s.add_argument("--summary", default="")
-    s.add_argument("--verified", default="", help="pre-release acceptance evidence (automatic close only)")
+    s.add_argument("--summary", default="", help="required: what the parked fix changed (posted on the issue)")
+    s.add_argument("--verified", default="",
+                   help="required: how the reported problem was confirmed and how the fix was "
+                        "checked, or plainly 'not reproduced, not browser-checked'")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_await_release)
 

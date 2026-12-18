@@ -96,7 +96,7 @@ def test_after_close_holds_requested_claim_until_live_acceptance(env, repo, caps
 
     target = "watchtower:local"
     parked = releases.park(prerequisite, "w1", repo=repo["path"], commit=repo["merged"],
-                           branch="origin/next", target=target, reason="waiting for the build")
+                           branch="origin/next", target=target, reason="waiting for the build", summary="Fixed", verified="focused test passed")
     assert parked["status"] == "awaiting_release"
     dependent = q.get(consumer)
     assert dependent["status"] == "open"

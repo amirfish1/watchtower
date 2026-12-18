@@ -362,6 +362,7 @@ def test_cli_records_release_wait_with_rest_quota_exhausted(tmp_path, monkeypatc
         "await-release", ref, "--worker", "worker", "--repo", str(repo["path"]),
         "--commit", repo["merged"], "--release-branch", "origin/next",
         "--target", "ccc:dashboard", "--reason", "merged fix", "--json",
+        "--summary", "Fixed", "--verified", "focused test passed",
     ]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == "awaiting_release"

@@ -209,8 +209,16 @@ Keep any unfinished dependency in place.
 wt await-release REF --worker ID --repo /path/to/repo --commit SHA \
   --release-branch origin/next --target 'github:OWNER/REPO:Production – bookyourmat-app' \
   --reason "merged; waiting for production adoption" --live-check \
-  --progress "Tests passed. After adoption check the reported booking flow."
+  --progress "Tests passed. After adoption check the reported booking flow." \
+  --summary "Booking flow no longer double-charges the credit." \
+  --verified "Reproduced at 390x844 before the fix; focused test and browser re-run pass after"
 ```
+
+`--summary` and `--verified` are required (WT-154): the command exits 1 and
+changes nothing when either is empty. `--verified` says how the reported
+problem was confirmed and how the fix was checked; when you did neither, say
+so plainly ("not reproduced, not browser-checked"). On GitHub queues the pair
+is posted as an issue comment, so a parked fix never leaves a silent thread.
 
 Targets: `github:OWNER/REPO:EXACT_ENVIRONMENT` observes the latest successful
 GitHub deployment; BYM's environment is `Production – bookyourmat-app`.
@@ -409,7 +417,8 @@ check the commit is on the branch releases are cut from (`git fetch`, then
 ```bash
 # Merged, waiting to ship: no timer. The release target must report the build.
 wt await-release REF --worker ID --reason "ships with the next release" \
-  --commit SHA --release-branch origin/next --target TARGET --live-check
+  --commit SHA --release-branch origin/next --target TARGET --live-check \
+  --summary "WHAT CHANGED" --verified "HOW IT WAS CHECKED"
 
 # Authoring worker lands the fix in its own worktree, under repo rules.
 git fetch origin
@@ -417,7 +426,8 @@ git fetch origin
 # run that repo's required checks and push next/main as its rules require.
 git merge-base --is-ancestor SHA origin/BRANCH
 wt await-release REF --worker ID --commit SHA --release-branch origin/BRANCH \
-  --target TARGET --reason "integrated; waiting for adoption" --live-check
+  --target TARGET --reason "integrated; waiting for adoption" --live-check \
+  --summary "WHAT CHANGED" --verified "HOW IT WAS CHECKED"
 ```
 
 - `--awaits integration` is retired: authoring workers land their own fixes.

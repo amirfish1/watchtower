@@ -838,7 +838,7 @@ def test_release_wait_child_supplies_group_commit_and_wakes_integration(wt, repo
     monkeypatch.setattr(wt.q, "_group_wake", lambda refs, why: wakes.extend(refs))
     monkeypatch.setattr(wt.workers, "dispatch_after_enqueue", lambda *_: None)
     releases.park(kids[0], "w1", repo=str(repo), commit=sha, branch="origin/main",
-                  target="ccc:dashboard", reason="adoption")
+                  target="ccc:dashboard", reason="adoption", summary="Fixed", verified="focused test passed")
     assert P in wakes
     assert wt.q.group_current_map(wt.q.get(P)) == {kids[0]: sha, kids[1]: other_sha}
     assert wt.q.group_sweep(only_ref=P)

@@ -1654,6 +1654,19 @@ def _comment_ref(comment: Dict[str, Any]) -> str:
     return str(comment.get("url") or comment.get("id") or "").strip()
 
 
+def release_wait_comment(wait: Dict[str, Any]) -> str:
+    """Issue comment for a fix parked by ``wt await-release`` (WT-154)."""
+    summary = str(wait.get("summary") or "").strip()
+    verified = str(wait.get("verified") or "").strip()
+    if not summary and not verified:
+        return ""
+    text = (f"{_PROGRESS_COMMENT_PREFIX.format(wait.get('worker') or 'worker')}"
+            f"Awaiting release of {str(wait.get('commit') or '')[:12]} on "
+            f"{wait.get('branch') or '?'} -> {wait.get('target') or '?'}\n\n"
+            f"{summary}\n\nVerified: {verified}")
+    return _clip(text, _COMMENT_MAX_CHARS - 200)
+
+
 def _entry_key(number: str, event: str, meta: Dict[str, Any], text: str,
                archive_view: "gha.ArchiveView") -> str:
     """Idempotency key for one answer/comment write, recorded on its history
@@ -4664,9 +4677,19 @@ class GitHubIssuesBackend:
         for key in (*_CLAIM_META_KEYS, "deferred_until", "defer_reason"):
             meta.pop(key, None)
         meta["release_wait"] = dict(wait)
+        # WT-154: the parked fix's summary and verification are posted as a
+        # keyed issue comment so the thread is never silent; a retry adopts it.
+        note = release_wait_comment(wait)
+        comment_key = ""
+        if note:
+            comment_key = _entry_key(str(item["number"]), "await_release", pre, note,
+                                     self._archive_view(item, pre))
         self._usage_history(meta, str(item["number"]), "await_release", worker=session_id,
-                            release_wait=dict(wait))
+                            release_wait=dict(wait),
+                            **({"entry_key": comment_key} if comment_key else {}))
         self._post_mirrors(item, body, meta, mirrors)
+        if note:
+            self._post_keyed_comment(item, comment_key, note)
         self._edit_body(item, body, meta, "--remove-label", self.in_progress_label)
         return self.get(ident)
 
