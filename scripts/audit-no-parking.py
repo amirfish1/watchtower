@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from watchtower import config, liveness, queue as q, watches
+from watchtower import config, liveness, queue as q, releases, watches
 
 SWEEP_SLACK_S = 600
 
@@ -56,8 +56,16 @@ def audit():
         release = item.get('release_wait')
         if release:
             try:
-                from watchtower.releases import validate_wait
-                validate_wait(item, release)
+                # Observation retains this exact wait until the saved check runs.
+                # Only a new generation is a repark. Keep reason validation active.
+                observed = (item.get('release_event') or {}).get('wait')
+                if releases._pending(item) and observed == release:
+                    since = q._iso_ts(item['release_sweep'].get('since'))
+                    if not 0 <= ctx.now - since < releases.SWEEP_FALLBACK_S:
+                        raise ValueError('saved live check outside the release sweep window')
+                    releases.validate_wait({}, release)
+                else:
+                    releases.validate_wait(item, release)
             except ValueError as exc:
                 violations.append(dict(ref=ref, reason=str(exc)))
         # Backstop escalations also use in_progress, without claiming a worker.

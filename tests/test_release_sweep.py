@@ -247,3 +247,28 @@ def test_cli_release_sweep(env, repo, capsys):
     assert out["results"][0]["ref"] == ref and out["results"][0]["outcome"] == "passed"
     assert cli.main(["release-sweep"]) == 0
     assert "no pending live checks" in capsys.readouterr().out
+
+
+def test_no_parking_audit_allows_only_current_saved_check(env, repo, monkeypatch):
+    import runpy
+    from pathlib import Path
+    from watchtower import watches
+
+    q, *_rest, r = env
+    ref = park(env, repo)
+    release(env, repo)
+    item = q.get(ref)
+    monkeypatch.setattr(watches, "inventory", lambda: ([item], []))
+    audit = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/audit-no-parking.py"))["audit"]
+    assert audit()["status"] == "pass"
+    with pytest.raises(ValueError, match="already observed"):
+        r.validate_wait(item, item["release_wait"])
+
+    original = item["release_wait"]
+    item["release_wait"] = dict(original, entered_at="another generation")
+    assert audit()["status"] == "fail"
+    item["release_wait"] = original
+    item["release_sweep"]["since"] = (datetime.now(timezone.utc) - timedelta(seconds=r.SWEEP_FALLBACK_S + 1)).isoformat()
+    assert audit()["status"] == "fail"
+    del item["release_sweep"]
+    assert audit()["status"] == "fail"
