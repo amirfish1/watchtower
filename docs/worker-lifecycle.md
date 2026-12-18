@@ -243,9 +243,18 @@ read per call and `0` disables it.
 
 | Env var | Default | Applies to | Measures |
 | --- | --- | --- | --- |
-| `WATCHTOWER_CONTEXT_RECYCLE_BYTES` | `2500000` | claude | session transcript bytes (`claude_bytes`) |
-| `WATCHTOWER_CODEX_RECYCLE_INPUT_TOKENS` | `30000000` | codex | cumulative `input_tokens` from the rollout's last `token_count` event, cached tokens included (`codex_input_tokens`) |
+| `WATCHTOWER_CONTEXT_RECYCLE_BYTES` | `0` (off) | claude | session transcript bytes (`claude_bytes`) |
+| `WATCHTOWER_CODEX_RECYCLE_INPUT_TOKENS` | `0` (off) | codex | cumulative `input_tokens` from the rollout's last `token_count` event, cached tokens included (`codex_input_tokens`) |
 | `WATCHTOWER_RECYCLE_TICKETS` | `10` | every engine | tickets closed or blocked this run, counted as `tickets_done` on the worker record (`tickets`) |
+
+The two context limits are off by default (owner, 2026-12-18). Auto-compaction
+keeps a worker's live context bounded, but transcript bytes and cumulative
+input tokens keep every pre-compaction turn and only grow: a Claude worker was
+retired at a 3.3 MB transcript while its live context was about 111k tokens.
+Set either variable to a positive value to opt back in. The ticket cap still
+applies. The rejection-resume cutoff (`_context_recycle_bytes`, WT-30 D6) and
+the answer-requeue cutoff (`WATCHTOWER_ANSWER_REQUEUE_BYTES`) keep their 2.5 MB
+and 5 MB defaults.
 
 ### Engine-specific idle behavior
 

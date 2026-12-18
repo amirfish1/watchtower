@@ -3159,8 +3159,10 @@ def _context_requeue_bytes() -> int:
 
 
 def _context_recycle_bytes() -> int:
-    """The claim-time recycle budget (workers.context_budget_exceeded): a session
-    past it is already retired, so a rejection must not resume it (WT-30 D6)."""
+    """Transcript size past which a rejection goes to a fresh worker instead of
+    resuming the builder session (WT-30 D6). Still 2.5 MB when unset, although
+    the claim-time recycle (workers.context_budget_exceeded) is now off by
+    default and no longer retires sessions at this size."""
     try:
         return int(os.environ.get("WATCHTOWER_CONTEXT_RECYCLE_BYTES", "2500000") or 0)
     except (TypeError, ValueError):

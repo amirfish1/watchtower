@@ -44,6 +44,9 @@ def test_codex_tokens_trip_and_no_trip(env, monkeypatch):
     tmp_path, workers, _ = env
     _register(tmp_path, worker_id="cx-1", engine="codex", session_id=SID)
     _rollout(tmp_path, SID, [1_000_000, 31_000_000])
+    # Off by default: cumulative tokens keep growing past auto-compaction.
+    assert not workers.context_budget_exceeded("cx-1")
+    monkeypatch.setenv("WATCHTOWER_CODEX_RECYCLE_INPUT_TOKENS", "30000000")
     assert workers.context_budget_exceeded("cx-1") == ("codex_input_tokens", 31_000_000)
     monkeypatch.setenv("WATCHTOWER_CODEX_RECYCLE_INPUT_TOKENS", "40000000")
     assert not workers.context_budget_exceeded("cx-1")
@@ -113,3 +116,13 @@ def test_stop_survives_a_stdout_filter(env, monkeypatch, capsys):
     out = capsys.readouterr()
     assert json.loads(out.out) == {"stop": True, "reason": "context_budget"}
     assert "STOP: do not claim another ticket (context_budget)" in out.err
+
+
+def test_claude_transcript_bytes_off_by_default(env, monkeypatch):
+    """Owner 2026-12-18: a compacted Claude worker is not retired for transcript size."""
+    tmp_path, workers, _ = env
+    _register(tmp_path, worker_id="cl-1", engine="claude", session_id=SID)
+    monkeypatch.setattr(workers, "_claude_transcript_bytes", lambda sid: 3_348_832)
+    assert not workers.context_budget_exceeded("cl-1")
+    monkeypatch.setenv("WATCHTOWER_CONTEXT_RECYCLE_BYTES", "2500000")
+    assert workers.context_budget_exceeded("cl-1") == ("claude_bytes", 3_348_832)

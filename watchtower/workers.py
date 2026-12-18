@@ -1430,9 +1430,15 @@ def context_budget_exceeded(worker_id: str, session_uuid: str = "") -> tuple:
     workers.json -- a human running ``wt claim`` by hand is never recycled.
     Env knobs, read per call (0 disables each):
 
-    * ``WATCHTOWER_CONTEXT_RECYCLE_BYTES`` (default 2.5MB): claude transcript.
-    * ``WATCHTOWER_CODEX_RECYCLE_INPUT_TOKENS`` (default 30M): codex cumulative
-      input tokens from the rollout's last token_count event.
+    * ``WATCHTOWER_CONTEXT_RECYCLE_BYTES`` (default 0 = off): claude transcript.
+    * ``WATCHTOWER_CODEX_RECYCLE_INPUT_TOKENS`` (default 0 = off): codex
+      cumulative input tokens from the rollout's last token_count event.
+
+    Both context limits are off by default (owner, 2026-12-18): auto-compaction
+    keeps a worker's live context bounded, but the transcript file and the
+    cumulative token count keep every pre-compaction turn and only grow, so
+    they retired workers that still had a small live context (a 3.3 MB
+    transcript at ~111k live tokens). Set either env var to opt back in.
     * ``WATCHTOWER_RECYCLE_TICKETS`` (default 10): any engine, tickets closed
       or blocked this run (``tickets_done`` on the worker record).
     """
@@ -1452,13 +1458,13 @@ def context_budget_exceeded(worker_id: str, session_uuid: str = "") -> tuple:
     engine = str(record.get("engine") or "")
     sid = str(record.get("session_id") or "").strip() or str(session_uuid or "")
     if engine == "claude":
-        budget = _env_int("WATCHTOWER_CONTEXT_RECYCLE_BYTES", 2_500_000)
+        budget = _env_int("WATCHTOWER_CONTEXT_RECYCLE_BYTES", 0)
         if budget > 0:
             size = _claude_transcript_bytes(sid)
             if size >= budget:
                 return ("claude_bytes", size)
     elif engine == "codex":
-        budget = _env_int("WATCHTOWER_CODEX_RECYCLE_INPUT_TOKENS", 30_000_000)
+        budget = _env_int("WATCHTOWER_CODEX_RECYCLE_INPUT_TOKENS", 0)
         if budget > 0:
             used = _codex_input_tokens(sid)
             if used >= budget:
