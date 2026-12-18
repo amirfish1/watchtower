@@ -1,4 +1,5 @@
 """OPS-463: independent hosts must not both return a GitHub claim."""
+import contextlib
 import json
 import os
 import subprocess
@@ -385,4 +386,64 @@ def test_graphql_acquisition_respects_a_rest_holder(tmp_path, monkeypatch):
             with lock.hold(backend):
                 pytest.fail("GraphQL entered a REST holder's transaction")
         assert json.loads(state.read_text())["mutex_labels"] == original
+    assert json.loads(state.read_text())["mutex_labels"] == {}
+
+
+def test_darwin_holds_idle_sleep_assertion_for_the_whole_transaction(tmp_path, monkeypatch):
+    """WT-160: a Mac must not idle-sleep while it owns the repository label.
+    The assertion spans acquisition through label deletion, is tied to this
+    PID, never inherits the recovery fence, and ends with the transaction."""
+    state, q, ref, backend = _setup(tmp_path, monkeypatch)
+    from watchtower import github_write_lock as lock
+    record = tmp_path / "caffeinate.json"
+    fake = tmp_path / "caffeinate"
+    fake.write_text(
+        "#!/bin/sh\n"
+        f"{sys.executable} -c 'import json,os,sys; json.dump({{\"argv\": sys.argv[1:], "
+        "\"fds\": [os.readlink(\"/proc/self/fd/\" + f) for f in os.listdir(\"/proc/self/fd\") "
+        f"if os.path.exists(\"/proc/self/fd/\" + f)]}}, open(\"{record}\", \"w\"))' \"$@\"\n"
+        "exec sleep 60\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(lock, "CAFFEINATE", str(fake))
+    monkeypatch.setattr(lock.sys, "platform", "darwin")
+    seen = {}
+    real_delete = lock._delete
+
+    def delete(b, node_id):
+        # Still asserted while the label is being removed.
+        assert seen["live"].poll() is None
+        real_delete(b, node_id)
+
+    real_stay = lock._stay_awake
+
+    @contextlib.contextmanager
+    def spy():
+        with real_stay() as proc:
+            seen["live"] = proc
+            yield proc
+
+    monkeypatch.setattr(lock, "_stay_awake", spy)
+    monkeypatch.setattr(lock, "_delete", delete)
+    with backend._body_lock():
+        assert lock.LABEL in json.loads(state.read_text())["mutex_labels"]
+        deadline = time.time() + 5
+        while not record.exists() and time.time() < deadline:
+            time.sleep(0.02)
+        assert seen["live"].poll() is None
+    info = json.loads(record.read_text())
+    assert info["argv"] == ["-i", "-w", str(os.getpid())]
+    assert not any("gh-write-fences" in fd for fd in info["fds"])
+    assert seen["live"].poll() is not None
+    assert json.loads(state.read_text())["mutex_labels"] == {}
+
+
+def test_non_darwin_and_missing_caffeinate_never_block_the_write(tmp_path, monkeypatch):
+    state, q, ref, backend = _setup(tmp_path, monkeypatch)
+    from watchtower import github_write_lock as lock
+    monkeypatch.setattr(lock.sys, "platform", "linux")
+    with lock._stay_awake() as proc:
+        assert proc is None
+    monkeypatch.setattr(lock.sys, "platform", "darwin")
+    monkeypatch.setattr(lock, "CAFFEINATE", str(tmp_path / "missing"))
+    assert backend.claim_by_ref(ref, "no-caffeinate")["claimed_by"] == "no-caffeinate"
     assert json.loads(state.read_text())["mutex_labels"] == {}

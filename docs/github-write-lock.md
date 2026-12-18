@@ -72,6 +72,14 @@ Do not restart a daemon merely because another host is busy. An asleep or
 unavailable owner cannot run recovery. Preserve its lock until it is awake and
 GitHub is reachable.
 
+On macOS each transaction also runs `caffeinate -i -w <pid>` from before label
+creation until after its deletion (WT-160), so idle sleep cannot strand the
+label (OPS-1398, OPS-1977). The helper exits on its own if the writer dies,
+never inherits the recovery fence, and a missing binary does not block the
+write. It cannot prevent lid-close or forced sleep on battery; that case still
+waits for the owner to wake. `scripts/watch-mac-lock-awake.py` checks the Mac's
+installed checkout with `pmset -g assertions`.
+
 Never manually delete the reserved label **by name**, expire it, clear a
 foreign/unproven holder, or fall back to a local-only lock. A failed or ambiguous
 write is not a verified resolution: re-read the ticket before retrying a close.

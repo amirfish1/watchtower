@@ -11,6 +11,8 @@ import hashlib
 import json
 import os
 import re
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -406,6 +408,45 @@ def _acquire(backend, description, repository_id=None):
         time.sleep(min(1, max(0, deadline - time.monotonic())))
 
 
+CAFFEINATE = "/usr/bin/caffeinate"
+
+
+@contextlib.contextmanager
+def _stay_awake():
+    """macOS: hold an idle-sleep assertion for the whole transaction (WT-160).
+
+    No lease expires, so a Mac that idles to sleep while holding the label
+    blocks every other host's writes until it wakes (OPS-1398, OPS-1977).
+    ``caffeinate -i -w PID`` prevents idle sleep and also exits by itself if
+    this process dies. It cannot stop lid-close or forced sleep on battery;
+    the no-steal rule still covers that case. Failure to start is not fatal:
+    the assertion only shortens how long an existing lock can stay stranded.
+    """
+    proc = None
+    if sys.platform == "darwin":
+        try:
+            # close_fds keeps the recovery fence out of this helper: an
+            # inherited descriptor would make recovery wait on caffeinate.
+            proc = subprocess.Popen(
+                [CAFFEINATE, "-i", "-w", str(os.getpid())],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, close_fds=True)
+        except OSError:
+            proc = None
+    try:
+        yield proc
+    finally:
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            except OSError:
+                pass
+
+
 @contextlib.contextmanager
 def hold(backend):
     """One issue transaction, with owning-host recovery of a crashed holder."""
@@ -418,7 +459,7 @@ def hold(backend):
     path.parent.mkdir(parents=True, exist_ok=True)
     previous_fd = getattr(_LOCAL, "fd", None)
     previous_graphql = using_graphql()
-    with _transaction(), path.open("x+") as fence:
+    with _transaction(), path.open("x+") as fence, _stay_awake():
         fcntl.flock(fence.fileno(), fcntl.LOCK_EX)
         _LOCAL.fd = fence.fileno()
         deleted = False
