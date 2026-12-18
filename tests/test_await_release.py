@@ -65,6 +65,45 @@ def test_event_is_build_checked_and_live_check_happens_once(env, repo):
     assert q.claim_by_ref(ref, "w2")
 
 
+def test_legacy_bym_waits_follow_app_deployments_with_original_acceptance(env, repo, monkeypatch):
+    q, _cli, _a, _ov, name, r = env
+    old_target = "github:amirfish1/BYM-Finie:Production"
+    app_target = f"{old_target} – bookyourmat-app"
+    marketing_target = f"{old_target} – bookyourmat-marketing"
+    wait_options = dict(repo=repo["path"], commit=repo["merged"], branch="origin/next",
+                        reason="waiting for production", summary="Fixed", verified="Focused test passed")
+    current = _ticket(q, name)
+    r.park(current, "w1", target=old_target, live_check=False, **wait_options)
+    current_wait = q.get(current)["release_wait"]
+    assert current_wait["target"] == app_target
+    # An existing stored generation predates normalization at the CLI.
+    legacy_wait = dict(current_wait, target=old_target, live_check=True)
+    legacy = _ticket(q, name)
+    q.await_release(legacy, "w1", legacy_wait)
+    other = _ticket(q, name)
+    r.park(other, "w1", target=marketing_target, **wait_options)
+
+    assert r.observe(old_target, repo["base"], evidence="older app build") == []
+    calls = []
+
+    def probe(target):
+        calls.append(target)
+        return (repo["merged"], "GitHub app deployment") if target == app_target else ("", "")
+
+    monkeypatch.setattr(r, "probe", probe)
+    result = r.reconcile(force=True)
+    assert calls == [app_target, marketing_target]
+    assert {row["ref"]: row["status"] for row in result} == {legacy: "open", current: "closed"}
+    item = q.get(legacy)
+    assert item["release_event"]["target"] == app_target
+    assert item["release_event"]["wait"] == legacy_wait
+    assert item["run_requested"] is True
+    assert q.get(other)["status"] == "awaiting_release"
+    assert r.reconcile(force=True) == []
+    with pytest.raises(ValueError, match="already observed"):
+        r.validate_wait({"release_event": {"wait": legacy_wait}}, current_wait)
+
+
 def test_preproven_close_preserves_summary_commit_and_evidence(env, repo):
     q, _cli, _a, _ov, _name, r = env
     ref = park(env, repo, live=False)

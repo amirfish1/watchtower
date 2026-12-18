@@ -11,7 +11,10 @@ adds deployment labels/comments. Its WT adapter only lists closed tickets and
 subject-matched refs; it neither wakes nor closes tickets. Reusing those stamps
 would miss an open wait whose commit subject did not name the ref. WatchTower
 therefore observes GitHub deployment success directly. BYM currently reports
-`Production – bookyourmat-app`; querying bare `production` finds no deployment.
+`Production – bookyourmat-app`. For `amirfish1/BYM-Finie` only, WatchTower
+normalizes the old `Production` target when creating app waits and when
+observing existing ones. Existing wait records retain their acceptance settings
+and verification evidence. The marketing target is separate.
 
 The daemon coalesces reads by target, at most once per minute, and compares the
 observed SHA against the recorded patch. It refreshes remote refs first and

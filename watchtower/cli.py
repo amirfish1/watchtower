@@ -3707,7 +3707,7 @@ def cmd_await_release(args: argparse.Namespace) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 1
     print(json.dumps(result, indent=2) if args.json else
-          f"AWAITING RELEASE: {_display_ref(result)} → {args.target} (no timer wake)")
+          f"AWAITING RELEASE: {_display_ref(result)} → {result['release_wait']['target']} (no timer wake)")
     return 0
 
 

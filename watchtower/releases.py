@@ -24,6 +24,15 @@ RUNTIME_BUILD = ""  # set once by the daemon from its boot revision, never disk 
 CCC_PORT_FILE = Path.home() / ".claude" / "command-center" / "port.txt"
 _SHA = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _GITHUB = re.compile(r"^github:([\w.-]+/[\w.-]+):([^:\r\n]+)$")
+_BYM_APP_TARGET = "github:amirfish1/BYM-Finie:Production – bookyourmat-app"
+
+
+def _canonical_target(target):
+    # Vercel stopped publishing the bare environment for BYM's app. Keep
+    # existing wait records intact so their acceptance evidence and CAS survive.
+    if target == "github:amirfish1/BYM-Finie:Production":
+        return _BYM_APP_TARGET
+    return target
 
 
 def _legacy_defer(item):
@@ -81,7 +90,7 @@ def validate_wait(item, wait):
         )
     prior = (item.get("release_event") or {}).get("wait") or {}
     commit = str(wait.get("commit") or "")
-    if (commit and prior.get("target") == wait.get("target")
+    if (commit and _canonical_target(prior.get("target")) == _canonical_target(wait.get("target"))
             and str(prior.get("commit") or "").startswith(commit)):
         raise ValueError("this release was already observed: complete its one live check; do not repark it")
 
@@ -94,7 +103,7 @@ def park(ref, worker, *, repo, commit, branch, target, reason, summary="", verif
     require_parkable(item, worker, expected_defer)
     if not reason.strip():
         raise ValueError("--reason is required")
-    target = validate_target(target)
+    target = _canonical_target(validate_target(target))
     validate_wait(item, dict(reason=reason, target=target, commit=commit))
     proof = release_wait.check("release", repo, commit, branch)
     full = release_wait.on_branch(repo, commit, branch)["sha"]
@@ -126,7 +135,7 @@ def observe(target, build, *, evidence, items=None):
     A CAS includes the whole wait generation. Repeated reports do nothing after
     it leaves this status, including when a live check later closes with a permanent watch.
     """
-    validate_target(target)
+    target = _canonical_target(validate_target(target))
     if not _SHA.fullmatch(build or "") or not str(evidence or "").strip():
         raise ValueError("release observation needs a build commit SHA and evidence")
     results = []
@@ -135,7 +144,7 @@ def observe(target, build, *, evidence, items=None):
         if item.get("status") != STATUS or config.ticket_is_archived(item):
             continue
         wait = item.get("release_wait") or {}
-        if wait.get("target") != target:
+        if _canonical_target(wait.get("target")) != target:
             continue
         # Refresh remote tracking once per repo/event. A new deployment often
         # names a merge created after the ticket was parked. Never treat failed
@@ -236,6 +245,7 @@ def probe_served(spec):
 
 def probe(target):
     """Return (build, source evidence). No successful report means no event."""
+    target = _canonical_target(target)
     spec = served_spec(target)
     if spec:
         return probe_served(spec)
@@ -276,7 +286,7 @@ def reconcile(*, force=False):
         return []
     _LAST_SCAN = time.monotonic()
     items = q.list_items(status=STATUS)
-    targets = sorted({(i.get("release_wait") or {}).get("target", "") for i in items
+    targets = sorted({_canonical_target((i.get("release_wait") or {}).get("target", "")) for i in items
                       if not config.ticket_is_archived(i)})
     out = []
     for target in targets:
@@ -303,7 +313,8 @@ def owner_rows(items, *, now=None):
             branch = release_wait.on_branch(wait["repo"], wait["commit"], wait["branch"])["state"]
         except (KeyError, ValueError):
             age, branch = 0, "unknown"
-        rows.append(dict(ref=item["ref"], target=wait.get("target", ""), commit=wait.get("commit", ""),
+        rows.append(dict(ref=item["ref"], target=_canonical_target(wait.get("target", "")),
+                         commit=wait.get("commit", ""),
                          age_days=round(age / 86400, 2), branch_state=branch,
                          attention=age >= 3 * 86400 or branch not in ("contained", "equivalent")))
     return rows
@@ -322,7 +333,7 @@ def migration_target(repo):
         rc, remote = release_wait._git(repo, "remote", "get-url", "origin")
         match = re.search(r"github\.com[:/]([\w.-]+/[\w.-]+?)(?:\.git)?$", remote)
         if rc == 0 and match and match.group(1).lower() == "amirfish1/bym-finie":
-            return f"github:{match.group(1)}:Production – bookyourmat-app"
+            return _BYM_APP_TARGET
     return ""
 
 
