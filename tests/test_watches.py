@@ -5,6 +5,8 @@ from pathlib import Path
 from runpy import run_path
 import shlex
 import sys
+import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -910,7 +912,7 @@ def test_scheduled_pass_runs_every_due_check_not_one_per_tick(
     assert q.get(ref)["status"] == "closed"
 
 
-def test_drain_runs_most_overdue_first_in_chunks_and_still_runs_every_due_check(env, tmp_path):
+def test_drain_runs_most_overdue_first_in_chunks_and_still_runs_every_due_check(env, tmp_path, monkeypatch):
     """Regression for OPS-1958: a 60 s check waited behind a ~150-check barrier batch."""
     q, cli, _a, _ov, name = env
     order = tmp_path / "order.txt"
@@ -932,10 +934,14 @@ def test_drain_runs_most_overdue_first_in_chunks_and_still_runs_every_due_check(
                              at=now - 2 * bound["spec"]["every"] if bound["spec"]["every"] == 3600 else now - 300)
     watches._save(data)
     order.unlink(missing_ok=True)  # close itself may run each attached watch once
-    watches.run(now=now, items=[q.get(ref)], limit=None, workers=1)
+    clock = iter(range(int(now), int(now) + 100_000, 100))  # each reading is 100 s later
+    monkeypatch.setattr(watches, "time", SimpleNamespace(time=lambda: next(clock), monotonic=time.monotonic))
+    watches.run(items=[q.get(ref)], limit=None, workers=1)
     ran = order.read_text().split()
     assert ran[0] == "every-minute"
-    assert sorted(ran) == sorted(names)
+    # It comes due again between chunks instead of waiting for the whole drain.
+    assert ran.count("every-minute") >= 2
+    assert set(ran) == set(names)
 
 
 def test_runner_timeouts_log_batch_and_host_samples_without_changing_alerts(env, tmp_path, monkeypatch):

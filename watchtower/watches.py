@@ -636,7 +636,6 @@ def run(name="", *, now=None, items=None, limit=1, workers=1):
     ``workers`` threads; receipts and failure tickets are recorded in this thread.
     """
     from . import queue as q, related
-    now = time.time() if now is None else now
     items = inventory()[0] if items is None else items
     data = sync(items)
     if name and name not in data["checks"]:
@@ -652,6 +651,7 @@ def run(name="", *, now=None, items=None, limit=1, workers=1):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return []
+        # Read the clock per chunk: a 60 s check must come due again mid-drain.
         clock = (lambda: now) if now is not None else time.time
         chunk = limit if limit is not None else max(1, 2 * workers)
         legacy_ci_keys = None
