@@ -493,3 +493,25 @@ the evaluation clock, including all seven samples, exclusions and gaps.
 The CPU cap recreates resource pressure for comparison. The production
 timeout log records load and elapsed time, so the historical time spent in
 each phase remains unknown.
+
+## WT-162 — queued writers during initial staffing
+
+CCC-936 took 33s on December 18. PID 4054601 logged 6.277s for
+staffing_depth and PID 4058597 logged 19.968s for claim_select after
+the six-second launch observation. A subsequent live CCC count spent
+810 of 831ms in flock. The historical timers cannot identify individual
+writers or attribute every second to lock wait.
+
+The advisory local count reads the open rows and prerequisites in one
+SQLite read transaction. A normal claim checks sent-back work once under
+the mutation lock. Early refusal and recycle still check before returning.
+A concurrent write can invalidate a staffing hint, so selection and
+ownership checks still run against current data under the writer lock.
+
+A paired replay used separate copies of a 91 MiB SQLite backup, a fresh
+local queue, a six-second registration pause and a competing lock holder
+ahead of each store lock request (6.28s during counting, 9s during
+claiming). From count start through verified persisted ownership, the old
+path took 33.48s and the new path took 18.05s. These holds model contention
+and do not reconstruct the precise production lock schedule. The ongoing
+30s natural check includes launcher overhead omitted by this replay.

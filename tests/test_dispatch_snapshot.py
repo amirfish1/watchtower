@@ -53,3 +53,37 @@ def test_snapshot_legacy_store_fallback(wt_env, monkeypatch):
     monkeypatch.setattr(q, "list_items", lambda **_: rows)
     assert q.dispatch_snapshot("Q", "Q-1") == rows[:2]
     assert q.dispatch_snapshot("Q") == rows[1:2]
+
+
+def test_cold_claim_only_queues_once_behind_writers(wt_env, monkeypatch):
+    q = wt_env.queue
+    ticket = q.enqueue(project="Q", note="fresh")
+    locks = []
+    original = q._FileLock
+
+    class CountLocks(original):
+        def __enter__(self):
+            if self._path == q._lock_path():
+                locks.append(self)
+            return super().__enter__()
+
+    monkeypatch.setattr(q, "_FileLock", CountLocks)
+    assert q.count_claimable(project="Q") == 1
+    assert not locks
+    assert q.claim_next("cold-worker", project="Q")["ref"] == ticket["ref"]
+    assert len(locks) == 1
+    assert q.claim_next("second-worker", project="Q") is None
+
+
+def test_depth_hint_is_rechecked_after_writer_commit(wt_env):
+    q = wt_env.queue
+    ticket = q.enqueue(project="Q", note="fresh")
+    conn = q._connect(q._db_path())
+    try:
+        conn.execute("UPDATE items SET status='closed', item_json=? WHERE ref=?",
+                     (json.dumps(dict(ticket, status="closed")), ticket["ref"]))
+        assert q.count_claimable(project="Q") == 1
+        conn.commit()
+    finally:
+        conn.close()
+    assert q.claim_next("cold-worker", project="Q") is None

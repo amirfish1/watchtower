@@ -3420,7 +3420,10 @@ def open_staffing_items(project: str) -> Optional[List[Dict[str, Any]]]:
 def _indexed_local_candidates(
     project: Optional[str], **filters: Any,
 ) -> Optional[List[Dict[str, Any]]]:
-    """Read scoped candidates and their local prerequisites under the store lock.
+    """Read advisory depth from one committed SQLite snapshot.
+
+    BEGIN keeps candidates and prerequisites consistent even during a writer.
+    The actual claim still repeats selection under the store lock.
 
     Remote dependency refreshes use the normal path outside the lock. The
     indexed path shares the claim filter and does not modify queue state.
@@ -3433,25 +3436,24 @@ def _indexed_local_candidates(
     if not db.exists():
         return None
     try:
-        with _FileLock(_lock_path()):
-            conn = sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True)
-            try:
-                conn.execute("BEGIN")
-                items = _sqlite_open_items(conn, project)
-                related_refs = {ref for item in items for ref in item.get("blocked_by") or []}
-                related_refs.update(filter(None, (group_parent_ref(item) for item in items)))
-                if any(config.backend(_project_from_ident(ref)) == "github"
-                       for ref in related_refs):
-                    return None
-                related_refs.difference_update(item.get("ref") for item in items)
-                related = [
-                    json.loads(row[0])
-                    for ref in related_refs
-                    for row in conn.execute("SELECT item_json FROM items WHERE ref = ?", (ref,))
-                ]
-            finally:
-                conn.close()
-            return _claim_candidates(items, all_items=items + related, project=project, **filters)
+        conn = sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True)
+        try:
+            conn.execute("BEGIN")
+            items = _sqlite_open_items(conn, project)
+            related_refs = {ref for item in items for ref in item.get("blocked_by") or []}
+            related_refs.update(filter(None, (group_parent_ref(item) for item in items)))
+            if any(config.backend(_project_from_ident(ref)) == "github"
+                   for ref in related_refs):
+                return None
+            related_refs.difference_update(item.get("ref") for item in items)
+            related = [
+                json.loads(row[0])
+                for ref in related_refs
+                for row in conn.execute("SELECT item_json FROM items WHERE ref = ?", (ref,))
+            ]
+        finally:
+            conn.close()
+        return _claim_candidates(items, all_items=items + related, project=project, **filters)
     except (sqlite3.Error, ValueError):
         return None
 
@@ -3716,19 +3718,21 @@ def _claim_next_locked(
     sb_pre = [h for h in held if h.get("sent_back")]
     held = [h for h in held if not h.get("sent_back")]
     real_sid = _coerce_session_uuid(session_uuid) or _coerce_session_uuid(session_id)
-    if not sb_pre and _github_backend_for_project(project) is None:
-        with _FileLock(_lock_path()):
-            sb_pre = _sent_back_held_unlocked(
-                (dispatch_snapshot(project) if project else _load_unlocked(readonly=True)["items"]),
-                str(session_id), str(real_sid or ""),
-                _norm_project(project) if project else None)
-
     try:
         over = _workers.context_budget_exceeded(
             session_id, str(session_uuid or "")
         )
     except Exception:
         over = ()
+    # Only early refusal or recycle needs a preview. Normal claims check
+    # sent-back work under the mutation lock, including session-only matches.
+    if (held or over) and not sb_pre and _github_backend_for_project(project) is None:
+        with _FileLock(_lock_path()):
+            sb_pre = _sent_back_held_unlocked(
+                (dispatch_snapshot(project) if project else _load_unlocked(readonly=True)["items"]),
+                str(session_id), str(real_sid or ""),
+                _norm_project(project) if project else None)
+
     if over:
         # A worker only reaches claim_next() again after closing or blocking
         # its previous ticket -- by protocol it should never still hold an
