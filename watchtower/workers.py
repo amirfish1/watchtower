@@ -1603,8 +1603,12 @@ def notify_workers(
     limit: Optional[int] = None,
     fresh_wake_s: Optional[float] = None,
     now: Optional[float] = None,
+    ticket_ref: str = "",
 ) -> int:
     """Push `text` to live workers on `queue` via their FIFO.
+
+    Workers launched for one ref can only receive notices about that ticket.
+    Filter before counting fresh wakes or allocating a delivery slot.
 
     ``max_idle_s`` defaults to the lifecycle release floor. A cache-cold worker
     is still the queue's valid worker and must be woken for new work; only a
@@ -1654,6 +1658,8 @@ def notify_workers(
         if not w.get("alive"):
             continue
         if w.get("queue") != queue:
+            continue
+        if w.get("ref") and w["ref"] != ticket_ref:
             continue
         if _worker_released(w):
             continue  # already released from queue staffing
@@ -1915,7 +1921,7 @@ def _release_stalled_sent_back() -> List[Dict[str, Any]]:
                 f"you may `wt claim {it.get('ref')} --worker {wid}` to take it back; "
                 "do not close it without claiming.")
         try:
-            notify_workers(str(it.get("project") or ""), note, only={wid})
+            notify_workers(str(it.get("project") or ""), note, only={wid}, ticket_ref=it["ref"])
         except Exception:
             pass
     return released
@@ -1940,7 +1946,7 @@ def _nudge_sent_back_holders(queue: str) -> set:
                f"and is still unfixed. Work it before any other ticket, then `wt close`."
                f"{tail} A `wt comment {it.get('ref')}` counts as progress.")
         try:
-            if notify_workers(queue, msg, only={wid}):
+            if notify_workers(queue, msg, only={wid}, ticket_ref=it["ref"]):
                 out.add(wid)
         except Exception:
             pass
@@ -6272,9 +6278,10 @@ def retained_counts(
 
 
 def live_worker_count(queue: Optional[str] = None, exclude: Optional[set] = None) -> int:
+    """Count drain workers for surplus decisions, excluding single-ticket runs."""
     seen: Set[str] = set()
     for w in list_workers():
-        if not w.get("alive") or _worker_released(w):
+        if not w.get("alive") or w.get("ref") or _worker_released(w):
             continue
         if queue and w.get("queue") != queue:
             continue
@@ -8190,7 +8197,7 @@ def _reconcile_once_locked(dry_run: bool = False,
     dead_before_by_q: Dict[str, List[Dict[str, Any]]] = {}
     for worker in staffing_before:
         q_name = str(worker.get("queue") or "")
-        if not q_name or worker.get("kind") == "adhoc":
+        if not q_name or worker.get("kind") == "adhoc" or worker.get("ref"):
             continue
         if worker.get("alive") and not _worker_released(worker):
             eligible_before_by_q.setdefault(q_name, []).append(worker)
@@ -8935,7 +8942,9 @@ def _reconcile_staffing_locked(dry_run, only_queue, result, reconcile_id, staffi
             # known, and graceful release is the idle safety net.
             continue
         audit_eligibility(depth, total_open, "eligible_work")
-        live = live_by_queue.get(q_name, [])
+        # Keep single-ticket workers visible for claim recovery, but they
+        # cannot claim unrelated work or fill a drain slot (OPS-2016).
+        live = [w for w in live_by_queue.get(q_name, []) if not w.get("ref")]
         actual = len(live)
         blocked_ids_here = blocked_worker_ids.get(q_name, set())
         busy_ids_here = busy_worker_ids.get(q_name, set())

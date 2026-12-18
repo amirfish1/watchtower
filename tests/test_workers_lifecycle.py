@@ -185,7 +185,7 @@ def test_find_engine_ancestor_ignores_codex_app_server(wt, monkeypatch):
     assert wt.workers._find_engine_ancestor_pid("codex") == 0
 
 
-def _live_worker(wt, queue, *, with_fifo=True):
+def _live_worker(wt, queue, *, with_fifo=True, ref=""):
     """Record a worker that is alive (this pid) with a real FIFO + held reader.
 
     Returns the worker record. The reader fd is tracked for teardown so the
@@ -205,7 +205,7 @@ def _live_worker(wt, queue, *, with_fifo=True):
     transcript.write_text('{"type":"user"}\n')
     rec = workers.record_worker(
         os.getpid(), queue, "claude", wid, str(wt.tmp), str(log),
-        fifo=fifo_path or "", session_id=sid,
+        fifo=fifo_path or "", session_id=sid, ref=ref,
     )
     rec["_test_activity_path"] = str(transcript)
     return rec
@@ -6402,6 +6402,35 @@ def test_spawn_goal_over_fifo_buffer_waits_for_slow_reader(wt, tmp_path):
 
 
 # ============================================ one ticket, one wake (WT-129)
+def test_single_ticket_worker_only_receives_its_own_notice(wt, monkeypatch):
+    wt.config.set_auto_drain("Q", True)
+    single = _live_worker(wt, "Q", ref="Q-224")
+    _live_worker(wt, "Q")
+    item = wt.q.enqueue(project="Q", note="new work")
+    wt.workers.dispatch_after_enqueue("Q", item["ref"])
+    assert [_fifo_pending(fd) for fd in wt._readers] == [False, True]
+    os.read(wt._readers[1], 65536)
+
+    monkeypatch.setattr(wt.workers, "_idle_renudged_at", {})
+    wt.workers._renudge_idle_workers("Q", wt.workers.list_workers(), set(),
+                                     now=time.time() + 3600, depth=2)
+    assert [_fifo_pending(fd) for fd in wt._readers] == [False, True]
+    assert wt.workers.notify_workers("Q", "sent back", only={single["worker_id"]},
+                                     ticket_ref="Q-224") == 1
+    assert _fifo_pending(wt._readers[0])
+
+
+def test_single_ticket_worker_leaves_drain_slot_available(wt):
+    wt.config.set_auto_drain("Q", True)
+    wt.config.set_desired_workers("Q", 1)
+    _live_worker(wt, "Q", ref="Q-224")
+    wt.q.enqueue(project="Q", note="unrelated work")
+    result = wt.workers.reconcile_once(dry_run=True)
+    assert [s["queue"] for s in result["spawned"]] == ["Q"]
+    _live_worker(wt, "Q")
+    assert wt.workers.live_worker_count("Q") == 1
+
+
 def test_dispatch_wakes_exactly_one_of_several_idle_workers(wt):
     """WT-129: filing one ticket woke every idle worker on CCC; all but the
     claim winner spent a model turn on an empty `wt claim`."""
