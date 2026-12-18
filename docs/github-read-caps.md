@@ -55,3 +55,24 @@ needs a working `gh` installs its own in front of it.
 If you add a code path that lists issues, route it through `_list_issues`
 rather than calling `gh` directly, and decide explicitly whether it is
 strict. A direct `gh issue list` anywhere else re-opens the OPS-838 hole.
+
+## Exact issue reads
+
+The REST issue and comment routes revalidate responses using GitHub's ETags.
+Every exact read still contacts GitHub. A successful 304 reuses the specific
+response paired with the validator. The cache holds at most 32 responses of
+128 KiB each in the current process. A cold process reads from GitHub without
+a validator. Comments have their own validator, and collections that fill a
+page are fetched in full so changes on later pages always surface. A REST
+primary-limit refusal still follows the existing GraphQL fallback.
+
+`~/.watchtower/gh-rest-reads.jsonl` records one sample per observed HTTP
+response, including each page of comments. Set `WATCHTOWER_GH_REST_READ_LOG`
+to use another path. The current file and one rotated file each hold up to
+1 MiB. The samples carry the route (`issue` or `comments`), page, HTTP
+status, whether a validator was sent, and available core quota counters.
+`primary_cost` is 1 for a core 200 and 0 for an authenticated core 304.
+Other responses leave cost unknown. The counters reflect the shared account
+window, so their deltas also include other callers. Writes, list polls, and
+GraphQL have separate paths. The log contains no URLs, issue identifiers,
+validators, auth values, or response content.

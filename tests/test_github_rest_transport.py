@@ -10,6 +10,7 @@ import json
 import os
 import stat
 import sys
+from collections import OrderedDict
 from pathlib import Path
 
 import pytest
@@ -17,7 +18,7 @@ import pytest
 from watchtower import github_backend
 
 FAKE_REST_GH = r'''#!/usr/bin/env python3
-import json, os, sys
+import hashlib, json, os, sys
 from pathlib import Path
 from urllib.parse import unquote
 state = Path(os.environ["FAKE_GH_STATE"])
@@ -47,9 +48,29 @@ if args[:1] != ["api"]:
 method = args[args.index("-X") + 1] if "-X" in args else "GET"
 path = [a for a in args[1:] if a.startswith("repos/") or a == "user"][0]
 payload = json.loads(sys.stdin.read() or "{}") if "--input" in args else {}
+included = os.environ.get("FAKE_GH_HTTP_HEADERS") and "--include" in args
+def response(obj, code=200, *, next_page=False):
+    raw = json.dumps(obj)
+    if included:
+        etag = '"' + hashlib.sha256(raw.encode()).hexdigest() + '"'
+        if code == 200 and f"If-None-Match: {etag}" in args:
+            code = 304
+        print(f"HTTP/2.0 {code}")
+        print(f"Etag: {etag}")
+        print("X-RateLimit-Resource: core")
+        print("X-RateLimit-Used: 1")
+        print("X-RateLimit-Remaining: 4999")
+        print("X-RateLimit-Reset: 1797572400")
+        if next_page:
+            print('Link: <https://api.github.com/comments?page=2>; rel="next"')
+        print()
+        if code == 304:
+            save(); print("gh: HTTP 304", file=sys.stderr); sys.exit(1)
+    print(raw)
 if os.environ.get("FAKE_GH_BLANK_VIEW") and method == "GET" and path.count("/") == 4:
     save(); sys.stdout.write("\n"); sys.exit(0)
-if limit := os.environ.get("FAKE_GH_RATELIMIT"):
+limit = os.environ.get("FAKE_GH_RATELIMIT")
+if limit and (not os.environ.get("FAKE_GH_COMMENTS_LIMIT_ONLY") or "/comments?" in path):
     if limit == "server":
         save(); print("gh: Server Error (HTTP 502)", file=sys.stderr); sys.exit(1)
     error = "You have exceeded a secondary rate limit." if limit == "secondary" else "API rate limit exceeded for user ID 1."
@@ -60,6 +81,8 @@ if limit := os.environ.get("FAKE_GH_RATELIMIT"):
             " For more on scraping GitHub and how it may affect your rights, please review"
             " our Terms of Service (https://docs.github.com/en/site-policy/github-terms/github-terms-of-service)"
         )
+    if included:
+        response({"message": "sensitive error payload"}, 403)
     save(); print(f"gh: {error} (HTTP 403)", file=sys.stderr); sys.exit(1)
 if path == "user":
     save(); print(json.dumps({"login": "me-login"})); sys.exit(0)
@@ -69,7 +92,7 @@ def issue(n):
     for i in data["issues"]:
         if i["number"] == int(n): return i
     save(); print("gh: Not Found (HTTP 404)", file=sys.stderr); sys.exit(1)
-def out(obj): save(); print(json.dumps(obj)); sys.exit(0)
+def out(obj): save(); response(obj); sys.exit(0)
 if len(parts) == 4 and method == "POST":
     n = len(data["issues"]) + 1
     i = {"number": n, "title": payload["title"], "body": payload.get("body", ""), "state": "open",
@@ -88,6 +111,12 @@ if sub is None and method == "PATCH":
     out(i)
 if sub == "comments" and method == "GET":
     cs = i["comments"]
+    if included:
+        save()
+        response(cs[:100], next_page=len(cs)>100)
+        if len(cs)>100 and "--paginate" in args:
+            response(cs[100:])
+        sys.exit(0)
     save(); print(json.dumps(cs[:1])); print(json.dumps(cs[1:])); sys.exit(0)  # two pages
 if sub == "comments" and method == "POST":
     c = {"node_id": f"IC_{len(i['comments'])+1}", "user": {"login": "me-login"}, "body": payload["body"],
@@ -220,6 +249,98 @@ def test_rest_view_skips_known_empty_comments(rest_gh):
     assert result == {"number": 1, "comments": []}
     commands = _state(state)["commands"]
     assert not any("--paginate" in command for command in commands)
+
+
+@pytest.fixture
+def metered_reads(rest_gh, tmp_path, monkeypatch):
+    from watchtower import github_rest_reads
+
+    b, state = rest_gh
+    log = tmp_path / "rest.jsonl"
+    monkeypatch.setenv("WATCHTOWER_GH_REST_READ_LOG", str(log))
+    monkeypatch.setenv("FAKE_GH_HTTP_HEADERS", "1")
+    monkeypatch.setattr(github_rest_reads, "_CACHE", OrderedDict())
+    b._run(["issue", "create", "--repo", "o/r", "--title", "Private title"],
+           body="Private body")
+    return b, state, log
+
+
+def test_exact_reads_revalidate_issue_and_comments_independently(metered_reads, monkeypatch):
+    b, state, log = metered_reads
+    b._run(["issue", "comment", "1", "--repo", "o/r"], body="Private comment")
+    cmd = ["issue", "view", "1", "--repo", "o/r", "--json", "body,labels,comments"]
+    before = json.loads(b._run(cmd))
+    assert json.loads(b._run(cmd)) == before
+
+    # External changes are visible through same-process revalidation. Change
+    # an existing comment without changing the issue's representation.
+    data = _state(state)
+    data["issues"][0]["comments"][0]["body"] = "Edited elsewhere"
+    state.write_text(json.dumps(data))
+    assert json.loads(b._run(cmd))["comments"][0]["body"] == "Edited elsewhere"
+    data = _state(state)
+    data["issues"][0]["labels"] = [{"name": "watchtower:in-progress"}]
+    state.write_text(json.dumps(data))
+    assert [label["name"] for label in json.loads(b._run(cmd))["labels"]] == [
+        "watchtower:in-progress",
+    ]
+
+    monkeypatch.setenv("FAKE_GH_RATELIMIT", "1")
+    monkeypatch.setenv("FAKE_GH_COMMENTS_LIMIT_ONLY", "1")
+    monkeypatch.setenv("FAKE_GH_GRAPHQL_VIEW", "1")
+    assert json.loads(b._run(cmd))["comments"] == [{"body": "reply"}]
+    monkeypatch.delenv("FAKE_GH_RATELIMIT")
+    monkeypatch.delenv("FAKE_GH_GRAPHQL_VIEW")
+    monkeypatch.setenv("GH_TOKEN", "private-test-token")
+    assert json.loads(b._run(cmd))["comments"][0]["body"] == "Edited elsewhere"
+    raw = log.read_text()
+    assert all(s not in raw for s in ("Private", "Edited elsewhere", "o/r",
+                                      "ETag", "sensitive error payload", "private-test-token"))
+    rows = [json.loads(line) for line in raw.splitlines()]
+    assert [(r["route"], r["http_status"], r.get("primary_cost")) for r in rows] == [
+        ("issue", 200, 1), ("comments", 200, 1),
+        ("issue", 304, 0), ("comments", 304, 0),
+        ("issue", 304, 0), ("comments", 200, 1),
+        ("issue", 200, 1), ("comments", 304, 0),
+        ("issue", 304, 0), ("comments", 403, None),
+        ("issue", 200, 1), ("comments", 200, 1),
+    ]
+    assert rows[-3]["conditional"] and rows[-3]["core_remaining"] == 4999
+    assert not any(r["conditional"] for r in rows[-2:])
+
+
+def test_full_comment_page_does_not_hide_new_page(metered_reads):
+    b, state, log = metered_reads
+    cmd = ["issue", "view", "1", "--repo", "o/r", "--json", "comments"]
+    data = _state(state)
+    data["issues"][0]["comments"] = [{"body": str(n)} for n in range(100)]
+    state.write_text(json.dumps(data))
+    assert len(json.loads(b._run(cmd))["comments"]) == 100
+    data = _state(state)
+    data["issues"][0]["comments"].append({"body": "New page"})
+    state.write_text(json.dumps(data))
+    assert [c["body"] for c in json.loads(b._run(cmd))["comments"]] == [
+        *(str(n) for n in range(100)), "New page",
+    ]
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [(r["page"], r["conditional"]) for r in rows if r["route"] == "comments"] == [
+        (1, False), (1, False), (2, False),
+    ]
+
+
+def test_rest_measurement_rotates_bounded_files(tmp_path, monkeypatch):
+    from watchtower import github_rest_reads
+
+    log = tmp_path / "rest.jsonl"
+    monkeypatch.setenv("WATCHTOWER_GH_REST_READ_LOG", str(log))
+    monkeypatch.setattr(github_rest_reads, "_LOG_LIMIT", 400)
+    for page in range(1, 8):
+        github_rest_reads._log_response("comments", page, 403, {}, False)
+    prev = tmp_path / "rest.jsonl.1"
+    assert log.stat().st_size <= 400 and prev.stat().st_size <= 400
+    rows = [json.loads(line) for path in (prev, log) for line in path.read_text().splitlines()]
+    assert 1 < len(rows) < 7
+    assert [r["page"] for r in rows] == list(range(8 - len(rows), 8))
 
 
 def test_enqueue_uses_graphql_after_rest_refuses_filing(rest_gh, monkeypatch):

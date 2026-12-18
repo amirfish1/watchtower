@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from . import github_history_archive as gha
+from . import github_rest_reads
 from .config import CATCH_ALL_LABEL
 from .dependencies import local_host, supersession_ref
 from .queue import (
@@ -2517,33 +2518,47 @@ class GitHubIssuesBackend:
         return rest_limit if rest_limit is not None and proc.returncode else proc
 
     def _gh_api(self, method: str, path: str, payload: Optional[Dict[str, Any]] = None,
-                *, paginate: bool = False) -> "subprocess.CompletedProcess[str]":
+                *, paginate: bool = False,
+                read_route: str = "") -> "subprocess.CompletedProcess[str]":
         argv = ["api", "-X", method, "-H", "Accept: application/vnd.github+json"]
         if paginate:
             argv.append("--paginate")
+        env = _gh_child_env()
+        cached = None
+        if read_route:
+            argv.append("--include")
+            key, cached = github_rest_reads.lookup(path, self.repo_path, env)
         argv.append(path)
         extra: Dict[str, Any] = {}
         if payload is not None:
             # Body text travels on stdin, never argv (WT-40).
             argv += ["--input", "-"]
             extra = {"input": json.dumps(payload), "encoding": "utf-8"}
-        try:
-            return subprocess.run(
-                ["gh", *argv],
-                cwd=self.repo_path or None,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                env=_gh_child_env(),
-                **_write_lock_child_options(),
-                **extra,
-            )
-        except FileNotFoundError as exc:
-            raise GitHubBackendError(
-                "GitHub backend requires the gh CLI to be installed and on PATH"
-            ) from exc
-        except subprocess.TimeoutExpired as exc:
-            raise GitHubBackendError(f"gh api {method} {path} timed out") from exc
+        while True:
+            headers = ["-H", f"If-None-Match: {cached[0]}"] if cached else []
+            try:
+                proc = subprocess.run(
+                    ["gh", *argv, *headers],
+                    cwd=self.repo_path or None,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    env=env,
+                    **_write_lock_child_options(),
+                    **extra,
+                )
+            except FileNotFoundError as exc:
+                raise GitHubBackendError(
+                    "GitHub backend requires the gh CLI to be installed and on PATH"
+                ) from exc
+            except subprocess.TimeoutExpired as exc:
+                raise GitHubBackendError(f"gh api {method} {path} timed out") from exc
+            if not read_route:
+                return proc
+            proc, retry = github_rest_reads.finish(proc, read_route, key, cached)
+            if not retry:
+                return proc
+            cached = None
 
     def _run_rest_issue(self, p: Dict[str, Any],
                         body: Optional[str]) -> "subprocess.CompletedProcess[str]":
@@ -2566,7 +2581,7 @@ class GitHubIssuesBackend:
             return done(str(json.loads(proc.stdout or "{}").get("html_url") or "") + "\n")
         path = f"{base}/{num}"
         if verb == "view":
-            proc = self._gh_api("GET", path)
+            proc = self._gh_api("GET", path, read_route="issue")
             if proc.returncode != 0:
                 return proc
             # A 200 with a blank or non-JSON body is not an issue. Parsing it
@@ -2582,7 +2597,8 @@ class GitHubIssuesBackend:
             if "comments" in fields and raw_issue.get("comments") == 0:
                 issue["comments"] = []
             elif "comments" in fields:
-                cproc = self._gh_api("GET", f"{path}/comments?per_page=100", paginate=True)
+                comments_path = f"{path}/comments?per_page={github_rest_reads.COMMENTS_PAGE_SIZE}"
+                cproc = self._gh_api("GET", comments_path, paginate=True, read_route="comments")
                 if cproc.returncode != 0:
                     return cproc
                 issue["comments"] = [_rest_comment_to_gh(c) for c in _json_concat(cproc.stdout)
