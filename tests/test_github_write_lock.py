@@ -447,3 +447,45 @@ def test_non_darwin_and_missing_caffeinate_never_block_the_write(tmp_path, monke
     monkeypatch.setattr(lock, "CAFFEINATE", str(tmp_path / "missing"))
     assert backend.claim_by_ref(ref, "no-caffeinate")["claimed_by"] == "no-caffeinate"
     assert json.loads(state.read_text())["mutex_labels"] == {}
+
+
+def test_release_sweep_yields_to_queued_writer(tmp_path, monkeypatch):
+    """Even a sweep already waiting must let a foreground writer through first."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from watchtower import releases
+
+    _, _, ref, backend = _setup(tmp_path, monkeypatch)
+    path = backend._claim_lock_path()
+    worker_ready = threading.Event()
+    sweep_ready = threading.Event()
+    original = gb._FileLock.__enter__
+    order = []
+
+    def entering(lock):
+        if threading.current_thread().name.startswith("sweep"):
+            sweep_ready.set()
+        elif lock._path == path:
+            # Pause the worker after registering intent but before flock.
+            worker_ready.set()
+            assert sweep_ready.wait(5)
+        return original(lock)
+
+    def write():
+        with backend._body_lock():
+            order.append("worker")
+
+    def read(ident):
+        order.append("sweep")
+        return None
+
+    monkeypatch.setattr(gb._FileLock, "__enter__", entering)
+    monkeypatch.setattr(backend, "get", read)
+    with ThreadPoolExecutor(1) as worker, ThreadPoolExecutor(1, thread_name_prefix="sweep") as pool:
+        pending = worker.submit(write)
+        assert worker_ready.wait(5)
+        future = pool.submit(backend.update_status, ref, "closed",
+                             session_id=releases.SWEEP_SESSION)
+        pending.result(timeout=10)
+        future.result(timeout=10)
+    assert order == ["worker", "sweep"]

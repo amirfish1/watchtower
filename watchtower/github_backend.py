@@ -147,7 +147,8 @@ def _serialized_body_write(method):
     """
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
-        with self._body_lock():
+        from .releases import SWEEP_SESSION
+        with self._body_lock(sweep=kwargs.get("session_id") == SWEEP_SESSION):
             return method(self, *args, **kwargs)
     return wrapper
 
@@ -3766,7 +3767,7 @@ class GitHubIssuesBackend:
         return path
 
     @contextlib.contextmanager
-    def _body_lock(self):
+    def _body_lock(self, *, sweep=False):
         """The claim lock, reentrant within a thread (see `_serialized_body_write`)."""
         from . import github_write_lock
         path = str(self._claim_lock_path())
@@ -3776,13 +3777,31 @@ class GitHubIssuesBackend:
         if path in held:
             yield
             return
-        with _FileLock(Path(path)):
+        # Foreground writers advertise intent BEFORE queueing for the repo.
+        # flock has no FIFO guarantee. A batch sweep must let those writers
+        # drain between tickets, without holding either mutex as it waits.
+        priority = Path(path).with_suffix(".foreground")
+        with contextlib.ExitStack() as stack:
+            if sweep:
+                with _FileLock(priority):
+                    pass
+            else:
+                stack.enter_context(_FileLock(priority, shared=True))
+            stack.enter_context(_FileLock(Path(path)))
             held.add(path)
             try:
                 with github_write_lock.hold(self):
                     yield
             finally:
                 held.discard(path)
+
+    def _release_edit_matches(self, number, extras):
+        # Only the metadata participates in this fence. A full get would
+        # paginate comments and populate snapshots under the repo mutex.
+        raw = self._run(["issue", "view", number, *self._repo_args(), "--json", "body"])
+        _, meta = _split_body(json.loads(raw)["body"])
+        return (not meta.get("release_wait") and "release_event" in meta
+                and meta["release_event"] == (extras or {}).get("release_event"))
 
     def _fresh_issue_state(self, number: str) -> str:
         """The issue's live ``OPEN``/``CLOSED`` state, read just before a
@@ -4501,10 +4520,8 @@ class GitHubIssuesBackend:
             release_labels = (["--add-label", self.run_requested_label]
                               if release_expect is not None and (extras or {}).get("run_requested") else [])
             self._edit_body(item, body, meta, "--remove-label", self.in_progress_label, *release_labels)
-            if release_expect is not None:
-                fresh = self.get(ident)
-                if (fresh or {}).get("release_wait") or (fresh or {}).get("release_event") != (extras or {}).get("release_event"):
-                    return None
+            if release_expect is not None and not self._release_edit_matches(number, extras):
+                return None
             self._run(["issue", "reopen", number, *self._repo_args()], check=False)
             return self.get(ident)
 
@@ -4565,10 +4582,8 @@ class GitHubIssuesBackend:
                          worker=str(session_id or meta.get("closed_by") or ""),
                          resolution=norm)
         self._edit_body(item, body, meta, "--remove-label", self.in_progress_label)
-        if release_expect is not None:
-            fresh = self.get(ident)
-            if (fresh or {}).get("release_wait") or (fresh or {}).get("release_event") != (extras or {}).get("release_event"):
-                return None
+        if release_expect is not None and not self._release_edit_matches(number, extras):
+            return None
         # `gh issue close --comment` takes the text on argv only (no file or
         # stdin form), and a resolution with long caveats can pass the
         # per-argument limit (WT-40). So we make gh's own steps ourselves:
