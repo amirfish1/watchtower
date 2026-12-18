@@ -626,11 +626,14 @@ SCHEDULER_WORKERS = 4
 def run(name="", *, now=None, items=None, limit=1, workers=1):
     """Run due permanent checks with a bounded per-tick budget, not ticket timers.
 
-    ``limit=None`` drains every due group (oldest receipt first). Running one
-    check per daemon tick capped the scheduler near 75 runs/hour against
-    ~450 demanded, so every watch ran ~every 95 min regardless of its
-    interval (OPS-1087). Only the check subprocesses run on ``workers``
-    threads; receipts and failure tickets are recorded in this thread.
+    ``limit=None`` drains every due group. Running one check per daemon tick
+    capped the scheduler near 75 runs/hour against ~450 demanded, so every
+    watch ran ~every 95 min regardless of its interval (OPS-1087). The drain
+    runs in chunks of ``2 * workers``, re-reading what is due between chunks
+    and taking the most overdue relative to its interval first: one barrier
+    batch of ~150 checks on a loaded host took ~10 min, during which no
+    60-second check could run (OPS-1958). Only the check subprocesses run on
+    ``workers`` threads; receipts and failure tickets are recorded in this thread.
     """
     from . import queue as q, related
     now = time.time() if now is None else now
@@ -649,38 +652,48 @@ def run(name="", *, now=None, items=None, limit=1, workers=1):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return []
-        data = _load()
-        wanted = _execution_key(data["checks"][name]) if name else None
-        groups = {}
-        for key, bound in data["bindings"].items():
-            spec = bound["spec"]
-            original = by_ref.get(spec["origin"], bound.get("origin_item") or
-                                  dict(ref=spec["origin"], status="closed"))
-            if not name or spec["name"] == name or _execution_key(spec) == wanted:
-                groups.setdefault(_execution_key(spec), []).append((key, bound, original))
-        ordered = sorted(groups.values(), key=lambda g: max(b.get("last", {}).get("at", 0) for _, b, _ in g))
-        due = []
-        for peers in ordered:
-            group = [row for row in peers if row[2].get("status") == "closed"]
-            if not group:
-                continue
-            spec = group[0][1]["spec"]
-            last_at = max(b.get("last", {}).get("at", 0) for _, b, _ in peers)
-            if not name and last_at and now - last_at < spec["every"]:
-                continue
-            due.append((peers, group, spec))
-            if limit is not None and len(due) >= limit:
-                break
+        clock = (lambda: now) if now is not None else time.time
+        chunk = limit if limit is not None else max(1, 2 * workers)
         legacy_ci_keys = None
-        for (peers, group, spec), result in _execute_all(due, workers, now):
-            incident = ""
-            if result["status"] == "fail" and result.get("real_data") is True:
-                incident = _hosted_ci_key(result["evidence"])
-            if incident and legacy_ci_keys is None:
-                legacy_ci_keys = _legacy_ci_keys(items)
-            incident_key = legacy_ci_keys.get((spec["queue"], incident), incident) if incident else ""
-            _record(peers, group, spec, dict(result, at=now), by_ref, results, q, related, incident_key)
+        while True:
+            batch_at = clock()
+            due = _due_groups(_load(), by_ref, name, batch_at, chunk)
+            for (peers, group, spec), result in _execute_all(due, workers, batch_at):
+                incident = ""
+                if result["status"] == "fail" and result.get("real_data") is True:
+                    incident = _hosted_ci_key(result["evidence"])
+                if incident and legacy_ci_keys is None:
+                    legacy_ci_keys = _legacy_ci_keys(items)
+                incident_key = legacy_ci_keys.get((spec["queue"], incident), incident) if incident else ""
+                _record(peers, group, spec, dict(result, at=batch_at), by_ref, results, q, related, incident_key)
+            if limit is not None or name or len(due) < chunk:
+                break
     return results
+
+
+def _due_groups(data, by_ref, name, now, limit):
+    """Due execution groups, most overdue relative to their interval first."""
+    wanted = _execution_key(data["checks"][name]) if name else None
+    groups = {}
+    for key, bound in data["bindings"].items():
+        spec = bound["spec"]
+        original = by_ref.get(spec["origin"], bound.get("origin_item") or
+                              dict(ref=spec["origin"], status="closed"))
+        if not name or spec["name"] == name or _execution_key(spec) == wanted:
+            groups.setdefault(_execution_key(spec), []).append((key, bound, original))
+    due = []
+    for peers in groups.values():
+        group = [row for row in peers if row[2].get("status") == "closed"]
+        if not group:
+            continue
+        spec = group[0][1]["spec"]
+        last_at = max(b.get("last", {}).get("at", 0) for _, b, _ in peers)
+        if not name and last_at and now - last_at < spec["every"]:
+            continue
+        lateness = float("inf") if not last_at else (now - last_at) / spec["every"]
+        due.append((lateness, -last_at, (peers, group, spec)))
+    due.sort(key=lambda row: row[:2], reverse=True)
+    return [row[2] for row in due[:limit]]
 
 
 def _runner_sample():

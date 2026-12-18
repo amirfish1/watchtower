@@ -910,6 +910,34 @@ def test_scheduled_pass_runs_every_due_check_not_one_per_tick(
     assert q.get(ref)["status"] == "closed"
 
 
+def test_drain_runs_most_overdue_first_in_chunks_and_still_runs_every_due_check(env, tmp_path):
+    """Regression for OPS-1958: a 60 s check waited behind a ~150-check barrier batch."""
+    q, cli, _a, _ov, name = env
+    order = tmp_path / "order.txt"
+    names = {f"hourly-{n}": 3600 for n in range(4)} | {"every-minute": 60}
+    for check_name, every in names.items():
+        script = (f"from pathlib import Path; p = Path({str(order)!r}); "
+                  f"p.write_text((p.read_text() if p.exists() else '') + {check_name!r} + '\\n'); "
+                  "print('{\"status\": \"pending\", \"evidence\": \"nothing yet\"}')")
+        watches.register(check_name, command=shlex.join([sys.executable, "-c", script]), cwd=str(tmp_path),
+                         where="test host", schedule="test", every=every, queue="WATCH-FAIL")
+    ref = _ticket(q, name)
+    assert cli.main(["close", ref, "--worker", "w1", "--summary", "watching", "--no-code",
+                     *[arg for check_name in names for arg in ("--watch", check_name)]]) == 0
+    now = 2_000_000_000.0
+    data = watches.sync([q.get(ref)])
+    for bound in data["bindings"].values():
+        # Hourly checks are 2 intervals late; the minute check is 5 intervals late.
+        bound["last"] = dict(status="pending", real_data=False, evidence="old",
+                             at=now - 2 * bound["spec"]["every"] if bound["spec"]["every"] == 3600 else now - 300)
+    watches._save(data)
+    order.unlink(missing_ok=True)  # close itself may run each attached watch once
+    watches.run(now=now, items=[q.get(ref)], limit=None, workers=1)
+    ran = order.read_text().split()
+    assert ran[0] == "every-minute"
+    assert sorted(ran) == sorted(names)
+
+
 def test_runner_timeouts_log_batch_and_host_samples_without_changing_alerts(env, tmp_path, monkeypatch):
     q, cli, _a, _ov, name = env
     names = ["timed-out-one", "timed-out-two", "healthy"]
