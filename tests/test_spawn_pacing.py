@@ -135,3 +135,28 @@ def test_watch_check_fails_unpaced_wave_and_passes_paced_one(tmp_path):
     result = watch_checks.spawn_pacing("2026-11-26T13:59:30Z", log)
     assert result["status"] == "pass" and result["real_data"] is True
     assert "1 window deferrals" in result["evidence"]
+
+
+def test_unstaffed_waiter_goes_ahead_of_scale_up(pacing):
+    # 2026-12-18: BECKY (already 3 workers) first waited at 15:56:30, GUT
+    # (0 workers) at 15:56:51; BECKY took the next window's 3 slots and GUT
+    # stayed at zero. An empty queue now outranks a scale-up.
+    assert spawn_pacing.admit("X", 3) == (3, {})  # fill the window
+    assert spawn_pacing.admit("BECKY", 3)[0] == 0
+    pacing.clock[0] += 1
+    assert spawn_pacing.admit("GUT", 3, unstaffed=True)[0] == 0
+    pacing.clock[0] += 121
+    # Each queue ahead holds one slot, so the empty queue is sure to staff.
+    allowed, why = spawn_pacing.admit("BECKY", 3)
+    assert allowed == 2 and why["waiting_ahead"] == ["GUT"]
+    assert spawn_pacing.admit("GUT", 3, unstaffed=True)[0] == 1
+
+
+def test_unstaffed_waiters_keep_arrival_order(pacing):
+    assert spawn_pacing.admit("X", 3) == (3, {})
+    assert spawn_pacing.admit("A", 1, unstaffed=True)[0] == 0
+    pacing.clock[0] += 1
+    assert spawn_pacing.admit("B", 3, unstaffed=True)[0] == 0
+    pacing.clock[0] += 121
+    allowed, why = spawn_pacing.admit("B", 3, unstaffed=True)
+    assert allowed == 2 and why["waiting_ahead"] == ["A"]

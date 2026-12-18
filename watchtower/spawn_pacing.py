@@ -57,6 +57,7 @@ def load_per_core() -> Optional[float]:
 
 
 def admit(queue: str, requested: int, *, manual: bool = False,
+          unstaffed: bool = False,
           now: Optional[float] = None) -> Tuple[int, Dict[str, object]]:
     """Reserve up to ``requested`` cold-start slots; return (allowed, why).
 
@@ -64,7 +65,10 @@ def admit(queue: str, requested: int, *, manual: bool = False,
     holds the audit fields for a SPAWN_DEFERRED line, including ``reason``.
     Queues deferred earlier are served first, so the queues a pass happens
     to reach first can't take every slot (a waiter that stops asking for
-    ``WAIT_TTL_S`` gives its place up).
+    ``WAIT_TTL_S`` gives its place up). A waiting queue with no worker at
+    all (``unstaffed``) goes ahead of waiters that are only scaling up, so
+    one busy queue can't hold an empty queue at zero workers through
+    several windows (GUT sat at 0 while BECKY scaled 3 -> 6, 2026-12-18).
     """
     if requested <= 0 or not enabled():
         return max(0, requested), {}
@@ -99,17 +103,24 @@ def admit(queue: str, requested: int, *, manual: bool = False,
             capacity = max(0, window_max - recent)
             why["reason"] = f"{recent} cold starts in the last {int(window_s)}s (max {window_max})"
         since = float((waiting.get(queue) or {}).get("since", now))
-        ahead = sorted(k for k, v in waiting.items() if k != queue and float(v["since"]) < since)
+
+        def _rank(v: Dict[str, object], at: float) -> Tuple[int, float]:
+            return (0 if v.get("unstaffed") else 1, at)
+
+        mine = _rank({"unstaffed": unstaffed}, since)
+        ahead = sorted(k for k, v in waiting.items()
+                       if k != queue and _rank(v, float(v["since"])) < mine)
         allowed = min(requested, max(0, capacity - len(ahead)))
         if ahead and allowed < min(requested, capacity):
-            why["reason"] += f"; {len(ahead)} queue(s) waiting longer go first"
+            why["reason"] += (f"; {len(ahead)} queue(s) ahead"
+                              " (no workers yet, or waiting longer) go first")
             why["waiting_ahead"] = ahead[:10]
         if manual:
             allowed = max(allowed, 1)
         allowed = min(allowed, requested)
         starts += [dict(at=now, queue=queue)] * allowed
         if allowed < requested:
-            waiting[queue] = dict(since=since, asked=now)
+            waiting[queue] = dict(since=since, asked=now, unstaffed=bool(unstaffed))
         else:
             waiting.pop(queue, None)
         tmp = path.with_suffix(".tmp")

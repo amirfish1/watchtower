@@ -9155,7 +9155,8 @@ def _reconcile_staffing_locked(dry_run, only_queue, result, reconcile_id, staffi
                 # WT-126: fleet-wide cold-start pacing; the next pass resumes.
                 from . import spawn_pacing
                 admitted, deferred = spawn_pacing.admit(
-                    q_name, to_spawn, manual=manual_run)
+                    q_name, to_spawn, manual=manual_run,
+                    unstaffed=staffed == 0)
                 if deferred:
                     _q._log(
                         "SPAWN_DEFERRED",
