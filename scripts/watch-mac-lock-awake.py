@@ -30,14 +30,15 @@ else:
     out["installed"] = True
     with lock._stay_awake() as proc:
         out["pid"] = proc.pid if proc else None
-        out["held"] = subprocess.run(["pmset", "-g", "assertions"], capture_output=True, text=True).stdout
-    out["after"] = subprocess.run(["pmset", "-g", "assertions"], capture_output=True, text=True).stdout
+        out["held"] = subprocess.run(["pmset", "-g", "assertions"], capture_output=True, text=True, check=True).stdout
+    out["after"] = subprocess.run(["pmset", "-g", "assertions"], capture_output=True, text=True, check=True).stdout
 print(json.dumps(out))
 '''
 
 REMOTE = (
-    "path=$(zsh -lc 'wt deploy --json' | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"path\"])') "
-    "&& cd \"$path\" && python3 -c \"$WT160_PROBE\""
+    # In zsh, assigning to path replaces PATH and hides python3 and pmset.
+    "checkout_dir=$(zsh -lc 'wt deploy --json' | python3 -c 'import json,sys; print(json.load(sys.stdin)[\"path\"])') "
+    "&& cd \"$checkout_dir\" && python3 -c \"$WT160_PROBE\""
 )
 
 
