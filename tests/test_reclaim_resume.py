@@ -127,7 +127,7 @@ def test_dead_builder_with_fresh_transcript_is_reopened_next_tick(wt):
     assert ev["orphan"] is True and ev["displaced_session_id"] == S
 
 
-@pytest.mark.parametrize("resumed_write", [False, True])
+@pytest.mark.parametrize("resumed_write", [False, True, "during_sweep"])
 def test_codex_reject_resume_requires_new_activity_and_expires(wt, monkeypatch, resumed_write):
     """OPS-782: the original exec PID cannot own an app-server continuation."""
     home = wt.tmp / "codex-home"
@@ -151,7 +151,20 @@ def test_codex_reject_resume_requires_new_activity_and_expires(wt, monkeypatch, 
     written = started + 60 if resumed_write else started
     os.utime(rollout, (written, written))
     wt.clock(90)
-    reopened = _sweep(wt)
+    if resumed_write == "during_sweep":
+        wt.q.set_resume_state(ref, S, "running", transport="delegate")
+        read_mtime = wt.workers._codex_rollout_mtime
+
+        def write_during_scan(worker):
+            wt.clock(93)
+            os.utime(rollout, (started + 92, started + 92))
+            return read_mtime(worker)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(wt.workers, "_codex_rollout_mtime", write_during_scan)
+            reopened = _sweep(wt)
+    else:
+        reopened = _sweep(wt)
     if resumed_write:
         assert reopened == []
         assert wt.q.get(ref)["claimed_by"] == "wt-x"

@@ -7046,7 +7046,9 @@ def _builder_held(it: Dict[str, Any], wid: str, live_ids: set,
         # masquerade as a resumed worker; quiet continuations still recover.
         from .liveness import RECENT_SESSION_S
         written = _codex_rollout_mtime({"engine": "codex", "session_id": sid})
-        if written > now - age and 0 <= now - written < RECENT_SESSION_S:
+        # The sweep snapshots now before loading tickets. A busy session
+        # can write during that scan, so check freshness after the stat.
+        if written > now - age and 0 <= time.time() - written < RECENT_SESSION_S:
             return True
     if state in ("pending", "running") and transport in ("delegate", ""):
         if age < _resume_start_s():
