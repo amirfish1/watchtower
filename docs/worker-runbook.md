@@ -247,6 +247,34 @@ again. If acceptance is fully proven before release, use `--close-on-release
 the event closes it with that stored summary and commit. Required gates force
 a worker check and ordinary `wt close`; automatic close never bypasses gates.
 
+**Saved live check (`--check-cmd`, Q1962).** When the live check can be a
+command, save it with the wait so no worker has to be woken for it:
+
+```bash
+wt await-release REF --worker ID --repo /path/to/repo --commit SHA \
+  --release-branch origin/next --target TARGET --reason "merged; waiting for production" \
+  --live-check --check-cmd "node scripts/check-live-thing.mjs --ticket REF" \
+  --check-timeout 600 \
+  --summary "WHAT CHANGED" --verified "HOW IT WAS CHECKED"
+```
+
+The command must be self-contained and read-only: it runs later with
+`bash -c`, cwd = the wait's `--repo`, no terminal and no worker context, and it
+must exit 0 only when the live behaviour is correct (non-zero otherwise). Do
+not send, charge or write production data from it, and do not print secrets.
+When the release is observed the ticket stays `awaiting_release` with
+`release_sweep: pending` (no worker claims it). `wt release-sweep` (systemd
+user timer `wt-release-sweep.timer`, every 5 min on Hermes) runs pending checks
+one at a time with the timeout (default 1200 s). Exit 0 closes the ticket with
+the wait's commit and `--summary` plus "Live check passed after release
+BUILD" and the output tail. A non-zero exit, timeout or launch error reopens
+the ticket for a worker exactly like the default live check, with a comment
+holding the command, result and output tail: start from that comment. If no
+sweep runs within 2 h of the release, the daemon reopens the ticket for a
+worker the old way. `--check-cmd` cannot be combined with `--close-on-release`;
+tickets without one, or with required gates, still get a worker.
+`wt release-sweep --dry-run` lists what would run.
+
 Observer failures, unknown SHAs, unrelated builds and commits no longer on the
 release branch leave the ticket parked. `wt ls --status awaiting_release` lists
 them separately; default active lists omit them. `wt owner-view` counts them

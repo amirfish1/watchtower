@@ -2986,6 +2986,8 @@ class GitHubIssuesBackend:
             item["release_wait"] = dict(meta["release_wait"])
         if isinstance(meta.get("release_event"), dict):
             item["release_event"] = dict(meta["release_event"])
+        if isinstance(meta.get("release_sweep"), dict) and meta.get("release_wait"):
+            item["release_sweep"] = dict(meta["release_sweep"])
         if isinstance(meta.get("wait"), dict):
             item["wait"] = dict(meta["wait"])
         if meta.get("duplicate_of"):
@@ -4476,6 +4478,7 @@ class GitHubIssuesBackend:
         body, meta = _split_body(item.get("_github_body") or item.get("text", ""))
 
         meta.pop("release_wait", None)
+        meta.pop("release_sweep", None)
         if meta.get("deferred_until") == "9999-12-31T00:00:00Z":
             meta.pop("deferred_until", None)
             meta.pop("defer_reason", None)
@@ -4708,6 +4711,31 @@ class GitHubIssuesBackend:
             self._post_keyed_comment(item, comment_key, note)
         self._edit_body(item, body, meta, "--remove-label", self.in_progress_label)
         return self.get(ident)
+
+    @_serialized_body_write
+    def mark_release_sweep(self, ident, wait, *, event, sweep):
+        """GitHub twin of ``queue.mark_release_sweep``: same CAS, body only.
+
+        The issue stays open with its ``release_wait`` (so it stays
+        ``awaiting_release``, never claimable) and gains the event and sweep.
+        """
+        item = self.get(ident)
+        if item is None:
+            return None
+        if (item.get("status") != "awaiting_release" or item.get("release_wait") != wait
+                or item.get("release_sweep")):
+            return None
+        body, meta = _split_body(item.get("_github_body") or item.get("text", ""))
+        meta["release_event"] = dict(event)
+        meta["release_sweep"] = dict(sweep)
+        self._usage_history(meta, str(item["number"]), "release_sweep",
+                            worker="watchtower-release-observer")
+        self._edit_body(item, body, meta)
+        fresh = self.get(ident) or {}
+        if (fresh.get("release_wait") != wait or fresh.get("release_sweep") != dict(sweep)
+                or fresh.get("release_event") != dict(event)):
+            return None
+        return fresh
 
     def defer(self, *args, **kwargs):
         from .release_wait import DEFER_GUIDANCE

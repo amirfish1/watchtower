@@ -20,6 +20,9 @@ from datetime import datetime, timezone
 from . import config, queue as q, release_wait
 
 STATUS = "awaiting_release"
+DEFAULT_CHECK_TIMEOUT = 1200
+SWEEP_FALLBACK_S = 2 * 3600   # a pending sweep older than this goes to a worker
+OUTPUT_TAIL = 3000
 RUNTIME_BUILD = ""  # set once by the daemon from its boot revision, never disk HEAD
 CCC_PORT_FILE = Path.home() / ".claude" / "command-center" / "port.txt"
 _SHA = re.compile(r"^[0-9a-fA-F]{7,40}$")
@@ -96,7 +99,19 @@ def validate_wait(item, wait):
 
 
 def park(ref, worker, *, repo, commit, branch, target, reason, summary="", verified="",
-         live_check=True, progress="", expected_defer=None):
+         live_check=True, progress="", expected_defer=None, check_cmd=None,
+         check_timeout=DEFAULT_CHECK_TIMEOUT):
+    if check_cmd is not None:
+        if not live_check:
+            raise ValueError("--check-cmd is a live check; it cannot be used with --close-on-release")
+        if not str(check_cmd).strip():
+            raise ValueError("--check-cmd is empty; pass the command that checks the live behaviour")
+        try:
+            check_timeout = int(check_timeout)
+        except (TypeError, ValueError):
+            raise ValueError("--check-timeout must be a whole number of seconds") from None
+        if check_timeout <= 0:
+            raise ValueError("--check-timeout must be a positive number of seconds")
     item = q.get(ref)
     if not item:
         raise ValueError(f"no item {ref}")
@@ -124,6 +139,8 @@ def park(ref, worker, *, repo, commit, branch, target, reason, summary="", verif
     wait = dict(commit=full, branch=branch, repo=repo, target=target,
                 reason=reason, entered_at=q._now_iso(), live_check=live_check,
                 summary=summary, verified=verified, worker=worker, branch_proof=proof["tag"])
+    if check_cmd is not None:
+        wait.update(check_cmd=str(check_cmd).strip(), check_timeout=check_timeout)
     if expected_defer is not None:
         wait["previous_defer"] = dict(reason=expected_defer, until=_legacy_defer(item).get("deferred_until", ""))
     return q.await_release(ref, worker, wait, progress=progress, expected_defer=expected_defer)
@@ -143,6 +160,8 @@ def observe(target, build, *, evidence, items=None):
     for item in items if items is not None else q.list_items(status=STATUS):
         if item.get("status") != STATUS or config.ticket_is_archived(item):
             continue
+        if item.get("release_sweep"):
+            continue  # already observed; the sweep (or its fallback) owns it now
         wait = item.get("release_wait") or {}
         if _canonical_target(wait.get("target")) != target:
             continue
@@ -169,6 +188,16 @@ def observe(target, build, *, evidence, items=None):
         event = dict(target=target, build=build, evidence=evidence, observed_at=q._now_iso(),
                      wait=wait)
         live = wait.get("live_check", True) or bool(q.effective_gates(item))
+        if live and wait.get("check_cmd") and not q.effective_gates(item):
+            # Saved check: stay awaiting_release (never claimable) until the
+            # single release sweep runs it; see sweep() and the 2 h fallback.
+            sweep_state = dict(state="pending", since=q._now_iso())
+            updated = q.mark_release_sweep(item["ref"], wait, event=event, sweep=sweep_state)
+            if updated:
+                q._log("RELEASE_OBSERVED", f"{item['ref']} {target} {build} -> sweep pending",
+                       queue=item.get("project", ""))
+                results.append(dict(ref=item["ref"], status=STATUS, sweep="pending"))
+            continue
         resolution = None if live else dict(summary=wait["summary"], commit=wait["commit"],
                                             caveats=[], follow_ups=[], unresolved=[])
         updated = q.update_status(item["ref"], "open" if live else "closed",
@@ -286,9 +315,9 @@ def reconcile(*, force=False):
         return []
     _LAST_SCAN = time.monotonic()
     items = q.list_items(status=STATUS)
+    out = reopen_stale_sweeps(items)
     targets = sorted({_canonical_target((i.get("release_wait") or {}).get("target", "")) for i in items
-                      if not config.ticket_is_archived(i)})
-    out = []
+                      if not config.ticket_is_archived(i) and not i.get("release_sweep")})
     for target in targets:
         try:
             build, evidence = probe(target)
@@ -371,3 +400,218 @@ def migrate(*, project=None, apply=False, repo_override="", target_override=""):
         except ValueError as exc:
             report["skipped"].append(dict(row, reason=str(exc)))
     return report
+
+
+# ---------------------------------------------------------------------------
+# Release sweep: one sequential runner for saved live checks (Q1962).
+# ---------------------------------------------------------------------------
+
+SWEEP_SESSION = "watchtower-release-sweep"
+
+
+def sweep_lock_path():
+    return q._resolve_store_path().with_name("release-sweep.lock")
+
+
+class _SweepLock:
+    """Single-runner, non-blocking flock. ``held`` is False when another
+    sweep already has it; the caller then skips its whole run."""
+
+    def __init__(self):
+        self._fh = None
+        self.held = False
+
+    def __enter__(self):
+        import fcntl
+        path = sweep_lock_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._fh = open(path, "a+")
+        try:
+            fcntl.flock(self._fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.held = True
+        except OSError:
+            self._fh.close()
+            self._fh = None
+        return self
+
+    def __exit__(self, *exc):
+        if self._fh is not None:
+            self._fh.close()  # closing drops the flock
+            self._fh = None
+        self.held = False
+        return False
+
+
+def sweep_running():
+    with _SweepLock() as lock:
+        return not lock.held
+
+
+def _pending(item):
+    return (item.get("status") == STATUS and not config.ticket_is_archived(item)
+            and (item.get("release_sweep") or {}).get("state") == "pending"
+            and bool((item.get("release_wait") or {}).get("check_cmd")))
+
+
+def _age_s(stamp, now=None):
+    try:
+        then = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return float("inf")  # unreadable: treat as stale so nothing is stranded
+    return ((now or datetime.now(timezone.utc)) - then).total_seconds()
+
+
+def reopen_for_worker(item, why):
+    """Today's live-check reopen: open + run_requested, CAS on the wait."""
+    wait = item.get("release_wait") or {}
+    event = item.get("release_event") or {}
+    return q.update_status(item["ref"], "open", session_id=SWEEP_SESSION, require_status=STATUS,
+                           release_expect=wait,
+                           extras={"release_event": event, "run_requested": True},
+                           reason=why)
+
+
+def reopen_stale_sweeps(items=None, *, now=None):
+    """Fallback: a sweep pending past SWEEP_FALLBACK_S while no sweep runs
+    goes to a worker the old way, so nothing waits forever on a dead timer."""
+    stale = [i for i in (items if items is not None else q.list_items(status=STATUS))
+             if _pending(i) and _age_s(i["release_sweep"].get("since"), now) >= SWEEP_FALLBACK_S]
+    if not stale or sweep_running():
+        return []
+    out = []
+    for item in stale:
+        why = (f"Release sweep did not run its saved live check within "
+               f"{SWEEP_FALLBACK_S // 3600} h of release; a worker runs it instead: "
+               f"`{item['release_wait']['check_cmd']}`")
+        try:
+            updated = reopen_for_worker(item, why)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+        if updated:
+            q._log("RELEASE_SWEEP", f"{item['ref']} fallback -> open (sweep stale)",
+                   queue=item.get("project", ""))
+            out.append(dict(ref=item["ref"], status=updated["status"], sweep="fallback"))
+    return out
+
+
+def run_check(command, *, cwd, timeout, env_extra=None):
+    """Run one saved check with ``bash -c``. Returns (exit_code, tail, note).
+
+    exit_code is None on a timeout or launch error. Only the output tail is
+    kept; the environment is never echoed.
+    """
+    import signal
+    env = dict(os.environ, **(env_extra or {}))
+    try:
+        proc = subprocess.Popen(["bash", "-c", command], cwd=cwd, env=env,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+    except OSError as exc:
+        return None, "", f"could not start: {type(exc).__name__}: {exc}"
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+        note = ""
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        out, _ = proc.communicate()
+        return None, _tail(out), f"timed out after {timeout}s"
+    return proc.returncode, _tail(out), note
+
+
+def _tail(raw, limit=OUTPUT_TAIL):
+    text = (raw or b"").decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw or "")
+    return text[-limit:]
+
+
+def _fence(text):
+    return "```\n" + text.replace("```", "``\u200b`").rstrip() + "\n```"
+
+
+def sweep(*, dry_run=False, queue=None, log=print):
+    """Run every pending saved live check, one at a time.
+
+    Pass -> close with the wait's commit and summary plus the check evidence.
+    Fail, timeout or launch error -> today's live-check reopen with a comment
+    the next worker starts from. One check's failure never stops the others.
+    """
+    report = dict(skipped=False, dry_run=dry_run, results=[])
+    with _SweepLock() as lock:
+        if not lock.held:
+            report["skipped"] = True
+            log("release-sweep: another sweep holds the lock; skipping")
+            return report
+        items = [i for i in q.list_items(status=STATUS, project=queue) if _pending(i)]
+        items.sort(key=lambda i: str((i.get("release_sweep") or {}).get("since") or ""))
+        for item in items:
+            ref = item["ref"]
+            wait = item["release_wait"]
+            command = wait["check_cmd"]
+            if dry_run:
+                report["results"].append(dict(ref=ref, outcome="would_run", cmd=command))
+                log(f"{ref}: would run `{command}` in {wait.get('repo')}")
+                continue
+            try:
+                row = _sweep_one(item)
+            except Exception as exc:  # noqa: BLE001 - one bad ticket must not stop the rest
+                row = dict(ref=ref, outcome="error", error=f"{type(exc).__name__}: {exc}"[:500])
+            report["results"].append(row)
+            log(f"{ref}: {row['outcome']}" + (f" ({row.get('detail')})" if row.get("detail") else ""))
+    return report
+
+
+def _sweep_one(item):
+    ref = item["ref"]
+    # Re-read: the ticket may have moved (fallback, manual reopen) since the list.
+    fresh = q.get(ref) or {}
+    if not _pending(fresh) or fresh.get("release_wait") != item.get("release_wait"):
+        return dict(ref=ref, outcome="changed")
+    wait = fresh["release_wait"]
+    event = fresh.get("release_event") or {}
+    build = str(event.get("build") or "?")
+    command = wait["check_cmd"]
+    timeout = int(wait.get("check_timeout") or DEFAULT_CHECK_TIMEOUT)
+    repo = os.path.expanduser(str(wait.get("repo") or ""))
+    started = time.time()
+    if not repo or not os.path.isdir(repo):
+        code, tail, note = None, "", f"could not start: repository {repo or '(none)'} is missing"
+    else:
+        code, tail, note = run_check(command, cwd=repo, timeout=timeout, env_extra={
+            "WT_TICKET_REF": ref, "WT_RELEASE_BUILD": build,
+            "WT_RELEASE_COMMIT": str(wait.get("commit") or ""),
+            "WT_RELEASE_TARGET": str(wait.get("target") or "")})
+    seconds = round(time.time() - started, 1)
+    if code == 0:
+        head = (f"{wait.get('summary') or ''}".rstrip()
+                + f"\n\nLive check passed after release {build}: `{command}`")
+        room = 4000 - len(head) - 40
+        body = head + (("\n\nOutput tail:\n" + _fence(tail[-room:])) if tail.strip() and room > 200 else "")
+        resolution = dict(summary=body, commit=wait["commit"], caveats=[], follow_ups=[], unresolved=[])
+        updated = q.update_status(ref, "closed", session_id=SWEEP_SESSION, require_status=STATUS,
+                                  release_expect=wait, resolution=resolution,
+                                  extras={"release_event": event},
+                                  reason=f"Live check passed after release {build}")
+        if not updated:
+            return dict(ref=ref, outcome="changed", detail="ticket moved before close")
+        q._log("RELEASE_SWEEP", f"{ref} check passed ({seconds}s) -> closed", queue=item.get("project", ""))
+        return dict(ref=ref, outcome="passed", seconds=seconds)
+    status = note or f"exit {code}"
+    why = (f"Release sweep: the saved live check failed after release {build} ({status}). "
+           f"Start from this check: `{command}`")
+    updated = reopen_for_worker(fresh, why)
+    if not updated:
+        return dict(ref=ref, outcome="changed", detail="ticket moved before reopen")
+    comment = (f"Release sweep ran the saved live check after release {build} and it did not pass.\n\n"
+               f"Command (cwd `{repo}`, timeout {timeout}s): `{command}`\n"
+               f"Result: {status} after {seconds}s\n\n"
+               + ("Output tail:\n" + _fence(tail) if tail.strip() else "No output.")
+               + "\n\nThe ticket is open for a worker: find out why the live check fails, "
+                 "fix it or the check, then close.")
+    try:
+        q.comment(ref, comment, by="system", session_id=SWEEP_SESSION)
+    except Exception:  # noqa: BLE001 - the reopen reason already carries the command
+        pass
+    q._log("RELEASE_SWEEP", f"{ref} check failed ({status}) -> open", queue=item.get("project", ""))
+    return dict(ref=ref, outcome="failed", detail=status, seconds=seconds)

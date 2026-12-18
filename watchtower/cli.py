@@ -3698,11 +3698,18 @@ def cmd_await_release(args: argparse.Namespace) -> int:
         item = q.get(args.ref)
         if not item:
             raise ValueError(f"no item {args.ref}")
+        if args.check_cmd is not None and args.close_on_release:
+            raise ValueError("--check-cmd is a live check; it cannot be used with --close-on-release")
+        if args.check_cmd is None and args.check_timeout is not None:
+            raise ValueError("--check-timeout only applies with --check-cmd")
+        if args.check_timeout is None:
+            args.check_timeout = releases.DEFAULT_CHECK_TIMEOUT
         repo = args.repo or item.get("repo_path") or config.repo_path(item.get("project", "")) or os.getcwd()
         result = releases.park(args.ref, args.worker or _default_worker_id(), repo=repo,
                                commit=args.commit, branch=args.release_branch, target=args.target,
                                reason=args.reason, summary=args.summary, verified=args.verified,
-                               live_check=not args.close_on_release, progress=args.progress)
+                               live_check=not args.close_on_release, progress=args.progress,
+                               check_cmd=args.check_cmd, check_timeout=args.check_timeout)
     except (ValueError, GitHubBackendError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
@@ -3719,6 +3726,17 @@ def cmd_release_observe(args: argparse.Namespace) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 1
     print(json.dumps(result, indent=2))
+    return 0
+
+
+def cmd_release_sweep(args: argparse.Namespace) -> int:
+    from . import releases
+    report = releases.sweep(dry_run=args.dry_run, queue=args.queue,
+                            log=(lambda _line: None) if args.json else print)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    elif not report["skipped"] and not report["results"]:
+        print("release-sweep: no pending live checks")
     return 0
 
 
@@ -8638,8 +8656,24 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--verified", default="",
                    help="required: how the reported problem was confirmed and how the fix was "
                         "checked, or plainly 'not reproduced, not browser-checked'")
+    s.add_argument("--check-cmd", default=None, metavar="SHELL_COMMAND",
+                   help="with --live-check: a self-contained, read-only shell command that exits 0 "
+                        "only when the live behaviour is correct. After the release, `wt release-sweep` "
+                        "runs it (bash -c, cwd = --repo) instead of reopening the ticket for a worker: "
+                        "exit 0 closes the ticket with this commit and --summary; a failure or timeout "
+                        "reopens it for a worker with the command and output. Without it, a worker "
+                        "does the live check as before. Not allowed with --close-on-release")
+    s.add_argument("--check-timeout", type=int, default=None, metavar="SECONDS",
+                   help="timeout for --check-cmd (default 1200); a timeout counts as a failure")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_await_release)
+
+    s = sub.add_parser("release-sweep",
+                       help="run saved --check-cmd live checks for released tickets, one at a time")
+    s.add_argument("--dry-run", action="store_true", help="list what would run; run nothing")
+    s.add_argument("-q", "--queue", default=None, help="only this queue")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_release_sweep)
 
     s = sub.add_parser("release-observe", help="report a successful deployment or running-service build")
     s.add_argument("--target", required=True)

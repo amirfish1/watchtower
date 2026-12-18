@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the WatchTower release sweep every 5 minutes (Q1962)
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

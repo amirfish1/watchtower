@@ -4292,6 +4292,7 @@ def update_status(
                 _group_child_change_unlocked(data["items"], it, status, group_force)
                 if status in ("open", "closed"):
                     it.pop("release_wait", None)
+                    it.pop("release_sweep", None)
                 gfields: Dict[str, Any] = {}
                 it["status"] = status
                 now = _now_iso()
@@ -10522,6 +10523,36 @@ def await_release(ident: Any, session_id: str, wait: Dict[str, Any],
                 except Exception:  # best effort; the daemon tick also recovers
                     pass
     return item
+
+
+def mark_release_sweep(ident: Any, wait: Dict[str, Any], *, event: Dict[str, Any],
+                       sweep: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Record a release event on a waiting ticket without opening it.
+
+    The ticket stays ``awaiting_release`` (never claimable) with a pending
+    ``release_sweep``; ``wt release-sweep`` runs its saved check later. A CAS
+    on the exact wait generation, and on no sweep already recorded, makes a
+    repeated release report a no-op.
+    """
+    backend = _github_backend_for_project(_project_from_ident(ident))
+    if backend is not None:
+        return backend.mark_release_sweep(ident, wait, event=event, sweep=sweep)
+    with _FileLock(_lock_path()):
+        data = _load_unlocked()
+        for it in data["items"]:
+            if not _matches(it, ident):
+                continue
+            if (it.get("status") != "awaiting_release" or it.get("release_wait") != wait
+                    or it.get("release_sweep")):
+                return None
+            now = _now_iso()
+            it.update(release_event=dict(event), release_sweep=dict(sweep), updated_at=now)
+            _append_history(it, "release_sweep", by=_by("system", "watchtower-release-observer"),
+                            at=now, state=sweep.get("state", ""),
+                            build=str(event.get("build") or ""))
+            _save_unlocked(data)
+            return it
+    return None
 
 
 def _require_rationale_block(it: Dict[str, Any], ident: Any) -> None:

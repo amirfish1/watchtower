@@ -1,0 +1,26 @@
+[Unit]
+Description=WatchTower release sweep: run saved --check-cmd live checks after a release (Q1962)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# One sequential runner (wt release-sweep also takes a non-blocking file lock,
+# so a manual run never overlaps the timer). Each check has its own timeout
+# (default 1200 s); a check that fails or times out reopens its ticket for a
+# worker. If the sweep stops running, the daemon reopens anything pending for
+# more than 2 h the old way, so nothing is stranded.
+Type=oneshot
+Environment=PATH=/home/hermes/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/hermes/.local/bin/wt release-sweep
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+CPUWeight=30
+MemoryHigh=5G
+MemoryMax=6G
+# Many checks can queue after one release; a stop kills the whole cgroup and
+# the unfinished tickets stay pending for the next run.
+TimeoutStartSec=6h
+
+[Install]
+WantedBy=default.target
