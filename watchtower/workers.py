@@ -1764,6 +1764,34 @@ def _nudge_one(w: Dict[str, Any], text: str, attempt: int = 1) -> str:
     return "sent" if res.get("ok") else "failed"
 
 
+def nudge_silent_claim(item: Dict[str, Any], silent: Dict[str, Any],
+                       text: str) -> Dict[str, Any]:
+    """WT-153: steer a live claim owner whose session went silent. Verified
+    delivery (nonce + ledger row, purpose ``nudge``, meta kind
+    ``silent_claim``); a lost nudge is resent once by the nudge handler.
+    The ledger row is the record ``liveness._silent_claim`` reads back."""
+    from . import liveness
+    ref = str(item.get("ref") or "")
+    sid = str(silent.get("session_id") or "")
+    w = {"worker_id": str(silent.get("worker_id") or ""), "session_id": sid,
+         "fifo": str(silent.get("fifo") or ""),
+         "engine": str(silent.get("engine") or "claude")}
+    try:
+        return liveness.deliver(
+            sid, text, purpose="nudge",
+            dedupe_key=f"silent-claim:{ref}:{silent.get('claimed_at')}",
+            ref=ref, queue=str(item.get("project") or ""), worker_id=w["worker_id"],
+            session_id=sid, engine=w["engine"],
+            transports=("uds", "fifo", "message"), fifo=w["fifo"],
+            fifo_ready=(lambda: not worker_turn_open(w)) if w["fifo"] else None,
+            fifo_busy="defer", from_name="watchtower-reconciler",
+            message={"verb": "steer", "expire": 1800},
+            meta={"kind": "silent_claim", "claimed_at": silent.get("claimed_at"),
+                  "silent_s": int(float(silent.get("silent_s") or 0))})
+    except Exception as exc:  # noqa: BLE001 - a nudge must never break the sweep
+        return {"ok": False, "state": "failed", "error": f"{type(exc).__name__}: {exc}"}
+
+
 def _set_undeliverable(worker_id: str, since: Optional[float]) -> bool:
     """Mark (or clear, ``since=None``) a worker whose nudges never land."""
     if not worker_id:

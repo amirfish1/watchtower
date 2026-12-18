@@ -1348,6 +1348,199 @@ def _answer_floor(item: Dict[str, Any], row: Row, ctx: "ResolverContext",
     return v.verdict, v.evidence or f"delivering {int(age)}s", "", ""
 
 
+# ------------------------------------------------ silent live claims (WT-153)
+# claim_owner "alive" proves the process exists, not that it works: a worker
+# whose turn ended (or wedged) keeps its registry row and its claim forever.
+# A claim whose session transcript / worker log has been quiet for
+# silent_claim_s is nudged once per silence (purpose "nudge", ledger meta kind
+# silent_claim). If the nudge gets no session write within silent_response_s,
+# the WatchTower worker is released (stop sentinel): the released-worker
+# reaper ends it at RELEASED_TTL_S, the dead-owner reopen hands the ticket
+# back, and staffing spawns a fresh worker that inherits the worktree.
+
+SILENT_CLAIM_S = 3600.0
+SILENT_RESPONSE_S = 1800.0
+# The nudge itself lands in the transcript; only later writes are a reply.
+SILENT_REPLY_GRACE_S = 120.0
+_SILENT_ACTIONS = ("nudge_claim", "release_silent_worker")
+
+
+def _env_s(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def silent_claim_s() -> float:
+    return _env_s("WATCHTOWER_SILENT_CLAIM_S", SILENT_CLAIM_S)
+
+
+def silent_response_s() -> float:
+    return _env_s("WATCHTOWER_SILENT_RESPONSE_S", SILENT_RESPONSE_S)
+
+
+def _claim_session(item: Dict[str, Any]) -> str:
+    cp = claim_proc_of(item) or {}
+    return str(cp.get("session_id") or item.get("claimed_session_id") or "")
+
+
+def _claim_worker_row(item: Dict[str, Any], sid: str,
+                      ctx: "ResolverContext") -> Optional[Dict[str, Any]]:
+    """The live WatchTower worker record running this claim's session."""
+    wid = str(item.get("claimed_by") or "")
+    rows = [w for w in ctx.rows() if w.get("alive") and sid
+            and str(w.get("session_id") or "") == sid]
+    return next((w for w in rows if str(w.get("worker_id") or "") == wid),
+                rows[0] if rows else None)
+
+
+def _session_writes(item: Dict[str, Any], sid: str,
+                    row: Optional[Dict[str, Any]], now: float) -> float:
+    """Newest session write: transcript/rollout/wire and the worker log.
+    0 when no clock is readable (then silence is never inferred)."""
+    cp = claim_proc_of(item) or {}
+    engines = [cp["engine"]] if cp.get("engine") else list(_TRANSCRIPT_ENGINES)
+    if row and row.get("engine") and row["engine"] not in engines:
+        engines.append(str(row["engine"]))
+    ts = [0.0]
+    for engine in engines:
+        try:
+            ts.append(_transcript_mtime(str(engine), sid))
+        except Exception:  # noqa: BLE001
+            pass
+    if row:
+        log = str(row.get("log") or "")
+        if log:
+            try:
+                ts.append(os.path.getmtime(log))
+            except OSError:
+                pass
+    return max(ts)
+
+
+def _claim_progress(item: Dict[str, Any]) -> float:
+    """Store-side progress by a person or worker: the claim, an answer, a
+    resume, or any non-system history event. System writes (heartbeats,
+    backstop marks, syncs) are not the worker's progress."""
+    ts = [q._iso_ts(item.get("claimed_at")), q._iso_ts(item.get("answered_at")),
+          q._iso_ts((claim_proc_of(item) or {}).get("resumed_at"))]
+    for h in (item.get("history") or [])[-20:]:
+        if isinstance(h, dict) and (h.get("by") or {}).get("kind") not in (None, "system"):
+            ts.append(q._iso_ts(h.get("at")))
+    return max(ts)
+
+
+def _silent_nudges(ref: str, claimed_at: str) -> List[Dict[str, Any]]:
+    return [r for r in deliveries(purpose="nudge")
+            if (r.get("meta") or {}).get("kind") == "silent_claim"
+            and r.get("ref") == ref
+            and (r.get("meta") or {}).get("claimed_at") == claimed_at]
+
+
+def _silent_claim(item: Dict[str, Any], ctx: "ResolverContext",
+                  now: float) -> Dict[str, Any]:
+    """WT-153 decision for a claim whose owner reads alive: ``action`` ''
+    (working, or no readable clock), ``nudge_claim`` or
+    ``release_silent_worker``; ``evidence`` for ``wt liveness``."""
+    from . import workers
+    out: Dict[str, Any] = {"action": "", "reason": "", "evidence": "", "silent_s": 0}
+    pa_state = (item.get("pending_answer") or {}).get("state", "none")
+    if (item.get("status") != "in_progress" or item.get("needs_input")
+            or item.get("parked") or pa_state not in q.ANSWER_SETTLED
+            or (item.get("claimed_machine") or q.machine_tag()) != q.machine_tag()):
+        return out
+    sid = _claim_session(item)
+    if not sid:
+        return out
+    row = _claim_worker_row(item, sid, ctx)
+    writes = _session_writes(item, sid, row, now)
+    if writes <= 0:
+        return out
+    last = max(writes, _claim_progress(item))
+    silent = max(0.0, now - last)
+    claimed_at = str(item.get("claimed_at") or "")
+    ref = str(item.get("ref") or "")
+    nudges = _silent_nudges(ref, claimed_at)
+    nudge = max(nudges, key=lambda r: float(r.get("sent_at") or 0)) if nudges else None
+    nudged_at = float(nudge.get("sent_at") or 0) if nudge else 0.0
+    answered = bool(nudge) and last > nudged_at + SILENT_REPLY_GRACE_S
+    out.update(silent_s=silent, session_id=sid, claimed_at=claimed_at,
+               worker_id=str((row or {}).get("worker_id") or item.get("claimed_by") or ""),
+               engine=str((row or {}).get("engine") or (claim_proc_of(item) or {}).get("engine")
+                          or "claude"),
+               fifo=str((row or {}).get("fifo") or ""), has_worker=bool(row))
+    mins = int(silent // 60)
+    if row is not None and workers._worker_released(row):
+        if nudge and not answered:
+            out["evidence"] = (f"silent {mins}m; silent-claim nudge unanswered; worker "
+                               "released, the reaper ends it and the claim reopens")
+        return out
+    if silent < silent_claim_s():
+        if nudge and answered:
+            out["evidence"] = "answered the silent-claim nudge"
+        return out
+    if row is None or row.get("kind") == "adhoc" or row.get("stage"):
+        # An ambient/interactive claim (wt-cli-*, CCC-hosted) may be a person's
+        # conversation: report the silence, never steer it automatically.
+        out["evidence"] = (f"silent {mins}m (no session write); not a WatchTower "
+                           "queue worker, so not nudged")
+        return out
+    if nudge is None or answered:
+        out.update(action="nudge_claim", evidence=f"silent {mins}m (no session write)",
+                   reason=f"live claim owner silent {mins}m")
+        return out
+    since = now - nudged_at
+    out["evidence"] = (f"silent {mins}m; silent-claim nudge {int(since // 60)}m ago "
+                       f"({nudge.get('state') or '?'}) unanswered")
+    if since < silent_response_s():
+        return out
+    out.update(action="release_silent_worker",
+               reason=f"silent-claim nudge unanswered for {int(since // 60)}m")
+    return out
+
+
+def _silent_nudge_text(item: Dict[str, Any], silent: Dict[str, Any]) -> str:
+    from .refs import display_ref
+    ref = display_ref(item)
+    mins = int(float(silent.get("silent_s") or 0) // 60)
+    return (f"WatchTower: you hold {ref} (claimed {silent.get('claimed_at')}) but your session "
+            f"has written nothing for {mins} minutes. If your last turn stopped or errored, "
+            f"continue {ref} now: run the Resume Check in the worker runbook before you edit, "
+            "commit or close anything, then carry on from the last verified checkpoint. If it "
+            "needs a person, `wt block` it; if it is finished, `wt close` it. If you no longer "
+            f"hold {ref}, ignore this. This message grants no new authorization. If nothing "
+            "happens, this worker is released and the ticket goes to a fresh worker.")
+
+
+def _nudge_silent_claim(item: Dict[str, Any], silent: Dict[str, Any]) -> str:
+    """Send the WT-153 stuck-claim nudge (verified ledger) and log it."""
+    from . import workers
+    ref = str(item.get("ref") or "")
+    sid = str(silent.get("session_id") or "")
+    wid = str(silent.get("worker_id") or "")
+    res = workers.nudge_silent_claim(item, silent, _silent_nudge_text(item, silent))
+    state = str(res.get("state") or "")
+    q._log("SILENT_CLAIM_NUDGE", f"{ref} {wid or sid[:8]} silent "
+           f"{int(float(silent.get('silent_s') or 0) // 60)}m state={state} "
+           f"transport={res.get('transport') or '-'}", queue=str(item.get("project") or ""))
+    if state == "deferred":
+        return "deferred (turn open)"
+    return "done" if res.get("ok") or state == "queued" else f"nudge {state}: {res.get('error')}"
+
+
+def _release_silent_worker(item: Dict[str, Any], silent: Dict[str, Any]) -> str:
+    from . import workers
+    wid = str(silent.get("worker_id") or "")
+    if not wid or not silent.get("has_worker"):
+        return "no worker record"
+    workers.request_stop(wid)
+    q._log("SILENT_CLAIM_RELEASE", f"{item.get('ref')} {wid} released: silent-claim nudge "
+           "unanswered; the reaper ends it and the dead-owner backstop reopens the claim",
+           queue=str(item.get("project") or ""))
+    return "done"
+
+
 def assess(item: Dict[str, Any], by_ref: Optional[Dict[str, Dict[str, Any]]] = None,
            ctx: Optional[ResolverContext] = None, now: Optional[float] = None,
            stall: Optional[float] = None) -> Dict[str, Any]:
@@ -1471,7 +1664,15 @@ def assess(item: Dict[str, Any], by_ref: Optional[Dict[str, Dict[str, Any]]] = N
         if _sent_back_window(item, now):
             evidence = "sent back; inside its release window (WT-34)"
         elif v.verdict == "alive":
-            pass
+            # WT-153: a live owner is not proof of progress. A session that
+            # has written nothing for silent_claim_s is nudged, then released.
+            silent = _silent_claim(item, ctx, now)
+            if silent["evidence"]:
+                evidence = f"{evidence}; {silent['evidence']}"
+                out["idle_s"] = int(silent["silent_s"])
+            if silent["action"]:
+                action, reason, min_idle = silent["action"], silent["reason"], None
+                out["silent"] = silent
         elif (github and item.get("claimed_machine") == q.machine_tag()
               and callable(getattr(q._github_backend_for_project(out["queue"]), "recover_expired_claim", None))):
             # Cross-host body exclusion now fences the fresh re-read and
@@ -1521,7 +1722,7 @@ def assess(item: Dict[str, Any], by_ref: Optional[Dict[str, Dict[str, Any]]] = N
         out["idle_s"] = int(max(0.0, idle))
         if idle < min_idle:
             action, reason = "", ""
-    elif action:
+    elif action and action not in _SILENT_ACTIONS:
         out["idle_s"] = int(max(0.0, now - _store_activity(item)))
     if action in _LOOP_GUARDED:
         bs = item.get("backstop") if isinstance(item.get("backstop"), dict) else {}
@@ -1628,6 +1829,10 @@ def _apply(item: Dict[str, Any], a: Dict[str, Any], by_ref: Dict[str, Dict[str, 
     """Carry out one decided action; returns ``done`` or why it did not."""
     ref, action, reason = a["ref"], a["action"], a["reason"]
     evidence = f"{a['verdict']}: {a['evidence']}"
+    if action in _SILENT_ACTIONS:
+        silent = a.get("silent") or {}
+        return (_nudge_silent_claim(item, silent) if action == "nudge_claim"
+                else _release_silent_worker(item, silent))
     if action == "park_person_claim":
         backend = q._github_backend_for_project(a["queue"])
         expect = {key: item.get(key) for key in (*_CLAIM_KEYS, "claimed_at", "blocked_at", "block_question", "wait")}
@@ -1831,7 +2036,7 @@ VERIFIED_SENDERS = frozenset({
     "workers._recover_claimed_claude_workers",
     "workers._deliver_release_instruction", "cli._plan_send", "queue._notify_review", "cli.cmd_plan", "cli._resume_rejected",
     "cli._deliver_reopened_client_reply",
-    "cli._deliver_answer", "cli.cmd_gate_ack",
+    "cli._deliver_answer", "cli.cmd_gate_ack", "workers.nudge_silent_claim",
 })
 ADVISORY_SENDERS = frozenset({
     "answers._wake", "queue._notify_ticket_event", "cli.cmd_comment", "cli.cmd_send",

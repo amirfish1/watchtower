@@ -1429,3 +1429,100 @@ def test_requeue_preserves_github_claim_held_by_live_unledgered_resume(lv, monke
 ])
 def test_argv_names_session(lv, command, expected):
     assert lv.liveness.argv_names_session(command, SID) is expected
+
+
+# ------------------------------------------- silent live claims (WT-153)
+def _silent_claim(lv, monkeypatch, base, silent_s=7200.0):
+    """A claim whose owner reads alive (registry) but whose session last
+    wrote ``silent_s`` ago: the BECKY-OPUS-4727 / WITHBECKY-SITES-41 shape."""
+    lv.worker()
+    ref = _claimed(lv)
+    then = _iso(base - silent_s)
+    it = lv.q.get(ref)
+    hist = [dict(h, at=then) for h in it.get("history") or []]
+    _patch(lv, ref, claimed_at=then, updated_at=then, history=hist)
+    monkeypatch.setattr(lv.liveness, "_registry_alive", lambda sid: sid == SID)
+    clock = {"t": base - silent_s}
+    monkeypatch.setattr(lv.liveness, "_transcript_mtime",
+                        lambda engine, sid: clock["t"] if sid == SID else 0.0)
+    sent = []
+    monkeypatch.setattr(lv.workers, "deliver_via_uds",
+                        lambda sid, body, **k: sent.append((sid, body)) or True)
+    return ref, clock, sent
+
+
+def _at(lv, ref, now):
+    items = lv.q.list_items()
+    return lv.liveness.assess(lv.q.get(ref), lv.q._refs_index(items),
+                              lv.liveness.ResolverContext(now))
+
+
+def test_silent_live_claim_is_nudged_then_released(lv, monkeypatch):
+    base = time.time()
+    ref, clock, sent = _silent_claim(lv, monkeypatch, base)
+    a = _at(lv, ref, base)
+    assert (a["proof"], a["verdict"], a["action"]) == ("claim_owner", "alive", "nudge_claim")
+    assert "silent 120m" in a["evidence"] and a["idle_s"] >= 7200
+    acted = lv.liveness.sweep(now=base)
+    assert [(x["action"], x["result"]) for x in acted] == [("nudge_claim", "done")]
+    assert len(sent) == 1 and sent[0][0] == SID and ref in sent[0][1]
+    assert "Resume Check" in sent[0][1] and "no new authorization" in sent[0][1]
+    rows = lv.liveness.deliveries(purpose="nudge")
+    assert [(r["ref"], r["meta"]["kind"]) for r in rows] == [(ref, "silent_claim")]
+    assert "SILENT_CLAIM_NUDGE" in _log(lv) and "action=nudge_claim" in _log(lv)
+    # inside the response window: visible in `wt liveness`, nothing re-sent
+    a = _at(lv, ref, base + 600)
+    assert a["action"] == "" and "silent-claim nudge" in a["evidence"] \
+        and "unanswered" in a["evidence"]
+    assert lv.liveness.sweep(now=base + 600) == [] and len(sent) == 1
+    # no reply within silent_response_s: release the worker (stop sentinel)
+    late = base + lv.liveness.SILENT_RESPONSE_S + 60
+    assert _at(lv, ref, late)["action"] == "release_silent_worker"
+    acted = lv.liveness.sweep(now=late)
+    assert [(x["action"], x["result"]) for x in acted] == [("release_silent_worker", "done")]
+    assert (lv.workers.STOP_SIGNALS_DIR / "w1").exists()
+    assert lv.q.get(ref)["status"] == "in_progress"      # the reaper/backstop reopen it
+    a = _at(lv, ref, late + 60)
+    assert a["action"] == "" and "released" in a["evidence"]
+    assert "SILENT_CLAIM_RELEASE" in _log(lv)
+
+
+def test_answered_nudge_is_not_escalated(lv, monkeypatch):
+    base = time.time()
+    ref, clock, sent = _silent_claim(lv, monkeypatch, base)
+    lv.liveness.sweep(now=base)
+    assert len(sent) == 1
+    clock["t"] = base + 900                  # the worker resumed and wrote
+    late = base + lv.liveness.SILENT_RESPONSE_S + 60
+    a = _at(lv, ref, late)
+    assert a["action"] == "" and "answered" in a["evidence"]
+    assert lv.liveness.sweep(now=late) == []
+    assert not (lv.workers.STOP_SIGNALS_DIR / "w1").exists()
+    # silent again for a full threshold: a fresh nudge, not a release
+    again = clock["t"] + lv.liveness.SILENT_CLAIM_S + 60
+    assert _at(lv, ref, again)["action"] == "nudge_claim"
+
+
+def test_recently_active_or_unclocked_claims_are_left_alone(lv, monkeypatch):
+    base = time.time()
+    ref, clock, sent = _silent_claim(lv, monkeypatch, base, silent_s=1200)
+    assert _at(lv, ref, base)["action"] == ""      # under the 60 min threshold
+    clock["t"] = 0.0                                # no readable session clock
+    a = _at(lv, ref, base + 3 * 3600)
+    assert a["action"] == "" and "silent" not in a["evidence"]
+    assert lv.liveness.sweep(now=base + 3 * 3600) == [] and sent == []
+
+
+def test_silent_ambient_claim_is_reported_not_steered(lv, monkeypatch):
+    """A wt-cli-* / hosted claim has no queue-worker record: it may be a
+    person's interactive session, so the silence is shown, never steered."""
+    base = time.time()
+    ref, clock, sent = _silent_claim(lv, monkeypatch, base)
+    lv.kill()
+    data = lv.workers._load()
+    data["workers"] = []
+    lv.workers._save(data)
+    a = _at(lv, ref, base)
+    assert a["verdict"] == "alive" and a["action"] == ""
+    assert "not a WatchTower queue worker" in a["evidence"]
+    assert lv.liveness.sweep(now=base) == [] and sent == []
