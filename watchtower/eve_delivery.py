@@ -12,6 +12,7 @@ _LEFT_OUT = re.compile(r"([A-Za-z][A-Za-z ]{0,40}?) was left out", re.I)
 # WhatsApp ids are one long token; iMessage ids are hyphenated UUIDs.
 _PROVIDER = re.compile(r"\b(?:[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}|[A-Z0-9]{16,})\b")
 _QTAG = re.compile(r"\[Q\d+:[a-z0-9-]+\]", re.I)
+_QUOTED = re.compile(r'["“]([^"“”]{30,})["”]')
 
 
 def _rows(path):
@@ -61,7 +62,9 @@ def check_close(store, before, after):
     raise ValueError(f"{ref}: missing confirmed final customer delivery. Check the original chat and "
                      "receipt before any send. Use --final only for an authorized, verified result. "
                      "If a sent message already gave that result, record it: "
-                     f"wt answer {ref} 'Message <provider id> covers this ticket.'")
+                     f"wt answer {ref} 'Message <provider id> covers this ticket.' "
+                     "If that chat post is tagged for other tickets, name each tag and "
+                     "quote the result from the post in double quotes.")
 
 
 def _eve_managed(policy, tenant):
@@ -169,9 +172,16 @@ def _since(ticket, data, transport, chat, *, honor_handoff):
             for row in _rows(path):
                 refs = [row.get("ticketRef"), *(row.get("ticketRefs") or [])]
                 if (row.get("tenantId") == ticket["client_id"] and row.get("chatId") == chat
-                        and row.get("handoff") and row.get("live") and ref in refs):
+                        and _filing_note(row, ref) and row.get("live") and ref in refs):
                     since = max(since, _ms(row["at"]))
     return since
+
+
+def _filing_note(row, ref):
+    """A handoff post is a filing note only for the tickets it hands off."""
+    if not row.get("handoff"):
+        return False
+    return not row.get("handoffRefs") or ref in row["handoffRefs"]
 
 
 def _answers(ticket):
@@ -326,26 +336,48 @@ def _cited_on_outbox(data, transport, tenant, chat, ids):
     return found
 
 
-def _cited_chat_post(data, ticket, route, ids, since):
+def _cited_chat_post(data, ticket, route, since):
     """A cited post from the assistant's own chat turn (e.g. guide.mjs --now).
 
-    Those rows carry the provider's sentIds and no worker_updates receipt. The
-    send path must have tagged this ticket; filing notes and questions don't count.
+    Those rows carry the provider's sentIds and no worker_updates receipt. Filing
+    notes and questions don't count.
     """
     transport, chat = route
     path = data / (transport + "-outbox.jsonl")
     if not path.exists():
         return False
+    answers = [(set(_PROVIDER.findall(text)), text) for text in _answers(ticket)
+               if "covers this ticket" in text.lower()]
     for row in _rows(path):
         sent = row.get("sentIds")
         if (row.get("tenantId") != ticket["client_id"] or row.get("chatId") != chat
-                or row.get("live") is not True or row.get("handoff") or row.get("expectsAnswer")
-                or ticket["ref"] not in (row.get("ticketRef"), *(row.get("ticketRefs") or []))
-                or not isinstance(sent, list) or not set(ids).intersection(map(str, sent))):
+                or row.get("live") is not True or row.get("expectsAnswer")
+                or _filing_note(row, ticket["ref"]) or not isinstance(sent, list)):
             continue
-        if _ms(row["at"]) > since:
+        cited = [text for ids, text in answers if ids.intersection(map(str, sent))]
+        if cited and _ms(row["at"]) > since and _credits(row, ticket["ref"], cited):
             return True
     return False
+
+
+def _plain(text):
+    return " ".join(str(text).replace("\u2019", "'").split())
+
+
+def _credits(row, ref, answers):
+    """Whether an answer citing this post may count it for ref.
+
+    The send path tags a post with the requests its turn filed or updated, which can
+    miss the request the post answers. Crediting such a post takes an answer that names
+    the tags it does carry and quotes the result, so the ticket history shows why.
+    """
+    tags = {tag for tag in (row.get("ticketRef"), *(row.get("ticketRefs") or [])) if tag}
+    if ref in tags:
+        return True
+    message = _plain(row.get("message") or "")
+    return any(all(re.search(r"(?<![\w-])" + re.escape(tag) + r"(?![\w-])", text) for tag in tags)
+               and any(_plain(quote) in message for quote in _QUOTED.findall(text))
+               for text in answers)
 
 
 def _result_matches(data, *, chat, since, ids, final):
@@ -387,7 +419,7 @@ def _reconciled(data, ticket, request, route):
         return False
     transport, chat = route
     since = _since(ticket, data, transport, chat, honor_handoff=False)
-    if _cited_chat_post(data, ticket, route, ids, since):
+    if _cited_chat_post(data, ticket, route, since):
         return True
     cited = _cited_on_outbox(data, transport, ticket["client_id"], chat, ids)
     if not cited:

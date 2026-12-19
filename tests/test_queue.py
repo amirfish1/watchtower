@@ -1082,6 +1082,35 @@ def test_eve_cited_chat_post_tagged_for_the_ticket_closes(wt, tmp_path, provider
     assert q.close(ref)["status"] == "closed"
 
 
+def test_eve_mistagged_chat_post_counts_only_with_tags_and_quoted_result(wt, tmp_path):
+    """OPS-2046: a guide post answered one request but was tagged for the one just filed."""
+    q = wt.q
+    provider = "3EB0897EB267B246E93C1B"
+    result = "I\u2019ve swapped the white-shirt photo for your black-turtleneck portrait"
+    ref, _ = _eve_fixture(q, tmp_path, title="Swap the portrait", history=[])
+    other = ref + "0"  # a tag that merely starts with this ref's text
+    post = dict(tenantId="sample", chatId="group", live=True, at="2099-01-01T00:00:00Z",
+                message=f"#240\n{result} in the website preview.", ticketRefs=[other],
+                handoff="s", handoffRefs=[other], sentIds=[provider])
+    outbox = tmp_path / "whatsapp-outbox.jsonl"
+    cite = f"Message {provider} covers this ticket."
+    quoted = f' It says "I\'ve swapped the white-shirt photo for your black-turtleneck portrait".'
+    # No tags named, no quote, or words the post never said.
+    for weak in (cite, cite + quoted, f"{cite} Tagged {other}.",
+                 f'{cite} Tagged {other}. It says "the whole team page is reordered as requested".'):
+        outbox.write_text(json.dumps(post))
+        q.answer(ref, weak, by_kind="worker")
+        with pytest.raises(ValueError, match="final customer delivery"):
+            q.close(ref)
+    # A filing note for this ticket is still not its delivery.
+    outbox.write_text(json.dumps({**post, "handoffRefs": [other, ref]}))
+    q.answer(ref, f"{cite} Tagged {other}.{quoted}", by_kind="worker")
+    with pytest.raises(ValueError, match="final customer delivery"):
+        q.close(ref)
+    outbox.write_text(json.dumps(post))
+    assert q.close(ref)["status"] == "closed"
+
+
 def test_eve_tagged_chat_post_without_a_covering_answer_stays_open(wt, tmp_path):
     """A tagged post alone may only be an acknowledgment."""
     q = wt.q
