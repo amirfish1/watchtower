@@ -24,6 +24,16 @@ def _ms(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000
 
 
+def _timestamp_ms(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str) and value.strip():
+        return _ms(value)
+    return None
+
+
 def _kind(event):
     by = event.get("by")
     if isinstance(by, dict):
@@ -105,9 +115,11 @@ def _request_basis(data, ticket, request):
     if route is not None and _owner_claim(ticket, request):
         transport, chat = route
         created = request.get("createdAt") or ticket.get("created_at")
-        if _seen_after(data, transport, chat, _ms(created)):
+        if _seen_after(data, transport, chat, _ms(created)) or _owner_replied(data, ticket, request, route):
             return "owner-handled"
         return ""
+    if route is not None and _owner_replied(data, ticket, request, route):
+        return "owner-handled"
     if route is not None and _final_proof(data, ticket, request, route):
         return "final"
     if route is not None and _reconciled(data, ticket, request, route):
@@ -165,6 +177,29 @@ def _answers(ticket):
             text = event.get("text")
             if isinstance(text, str):
                 yield text
+
+
+def _owner_replied(data, ticket, _request, route):
+    path = data / "owner-replies.jsonl"
+    if not path.exists():
+        return False
+    transport, chat = route
+    tenant = ticket["client_id"]
+    ref = ticket["ref"]
+    since = _since(ticket, data, transport, chat, honor_handoff=True)
+    for row in _rows(path):
+        if (row.get("tenantId") != tenant or row.get("chatId") != chat
+                or row.get("transport") != transport):
+            continue
+        if (row.get("ticketRef") or "").split(":")[0] != ref:
+            continue
+        text = row.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        at = _timestamp_ms(row.get("at"))
+        if at is not None and at > since:
+            return True
+    return False
 
 
 def _owner_claim(ticket, request):

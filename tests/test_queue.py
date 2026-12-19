@@ -1184,3 +1184,48 @@ def test_eve_private_resolution_rejects_a_worker_or_receipt_shaped_claim(wt, tmp
     with pytest.raises(ValueError, match="final customer delivery"):
         q.close(ref)
     assert q.get(ref)["status"] == "open"
+
+
+def test_eve_owner_reply_log_unlocks_owner_handled_close_only_for_matched_ticket(wt, tmp_path):
+    q = wt.q
+    ref, now = _eve_fixture(q, tmp_path, title="Update Zoom integration email", history=[])
+    from watchtower.eve_delivery import close_basis
+    log = tmp_path / "owner-replies.jsonl"
+
+    bad_rows = [
+        dict(tenantId="sample", chatId="group", transport="whatsapp", ticketRef="TEST-999",
+             at="2099-01-01T00:00:00Z", text="Updated the Zoom integration email"),
+        dict(tenantId="sample", chatId="other-group", transport="whatsapp", ticketRef=ref,
+             at="2099-01-01T00:00:00Z", text="Updated the Zoom integration email"),
+        dict(tenantId="sample", chatId="group", transport="imessage", ticketRef=ref,
+             at="2099-01-01T00:00:00Z", text="Updated the Zoom integration email"),
+        dict(tenantId="sample", chatId="group", transport="whatsapp", ticketRef=ref,
+             at="2099-01-01T00:00:00Z", text="   "),
+        dict(tenantId="sample", chatId="group", transport="whatsapp", ticketRef=ref,
+             at=q.get(ref)["created_at"], text="Updated the Zoom integration email"),
+    ]
+    log.write_text("\n".join(json.dumps(row) for row in bad_rows) + "\n")
+    assert close_basis(q._db_path(), q.get(ref)) == ""
+
+    log.write_text(json.dumps(dict(
+        tenantId="sample", chatId="group", transport="whatsapp", ticketRef=f"{ref}:zoom-email",
+        at="2099-01-01T00:00:01Z", messageId="AMIRMSG1", text="Updated the Zoom integration email",
+    )) + "\n")
+    assert close_basis(q._db_path(), q.get(ref)) == "owner-handled"
+    assert q.close(ref)["status"] == "closed"
+
+    reopened_ref, _ = _eve_fixture(q, tmp_path, title="Fix reschedule link", history=[
+        {"event": "reopen", "at": "2099-01-02T00:00:00Z", "by": {"kind": "human"}},
+    ])
+    log.write_text(json.dumps(dict(
+        tenantId="sample", chatId="group", transport="whatsapp", ticketRef=reopened_ref,
+        at="2099-01-01T12:00:00Z", text="Fixed earlier",
+    )) + "\n")
+    assert close_basis(q._db_path(), q.get(reopened_ref)) == ""
+
+    log.write_text(json.dumps(dict(
+        tenantId="sample", chatId="group", transport="whatsapp", ticketRef=reopened_ref,
+        at="2099-01-02T00:05:00Z", text="Fixed again after follow-up",
+    )) + "\n")
+    assert close_basis(q._db_path(), q.get(reopened_ref)) == "owner-handled"
+    assert q.close(reopened_ref)["status"] == "closed"
