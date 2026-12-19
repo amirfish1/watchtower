@@ -3918,6 +3918,74 @@ def reap_released_workers(
 # lets the final summary flush.
 FINISHED_RUN_ONCE_QUIET_S = 60
 _RUN_ONCE_FINISHED_STATUSES = ("closed", "in_review", "awaiting_release")
+# Pids this process signalled. The `wt start` daemon is their parent, and its
+# registry row is pruned once the pid is dead, so collect the exit status here
+# or each ended run stays a zombie under the daemon.
+_ENDED_RUN_ONCE_PIDS: Set[int] = set()
+
+
+def _children_at_import() -> Dict[int, str]:
+    """Children this process already had when this module loaded (Linux).
+
+    The daemon re-execs itself on deploy, keeping its pid; workers it spawned
+    before that are still its children but no Popen in this image owns them,
+    so collecting their exit status here cannot steal one from a caller.
+    Keyed by pid with the /proc start time, so a reused pid is never taken."""
+    out: Dict[int, str] = {}
+    me = os.getpid()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return out
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat") as fh:
+                fields = fh.read().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        if len(fields) > 19 and fields[1] == str(me):
+            out[int(name)] = fields[19]
+    return out
+
+
+_INHERITED_CHILDREN: Dict[int, str] = _children_at_import()
+
+
+def _proc_zombie_start(pid: int) -> str:
+    try:
+        with open(f"/proc/{pid}/stat") as fh:
+            fields = fh.read().rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return ""
+    if len(fields) > 19 and fields[0] == "Z" and fields[1] == str(os.getpid()):
+        return fields[19]
+    return ""
+
+
+def _collect_ended_run_once_children() -> None:
+    for pid in list(_ENDED_RUN_ONCE_PIDS):
+        try:
+            done, _status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            done = pid  # not our child, or already collected
+        except OSError:
+            continue
+        if done:
+            _ENDED_RUN_ONCE_PIDS.discard(pid)
+    for pid, started in list(_INHERITED_CHILDREN.items()):
+        state_start = _proc_zombie_start(pid)
+        if not os.path.exists(f"/proc/{pid}"):
+            _INHERITED_CHILDREN.pop(pid, None)
+            continue
+        if state_start != started:
+            continue  # still running, or the pid now belongs to someone else
+        try:
+            os.waitpid(pid, os.WNOHANG)
+        except OSError:
+            pass
+        _INHERITED_CHILDREN.pop(pid, None)
 
 
 def _run_once_finished(worker_id: str, item: Optional[Dict[str, Any]]) -> str:
@@ -3951,6 +4019,7 @@ def end_finished_run_once_workers(
     Unknown queue state or pid identity fails closed.
     """
     from . import queue as _q
+    _collect_ended_run_once_children()
     clock = time.time if now is None else (lambda: float(now))
     now = clock()
     candidates: Dict[str, List[Dict[str, Any]]] = {}
@@ -4010,6 +4079,7 @@ def end_finished_run_once_workers(
             handled.add((wid, pid))
             action = "sigkill" if kill_sent_at else "sigterm"
             scope = _signal_worker(pid, 9 if kill_sent_at else 15)
+            _ENDED_RUN_ONCE_PIDS.add(pid)
             if kill_sent_at:
                 _cleanup_stop_signal(wid)
             else:

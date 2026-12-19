@@ -6581,3 +6581,38 @@ def test_adhoc_stage_session_is_not_ended_by_run_once_sweep(wt):
         assert wt.workers._pid_alive(proc.pid)
     finally:
         _stop(proc)
+
+
+def test_run_once_sweep_collects_children_it_ended(wt):
+    """The daemon is the ended run's parent: no zombie may be left behind."""
+    ref = wt.q.enqueue(project="Q", note="one-off")["ref"]
+    rec, proc = _run_once_worker(wt, ref)
+    wt.q.claim_by_ref(ref, rec["worker_id"])
+    wt.q.close(ref, rec["worker_id"], resolution={"summary": "done"})
+    assert wt.workers.end_finished_run_once_workers(quiet_s=0)
+    deadline = time.time() + 5
+    while proc.pid in wt.workers._ENDED_RUN_ONCE_PIDS and time.time() < deadline:
+        time.sleep(0.05)
+        wt.workers.end_finished_run_once_workers(quiet_s=0)
+    assert proc.pid not in wt.workers._ENDED_RUN_ONCE_PIDS
+    with pytest.raises(ChildProcessError):
+        os.waitpid(proc.pid, os.WNOHANG)
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc"), reason="needs /proc")
+def test_run_once_sweep_collects_zombies_inherited_across_reexec(wt, monkeypatch):
+    """After the daemon re-execs, children it spawned earlier have no Popen;
+    once they exit they must still be collected, not left as zombies."""
+    proc = _spawn_sleeper()
+    monkeypatch.setattr(
+        wt.workers, "_INHERITED_CHILDREN", wt.workers._children_at_import())
+    assert proc.pid in wt.workers._INHERITED_CHILDREN
+    wt.workers._collect_ended_run_once_children()  # still running: kept
+    assert proc.pid in wt.workers._INHERITED_CHILDREN
+    os.kill(proc.pid, 9)
+    deadline = time.time() + 5
+    while not wt.workers._proc_zombie_start(proc.pid) and time.time() < deadline:
+        time.sleep(0.05)
+    wt.workers._collect_ended_run_once_children()
+    assert proc.pid not in wt.workers._INHERITED_CHILDREN
+    assert not os.path.exists(f"/proc/{proc.pid}")
