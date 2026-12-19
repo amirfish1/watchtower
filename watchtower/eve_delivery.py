@@ -208,15 +208,25 @@ def _owner_claim(ticket, request):
 
 
 def _private_hold(text):
-    """True when this text forbids the client send and settles the ticket privately.
+    """True when this text forbids client outreach and terminally settles/stops the ticket.
 
     A claim that a customer message covers the ticket stays on the receipt path.
     """
     low = text.lower()
     if "covers this ticket" in low:
         return False
-    send_forbidden = "do not send" in low or "no client send" in low
-    settled = "privately" in low and ("settle" in low or "private resolution" in low)
+    send_forbidden = any(phrase in low for phrase in (
+        "do not send", "don't send", "no client send", "no message sent",
+        "no outreach", "stop pursuing",
+    ))
+    settled = (
+        ("privately" in low and ("settle" in low or "private resolution" in low))
+        or any(phrase in low for phrase in (
+            "settle privately", "private resolution", "leave it unverified",
+            "leave unverified", "stand down", "withdraw",
+        ))
+        or ("stop pursuing" in low and "no outreach" in low)
+    )
     return send_forbidden and settled
 
 
@@ -224,16 +234,30 @@ def _qtags(text):
     return {tag.lower() for tag in _QTAG.findall(text)}
 
 
+def _is_direct_human_answer(event):
+    by = event.get("by") if isinstance(event.get("by"), dict) else {}
+    return (event.get("event") == "answer" and _kind(event) == "human"
+            and by.get("worker") in (None, "", "ccc"))
+
+
 def _private_resolution(ticket):
-    """Same question tag on a worker-free human comment and on a routed answer."""
+    """Direct human stop/no-outreach answer, or same [Qtag] on a worker-free human comment and routed answer."""
+    history = ticket.get("history") or []
+    start = 0
+    for idx, event in enumerate(history):
+        if (isinstance(event, dict) and event.get("event") in ("reopen", "reopened")
+                and _kind(event) != "system"):
+            start = idx + 1
     human = set()
     answered = set()
-    for event in ticket.get("history") or []:
+    for event in history[start:]:
         if not isinstance(event, dict):
             continue
         text = event.get("text")
         if not isinstance(text, str) or not _private_hold(text):
             continue
+        if _is_direct_human_answer(event):
+            return True
         tags = _qtags(text)
         if not tags:
             continue

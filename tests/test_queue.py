@@ -1229,3 +1229,41 @@ def test_eve_owner_reply_log_unlocks_owner_handled_close_only_for_matched_ticket
     )) + "\n")
     assert close_basis(q._db_path(), q.get(reopened_ref)) == "owner-handled"
     assert q.close(reopened_ref)["status"] == "closed"
+
+
+def test_eve_private_resolution_accepts_direct_owner_stop_answers(wt, tmp_path):
+    q = wt.q
+    from watchtower.eve_delivery import close_basis
+
+    ccc_ref, _ = _eve_fixture(q, tmp_path, title="Rodolfo PayPal follow-up", history=[
+        {"event": "answer", "at": "2026-12-17T18:47:56Z",
+         "by": {"kind": "human", "worker": "ccc"},
+         "text": "[Q1852:rodolfo-paypal-disposition] Stop pursuing. Leave it unverified; no outreach, charge or change."},
+    ])
+    assert close_basis(q._db_path(), q.get(ccc_ref)) == "private"
+    assert q.close(ccc_ref)["status"] == "closed"
+
+    imessage_ref, _ = _eve_fixture(q, tmp_path, title="Drop client outreach", history=[
+        {"event": "answer", "at": "2026-12-17T19:00:00Z",
+         "by": {"kind": "human"},
+         "text": "Do not send. Stand down, leave unverified."},
+    ])
+    assert close_basis(q._db_path(), q.get(imessage_ref)) == "private"
+    assert q.close(imessage_ref)["status"] == "closed"
+
+    for bad_history in (
+        [{"event": "answer", "at": "2026-12-17T19:00:00Z", "by": {"kind": "human"},
+          "text": "Hold outreach until PayPal is checked"}],
+        [{"event": "answer", "at": "2026-12-17T19:00:00Z",
+          "by": {"kind": "human", "worker": "routines-97351ae4"},
+          "text": "Stop pursuing. Leave it unverified; no outreach."}],
+        [{"event": "answer", "at": "2026-12-17T18:47:56Z",
+          "by": {"kind": "human", "worker": "ccc"},
+          "text": "Stop pursuing. Leave it unverified; no outreach."},
+         {"event": "reopen", "at": "2026-12-17T19:30:00Z", "by": {"kind": "human"}}],
+    ):
+        bad_ref, _ = _eve_fixture(q, tmp_path, title="Rejected private close", history=bad_history)
+        assert close_basis(q._db_path(), q.get(bad_ref)) == ""
+        with pytest.raises(ValueError, match="final customer delivery"):
+            q.close(bad_ref)
+        assert q.get(bad_ref)["status"] == "open"
