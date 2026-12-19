@@ -127,6 +127,8 @@ def test_closed_blocker_outside_the_recent_view_does_not_strand_a_dead_claim(mix
 
     assert (acted["action"], acted["result"]) == ("reopen", "done")
     q.mark_runnable(ref)
+    # The next command reuses the closed record instead of reading it again.
+    monkeypatch.setattr(backend_type, "get", lambda *_a, **_kw: pytest.fail("re-read"))
     assert q.count_claimable(project="LOCAL") == 1
 
 

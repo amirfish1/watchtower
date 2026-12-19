@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import socket
 import subprocess
@@ -81,23 +82,35 @@ def local_evidence(ref, item=None):
 
 
 _advisory = {}
-# Closed blockers older than GitHub's recent-issue view, by (repo, ref). A
-# reopened one returns to the open list, which wins over this memo.
-_closed = {}
-CLOSED_MEMO_S = 600
+# Closed blockers older than GitHub's recent-issue view are kept on disk, so
+# short-lived wt commands do not each read them again. A reopened one returns
+# to the open list, which wins over this memo.
+CLOSED_MEMO_S = 3600
 
 
 def _closed_dependency(backend, ref):
     """Direct read of a blocker that neither the list view nor its cache holds."""
-    key = (backend.repo, ref)
-    cached = _closed.get(key)
-    if cached and time.monotonic() < cached[0]:
-        return cached[1]
+    from . import storage
+
+    path = storage.data_dir() / "closed-dependencies.json"
+    key, now = f"{backend.repo}:{ref}", time.time()
+    try:
+        memo = {k: v for k, v in json.loads(path.read_text()).items()
+                if now - v[0] < CLOSED_MEMO_S}
+    except (OSError, ValueError):
+        memo = {}
+    if key in memo:
+        return memo[key][1]
     item = backend.get(ref)
     if item and item.get("status") == "closed":
-        if len(_closed) >= 256:
-            _closed.clear()
-        _closed[key] = (time.monotonic() + CLOSED_MEMO_S, item)
+        memo[key] = [now, item]
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(memo))
+            os.replace(tmp, path)
+        except OSError:
+            pass  # only costs a re-read
     return item
 
 
