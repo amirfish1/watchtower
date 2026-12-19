@@ -81,6 +81,24 @@ def local_evidence(ref, item=None):
 
 
 _advisory = {}
+# Closed blockers older than GitHub's recent-issue view, by (repo, ref). A
+# reopened one returns to the open list, which wins over this memo.
+_closed = {}
+CLOSED_MEMO_S = 600
+
+
+def _closed_dependency(backend, ref):
+    """Direct read of a blocker that neither the list view nor its cache holds."""
+    key = (backend.repo, ref)
+    cached = _closed.get(key)
+    if cached and time.monotonic() < cached[0]:
+        return cached[1]
+    item = backend.get(ref)
+    if item and item.get("status") == "closed":
+        if len(_closed) >= 256:
+            _closed.clear()
+        _closed[key] = (time.monotonic() + CLOSED_MEMO_S, item)
+    return item
 
 
 def _remote_evidence(ref, *, fresh, deadline):
@@ -178,7 +196,8 @@ def resolve(items, refs, *, project="", fresh=True, transitive=False):
                     if owner not in loaded:
                         by_ref.update(q._refs_index(backend.list_items(fresh=False)))
                         loaded.add(owner)
-                    if ref not in by_ref and (item := backend.cached_dependency(ref)):
+                    if ref not in by_ref and (item := backend.cached_dependency(ref)
+                                              or _closed_dependency(backend, ref)):
                         by_ref[ref] = item
             elif ref not in by_ref:
                 item = q.get(ref)
@@ -198,6 +217,18 @@ def resolve(items, refs, *, project="", fresh=True, transitive=False):
             if transitive:
                 pending.extend(item.get("blocked_by") or [])
     return by_ref
+
+
+def with_blockers(items, *, fresh=False):
+    """``_refs_index(items)`` plus blockers of unfinished tickets that the list
+    view lacks. Judged without them, an old closed blocker reads as waiting."""
+    from . import queue as q
+
+    by_ref = q._refs_index(items)
+    missing = [str(ref) for it in items if it.get("status") != "closed"
+               for ref in it.get("blocked_by") or []
+               if not q._effective_blocker(str(ref), by_ref)[1]]
+    return resolve(items, missing, fresh=fresh) if missing else by_ref
 
 
 def local_snapshot(*, project=None, ident=None, session_id=None, refs=None, fresh=True, transitive=False):

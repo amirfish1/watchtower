@@ -105,6 +105,31 @@ def test_backstop_rechecks_local_claim_with_github_dependency(mixed, monkeypatch
         assert item["backstop"]["fingerprint"] == liveness.fingerprint(item, by_ref)
 
 
+def test_closed_blocker_outside_the_recent_view_does_not_strand_a_dead_claim(mixed, monkeypatch):
+    """Regression for OPS-2045: GitHub lists only recent closed issues, so the
+    backstop read an old closed blocker as waiting while its write read it as
+    done, and every reopen of the dead claim was refused as a race."""
+    from watchtower import github_backend, liveness
+
+    q, _ = mixed
+    upstream = parent(q)
+    ref = child(q, blocked_by=[upstream])
+    q.claim_by_ref(upstream, "upstream")
+    q.close(upstream, "upstream", resolution={"summary": "accepted", "no_code": True})
+    q.claim_by_ref(ref, "downstream")
+    backend_type = type(q._github_backend_for_project("REMOTE"))
+    monkeypatch.setattr(backend_type, "list_items", lambda *_a, **_kw: [])
+    monkeypatch.setattr(github_backend, "_read_persisted_list_cache", lambda: {})
+    monkeypatch.setattr(liveness, "claim_owner",
+                        lambda *_: liveness.Verdict("dead", "", "process gone", None))
+
+    acted, = liveness.sweep(now=time.time() + liveness.stall_s() + 60, only_ref=ref)
+
+    assert (acted["action"], acted["result"]) == ("reopen", "done")
+    q.mark_runnable(ref)
+    assert q.count_claimable(project="LOCAL") == 1
+
+
 def test_supersession_keeps_cross_backend_and_release_gates(mixed):
     from watchtower.dependencies import local_host, resolve
 

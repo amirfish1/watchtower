@@ -25,6 +25,7 @@ import time
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
 
 from . import queue as q
+from .dependencies import with_blockers
 from . import config
 
 
@@ -1949,7 +1950,7 @@ def _apply(item: Dict[str, Any], a: Dict[str, Any], by_ref: Dict[str, Dict[str, 
 def report(queue: str = "", ref: str = "", now: Optional[float] = None) -> List[Dict[str, Any]]:
     """``assess`` for every ticket (or one), read-only (``wt liveness``)."""
     items = q.list_items(readonly=True)
-    by_ref = q._refs_index(items)
+    by_ref = with_blockers(items)
     ctx = ResolverContext(now)
     out = []
     for it in items:
@@ -1973,7 +1974,7 @@ def sweep(now: Optional[float] = None, only_ref: str = "") -> List[Dict[str, Any
         items = q.list_items(readonly=True)
     except Exception:  # noqa: BLE001
         return []
-    by_ref = q._refs_index(items)
+    by_ref = with_blockers(items)
     ctx = ResolverContext(now)
     acted: List[Dict[str, Any]] = []
     spawned: set = set()
