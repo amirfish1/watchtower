@@ -1059,8 +1059,12 @@ def test_31_local_items_are_untouched():
 # local-only sent_back (the GitHub backend never writes one) and the local-only
 # client_close_revision (two hits on one lookup); github_pipeline
 # counts its overlay; owner_wait_init's prefix compare refuses a partial view.
+# eve_delivery slices after a reopen it just found in the same list; its close
+# gate runs only on the SQLite save (never archived), and a tail-only view could
+# only miss a hold and refuse the close.
 ALLOWED = {"usage.py": 1, "github_duplicates.py": 2, "queue.py": 5,
-           "github_pipeline.py": 1, "owner_wait_init.py": 2}
+           "github_pipeline.py": 1, "owner_wait_init.py": 2,
+           "eve_delivery.py": 1}
 
 
 def test_32_no_unaudited_history_length_or_slice():
