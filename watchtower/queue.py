@@ -4411,6 +4411,10 @@ def update_status(
                     it["block_commit"] = ""
                     it["blocked_at"] = None
                     it.pop("parked", None)
+                    # WT-163: a release reopen is the live check of built
+                    # work; an unready readiness would hide it from every claim.
+                    if release_expect is not None and it.get("readiness") in UNCLAIMABLE_READINESS:
+                        it["readiness"] = "ready"
                     _reopen_pending_unlocked(it, now, answer_fate, reason)
                     _orphan_fields = ({
                         "orphan": True,

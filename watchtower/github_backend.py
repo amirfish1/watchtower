@@ -4550,6 +4550,10 @@ class GitHubIssuesBackend:
                 "needs_input", "block_question",
             ):
                 meta.pop(key, None)
+            # WT-163: same rule as the local backend. Body meta outranks the
+            # "needs shaping" label, so this also covers label-only readiness.
+            if release_expect is not None and item.get("readiness") in UNCLAIMABLE_READINESS:
+                meta["readiness"] = "ready"
             self._usage_history(meta, number, "reopen", reason=reason)
             release_labels = (["--add-label", self.run_requested_label]
                               if release_expect is not None and (extras or {}).get("run_requested") else [])

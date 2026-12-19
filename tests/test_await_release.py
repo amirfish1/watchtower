@@ -65,6 +65,24 @@ def test_event_is_build_checked_and_live_check_happens_once(env, repo):
     assert q.claim_by_ref(ref, "w2")
 
 
+@pytest.mark.parametrize("path", ["observer", "sweep_fallback"])
+@pytest.mark.parametrize("readiness", ["needs-shaping", "needs-spec", "needs-rationale"])
+def test_live_check_reopen_of_built_unready_ticket_is_claimable(env, repo, readiness, path):
+    """WT-163: built despite needs-shaping, then reopened for its live check."""
+    q, _cli, _a, _ov, name, r = env
+    ref = park(env, repo)
+    q.update(ref, readiness=readiness)
+    assert q.get(ref)["readiness"] == readiness
+    if path == "observer":
+        r.observe("ccc:dashboard", repo["merged"], evidence="process boot")
+    else:
+        r.reopen_for_worker(q.get(ref), "release sweep did not run")
+    item = q.get(ref)
+    assert item["status"] == "open" and item["readiness"] == "ready"
+    assert q.count_claimable(project=name) == 1
+    assert q.claim_next("w2", project=name)["ref"] == ref
+
+
 def test_legacy_bym_waits_follow_app_deployments_with_original_acceptance(env, repo, monkeypatch):
     q, _cli, _a, _ov, name, r = env
     old_target = "github:amirfish1/BYM-Finie:Production"
