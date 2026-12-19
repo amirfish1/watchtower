@@ -9,7 +9,8 @@ import sqlite3
 
 _BOUNDARY = ("close", "closed", "reopen", "reopened")
 _LEFT_OUT = re.compile(r"([A-Za-z][A-Za-z ]{0,40}?) was left out", re.I)
-_PROVIDER = re.compile(r"\b[A-Z0-9]{16,}\b")
+# WhatsApp ids are one long token; iMessage ids are hyphenated UUIDs.
+_PROVIDER = re.compile(r"\b(?:[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}|[A-Z0-9]{16,})\b")
 _QTAG = re.compile(r"\[Q\d+:[a-z0-9-]+\]", re.I)
 
 

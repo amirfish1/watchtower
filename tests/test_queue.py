@@ -1060,10 +1060,11 @@ def test_eve_combined_receipt_rejects_a_missing_or_unconfirmed_provider(wt, tmp_
         q.close(ref)
 
 
-def test_eve_cited_chat_post_tagged_for_the_ticket_closes(wt, tmp_path):
+@pytest.mark.parametrize("provider", [
+    "3EB0E713BE5FB2C66FBEE1", "1F0A9C3E-7B21-4D55-9E0A-5C2B8D4F6A10"])
+def test_eve_cited_chat_post_tagged_for_the_ticket_closes(wt, tmp_path, provider):
     """OPS-2043: a guide.mjs chat post has sentIds and no worker_updates receipt."""
     q = wt.q
-    provider = "3EB0E713BE5FB2C66FBEE1"
     answer = "Message " + provider + " covers this ticket."
     ref, _ = _eve_fixture(q, tmp_path, title="Review latest voice note", history=[
         {"event": "answer", "at": "2026-12-15T23:05:12Z", "text": answer},
