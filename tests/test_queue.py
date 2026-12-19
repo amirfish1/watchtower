@@ -1060,6 +1060,38 @@ def test_eve_combined_receipt_rejects_a_missing_or_unconfirmed_provider(wt, tmp_
         q.close(ref)
 
 
+def test_eve_cited_chat_post_tagged_for_the_ticket_closes(wt, tmp_path):
+    """OPS-2043: a guide.mjs chat post has sentIds and no worker_updates receipt."""
+    q = wt.q
+    provider = "3EB0E713BE5FB2C66FBEE1"
+    answer = "Message " + provider + " covers this ticket."
+    ref, _ = _eve_fixture(q, tmp_path, title="Review latest voice note", history=[
+        {"event": "answer", "at": "2026-12-15T23:05:12Z", "text": answer},
+    ])
+    post = dict(tenantId="sample", chatId="group", live=True, at="2099-01-01T00:00:00Z",
+                ticketRefs=[ref, "TEST-999"], sentIds=[provider])
+    outbox = tmp_path / "whatsapp-outbox.jsonl"
+    # Another ticket's post, a filing note, a question and an unsent row are not delivery.
+    for wrong in (dict(ticketRefs=["TEST-999"]), dict(handoff="s"), dict(expectsAnswer=True),
+                  dict(live=False), dict(at="2000-01-01T00:00:00Z")):
+        outbox.write_text(json.dumps({**post, **wrong}))
+        with pytest.raises(ValueError, match="final customer delivery"):
+            q.close(ref)
+    outbox.write_text(json.dumps(post))
+    assert q.close(ref)["status"] == "closed"
+
+
+def test_eve_tagged_chat_post_without_a_covering_answer_stays_open(wt, tmp_path):
+    """A tagged post alone may only be an acknowledgment."""
+    q = wt.q
+    ref, _ = _eve_fixture(q, tmp_path, title="Review latest voice note", history=[])
+    (tmp_path / "whatsapp-outbox.jsonl").write_text(json.dumps(dict(
+        tenantId="sample", chatId="group", live=True, at="2099-01-01T00:00:00Z",
+        ticketRefs=[ref], sentIds=["3EB0E713BE5FB2C66FBEE1"])))
+    with pytest.raises(ValueError, match="final customer delivery"):
+        q.close(ref)
+
+
 def test_eve_left_out_subject_is_owner_handled_not_the_combined_message(wt, tmp_path):
     import sqlite3
 

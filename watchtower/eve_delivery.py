@@ -58,7 +58,9 @@ def check_close(store, before, after):
     except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error) as exc:
         raise ValueError(f"{ref}: cannot verify Eve delivery. Reconcile privately before closing.") from exc
     raise ValueError(f"{ref}: missing confirmed final customer delivery. Check the original chat and "
-                     "receipt before any send. Use --final only for an authorized, verified result.")
+                     "receipt before any send. Use --final only for an authorized, verified result. "
+                     "If a sent message already gave that result, record it: "
+                     f"wt answer {ref} 'Message <provider id> covers this ticket.'")
 
 
 def _eve_managed(policy, tenant):
@@ -323,6 +325,28 @@ def _cited_on_outbox(data, transport, tenant, chat, ids):
     return found
 
 
+def _cited_chat_post(data, ticket, route, ids, since):
+    """A cited post from the assistant's own chat turn (e.g. guide.mjs --now).
+
+    Those rows carry the provider's sentIds and no worker_updates receipt. The
+    send path must have tagged this ticket; filing notes and questions don't count.
+    """
+    transport, chat = route
+    path = data / (transport + "-outbox.jsonl")
+    if not path.exists():
+        return False
+    for row in _rows(path):
+        sent = row.get("sentIds")
+        if (row.get("tenantId") != ticket["client_id"] or row.get("chatId") != chat
+                or row.get("live") is not True or row.get("handoff") or row.get("expectsAnswer")
+                or ticket["ref"] not in (row.get("ticketRef"), *(row.get("ticketRefs") or []))
+                or not isinstance(sent, list) or not set(ids).intersection(map(str, sent))):
+            continue
+        if _ms(row["at"]) > since:
+            return True
+    return False
+
+
 def _result_matches(data, *, chat, since, ids, final):
     path = data / "worker-updates.sqlite"
     if not path.exists():
@@ -361,8 +385,10 @@ def _reconciled(data, ticket, request, route):
     if not ids:
         return False
     transport, chat = route
+    since = _since(ticket, data, transport, chat, honor_handoff=False)
+    if _cited_chat_post(data, ticket, route, ids, since):
+        return True
     cited = _cited_on_outbox(data, transport, ticket["client_id"], chat, ids)
     if not cited:
         return False
-    since = _since(ticket, data, transport, chat, honor_handoff=False)
     return _result_matches(data, chat=chat, since=since, ids=cited, final=None)
