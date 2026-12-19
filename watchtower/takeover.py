@@ -20,6 +20,11 @@ from . import queue as q, observations, storage, config
 SCHEMA_VERSION = 1
 IDLE_SECONDS = 1200
 MAX_REMINDERS = 3
+# WT-164: a session is unreachable after this many sends in a row failed (about
+# two hours of backoff), or when it has been unobservable this long.
+UNREACHABLE_AFTER = 12
+UNOBSERVABLE_S = 7200
+UNREACHABLE_RETRY_S = 21600
 TERMINAL = ('cancelled', 'completed')
 
 
@@ -48,12 +53,70 @@ def comment_target(it):
     return target
 
 
+def stranded(it):
+    """Why nobody can currently act on this ticket, or '' when someone can.
+
+    Two shapes (WT-164): supervision that cannot reach its session, and a
+    tracker ticket reopened for its live check with no supervision at all,
+    since a tracker is never claimed or dispatched.
+    """
+    if it.get('status') == 'closed' or it.get('needs_input'):
+        return ''  # done, or already listed as a person wait
+    s = it.get('supervision') or {}
+    if s and s.get('state') not in TERMINAL:
+        if not s.get('unreachable_at'):
+            return ''
+        return f"takeover session unreachable since {s['unreachable_at']}: {s.get('reason','')}"
+    if it.get('status') == 'open' and config.is_tracker(it.get('project', '')) and live_check_pending(it):
+        return 'tracker ticket has a pending live check and no session supervising it'
+    return ''
+
+
+def live_check_pending(it):
+    wait = (it.get('release_event') or {}).get('wait') or {}
+    return it.get('status') != 'closed' and bool(wait) and wait.get('live_check', True)
+
+
+def stranded_rows(items):
+    rows = []
+    for it in items:
+        why = stranded(it)
+        if why:
+            s = it.get('supervision') or {}
+            rows.append(dict(ref=it.get('ref'), queue=it.get('project'), reason=why,
+                             live_check=live_check_pending(it),
+                             session_id=(s.get('session') or {}).get('session_id', '')
+                                 if s.get('state') not in TERMINAL else ''))
+    return rows
+
+
+def _mark_reachability(it, s, now):
+    """Record, once per outage, that the session cannot be reached."""
+    intent = s.get('intent') or {}
+    state = intent.get('state')
+    unsent = state == 'queued' and intent.get('attempts', 0) >= UNREACHABLE_AFTER
+    blind = bool(s.get('blind_since')) and now - s['blind_since'] >= UNOBSERVABLE_S
+    if s['state'] in TERMINAL or s['state'] == 'waiting' or not (unsent or blind or state == 'uncertain'):
+        # A queued retry below the bound proves nothing either way.
+        if s['state'] in TERMINAL or state != 'queued':
+            s.pop('unreachable_at', None)
+        return
+    if s.get('unreachable_at'):
+        return
+    s['unreachable_at'] = q._now_iso()
+    q._append_history(it, 'takeover_unreachable', by=q._by('system'), reason=s.get('reason', ''),
+                      attempts=intent.get('attempts', 0), generation=s['generation'])
+    q._log('TAKEOVER_UNREACHABLE', f"{it['ref']} session {s['session']['session_id']}: "
+           f"{s.get('reason', '')}"[:600], queue=it.get('project', ''))
+
+
 def _response(it):
     s = copy.deepcopy(it['supervision'])
     target = comment_target(it)
     return dict(schema_version=1, supervision_id=s['id'], generation=s['generation'],
                 ticket=it['ref'], session=s['session'], state=s['state'],
                 delivery_state=(s.get('intent') or {}).get('state', 'none'),
+                unreachable_at=s.get('unreachable_at', ''),
                 reason=s.get('reason',''), question=it.get('block_question','') if it.get('needs_input') else '',
                 wait_identity=s.get('wait_identity',''), supervision=s,
                 claim={key: it.get(key) for key in
@@ -332,6 +395,10 @@ def _update(ref, generation, fn):
 def _tick(it, obs, now):
     """Persist a transition before dispatch. Receipts never close a ticket."""
     s=it['supervision']
+    if obs['state']=='unknown' or obs.get('error') or _identity(obs)!=s['session']:
+        s.setdefault('blind_since', now)
+    else:
+        s.pop('blind_since', None)
     if s['state'] in TERMINAL:
         return
     if it['status']=='closed':
@@ -468,7 +535,10 @@ def reconcile(*, now=None, dry_run=False):
                 continue
             try:
                 obs=observations.observe(s['session']['session_id'],s['session']['engine'])
-                updated=_update(it['ref'],s['generation'],lambda i,r:_tick(i,obs,now))
+                def tick(i,r):
+                    _tick(i,obs,now)
+                    _mark_reachability(i,r,now)
+                updated=_update(it['ref'],s['generation'],tick)
                 if not updated:
                     continue
                 s=updated['supervision']; intent=s.get('intent') or {}
@@ -478,7 +548,9 @@ def reconcile(*, now=None, dry_run=False):
                     # Intent and attempts are committed before any transport side effect.
                     def attempting(i,r):
                         r['intent']['attempts']+=1
-                        r['intent']['next_attempt']=now+min(1200,30*2**min(r['intent']['attempts'],5))
+                        n=r['intent']['attempts']
+                        r['intent']['next_attempt']=now+(UNREACHABLE_RETRY_S if n>=UNREACHABLE_AFTER
+                                                         else min(1200,30*2**min(n,5)))
                     updated=_update(it['ref'],s['generation'],attempting)
                     s=updated['supervision']; intent=s['intent']
                     sent=liveness.deliver(s['session']['session_id'],intent['text']+'\nAction key: '+intent['key'],
@@ -495,6 +567,7 @@ def reconcile(*, now=None, dry_run=False):
                         r['reason']=sent.get('error','')
                         if not sent.get('ok'):
                             r['state']='paused_unreachable'
+                        _mark_reachability(i,r,now)
                     updated=_update(it['ref'],s['generation'],outcome)
                 results.append(_response(updated))
             except Exception as exc:

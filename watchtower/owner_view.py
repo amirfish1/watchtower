@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional
 
 from . import queue as q
 from . import config
+from . import takeover
 
 KINDS = ("owner", "unclassified", "system", "external", "dependency", "worker")
 # Blocks WatchTower raised itself (a stage could not start, a plan discussion
@@ -229,6 +230,8 @@ def build(items: List[Dict[str, Any]], project: Optional[str] = None,
         "watch_source_warnings": source_warnings,
         "awaiting_release": release_rows,
         "release_attention": [r for r in release_rows if r["attention"]],
+        "stranded": takeover.stranded_rows(
+            [i for i in items if not want or q._norm_project(i.get("project")) == want]),
         "generated_at": now.isoformat(timespec="seconds"),
         "queue": want or "",
         "counts": {k: sum(1 for r in shown if r["wait"] == k) for k in KINDS},
@@ -300,6 +303,9 @@ def snapshot(project: Optional[str] = None) -> Dict[str, Any]:
                     f"({r['schedule']}); last {r['last'].get('status', 'not-run')}: "
                     f"{str(r['last'].get('evidence') or '')[:160]} {r.get('warning', '')}"
                     for r in view.get("watched") or [])
+    warnings.extend(f"Nobody can act on {r['ref']}"
+                    + (" (live check pending)" if r["live_check"] else "")
+                    + f": {r['reason'][:200]}" for r in view.get("stranded") or [])
     view["warnings"] = warnings
     return view
 

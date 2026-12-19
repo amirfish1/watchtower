@@ -42,6 +42,15 @@ instruction. Inspect `wt receipts`, the ticket and takeover status before
 explicitly cancelling/re-enrolling such a session. This is not an exactly-once
 transport guarantee across a crash during a native send.
 
+**Unreachable sessions.** After 12 sends in a row fail (about two hours), or
+after two hours in which the session cannot be observed, the supervision is
+marked `unreachable_at`, logged once (`takeover_unreachable`), and retried only
+every 6 hours. The mark clears when a send succeeds. `wt status` and
+`wt owner-view` list the ticket, as they do a tracker ticket whose live check is
+pending with no supervision at all. WatchTower does not cancel the takeover:
+confirm the session is dead, do the outstanding work or live check, and close
+the ticket; or `wt takeover cancel` and hand it on.
+
 `wt block` records owner questions or named dependencies. `wt answer REF TEXT`
 persists an answer for the same session; missing transcripts and failed delivery
 never reopen it for another worker. Cancelled supervision retains answers for

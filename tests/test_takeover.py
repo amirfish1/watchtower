@@ -907,3 +907,72 @@ def test_answer_is_accepted_during_slow_takeover_transport(env, monkeypatch):
         sending.result(timeout=5)
     # The older transport outcome cannot mark the replacement intent as sent.
     assert q.get(a['ticket'])['supervision']['intent'] == intent
+
+
+def _fail_sends(env, monkeypatch, sends):
+    def deliver(target,text,**kw):
+        sends.append(kw['dedupe_key'])
+        env[2][kw['dedupe_key']]={'state':'failed'}
+        return dict(ok=False,state='failed',error='no handler')
+    monkeypatch.setattr(liveness,'deliver',deliver)
+
+
+def _events(ref):
+    return [h for h in q.get(ref)['history'] if h.get('event')=='takeover_unreachable']
+
+
+def test_undeliverable_supervision_is_flagged_once_and_clears(env, monkeypatch):
+    from watchtower import health, owner_view
+    ref=adopt(env)['ticket']; sends=[]
+    _fail_sends(env,monkeypatch,sends)
+    now=time.time()
+    for n in range(t.UNREACHABLE_AFTER-1):
+        t.reconcile(now=now+n*1300)
+    assert len(sends)==t.UNREACHABLE_AFTER-1
+    assert not _events(ref) and not t.stranded(q.get(ref))
+    now+=20000
+    t.reconcile(now=now)
+    assert len(_events(ref))==1
+    assert 'no handler' in t.stranded(q.get(ref))
+    assert t.status(SID)['unreachable_at']
+    # Retries slow right down and the flag is not re-recorded.
+    t.reconcile(now=now+1300)
+    assert len(sends)==t.UNREACHABLE_AFTER
+    t.reconcile(now=now+t.UNREACHABLE_RETRY_S+1)
+    assert len(sends)==t.UNREACHABLE_AFTER+1 and len(_events(ref))==1
+    row=health.queue_status('TEST',q.list_items())
+    assert [r['ref'] for r in row['stranded']]==[ref]
+    assert [r['ref'] for r in owner_view.build(q.list_items())['stranded']]==[ref]
+    assert any(ref in w for w in owner_view.snapshot()['warnings'])
+    # The takeover itself is never cancelled; a delivered send clears the flag.
+    assert t.status(SID)['state']!='cancelled'
+    def deliver(target,text,**kw):
+        env[2][kw['dedupe_key']]={'state':'pending'}
+        return dict(ok=True,state='pending')
+    monkeypatch.setattr(liveness,'deliver',deliver)
+    t.reconcile(now=now+2*t.UNREACHABLE_RETRY_S+10)
+    assert not t.stranded(q.get(ref))
+
+
+def test_unobservable_session_is_flagged_after_bound(env):
+    ref=adopt(env)['ticket']
+    env[1].unlink()
+    now=time.time()
+    t.reconcile(now=now)
+    assert not t.stranded(q.get(ref))
+    t.reconcile(now=now+t.UNOBSERVABLE_S+1)
+    assert t.stranded(q.get(ref)) and len(_events(ref))==1
+
+
+def test_tracker_live_check_stays_listed_until_someone_can_act(env, monkeypatch):
+    from watchtower import config
+    monkeypatch.setattr(config,'is_tracker',lambda name:name=='TEST')
+    item=dict(ref='TEST-1',project='TEST',status='open',
+              release_event=dict(wait=dict(live_check=True)))
+    assert t.stranded(item) and t.stranded_rows([item])[0]['live_check']
+    item['supervision']=dict(state='cancelled',session=dict(session_id=SID))
+    assert t.stranded(item)
+    item['supervision']['state']='running'
+    assert not t.stranded(item)
+    assert not t.stranded(dict(item,status='closed'))
+    assert not t.stranded(dict(item,supervision={},project='WORK'))

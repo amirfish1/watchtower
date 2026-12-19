@@ -26,6 +26,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
 
 from . import config
+from . import takeover
 from . import queue as q
 
 # Minutes of no progress (no ticket closed) before an open queue is "stuck".
@@ -457,6 +458,7 @@ def queue_status(
         "stuck_reason": stuck_reason,
         "auto_drain": bool(auto_drain),
         "auto_parked": dict(auto_parked) if auto_parked else None,
+        "stranded": takeover.stranded_rows(items),
         "state": state,
         "drain_rate_per_min": drain_rate,
         "eta_seconds": eta_seconds,

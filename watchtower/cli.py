@@ -174,6 +174,9 @@ def _print_status(rows: List[dict]) -> None:
                 print(f"  ⚠ {r['queue']}: {r['model_pin_warning']}")
             if r.get("effort_pin_warning"):
                 print(f"  ⚠ {r['queue']}: {r['effort_pin_warning']}")
+            for s in r.get("stranded") or []:
+                check = " (live check pending)" if s["live_check"] else ""
+                print(f"  ⚠ {s['ref']}{check}: {s['reason'][:200]}")
 
     rows_w = workers.list_workers(prune=False)
     workers.annotate_activity(rows_w, q.list_items())

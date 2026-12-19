@@ -67,6 +67,10 @@ Safe mechanical repairs:
   `wt release <ref> --worker <id>`. Preserve `needs_input`, existing questions
   and explicit holds; classify those waits in Part 2. Never force-release
   a blocked ticket merely because its worker exited. Never fabricate a close.
+- **Unreachable takeover** (`wt status` ⚠ line, `stranded` in `--json`):
+  confirm the session is dead (no process, transcript stale). If a live check
+  is pending, run it and `wt close` with the evidence; a tracker ticket has no
+  other worker. Otherwise `wt takeover cancel <session>`.
 - **Exact-duplicate open tickets**: `wt dedup -q <Q>` (dry run), then
   `wt dedup -q <Q> --apply`.
 - **Parked for a human**: classify in Part 2 first; only a verified
