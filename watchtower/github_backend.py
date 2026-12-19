@@ -111,6 +111,34 @@ _FILER_MARKERS = (
     ("Becky feature request mirror", re.compile(
         r"^Drafted by Becky for \*\*[^\r\n]+\*\* \(`[^`\r\n]+`\)", re.M
     )),
+    ("ux-watcher", re.compile(
+        r"^<!--[ \t]*ux-watcher:[ \t]*cluster=\S+", re.I | re.M
+    )),
+    ("Becky knowledge sync", re.compile(
+        r"^Fingerprint:[ \t]*`becky-knowledge-sync:", re.I | re.M
+    )),
+    ("ux-watcher", re.compile(
+        r"^Found by (?:the )?UX (?:watcher|pilot)\b", re.M
+    )),
+    ("senior review", re.compile(
+        r"^\[senior-review:followup:[A-Z][A-Z0-9-]*-\d+:", re.M
+    )),
+    ("owner chat review", re.compile(
+        r"^(?:<!--[ \t]*owner-chat-review[ \t]+key=\S|Found by the \S+ Opus read of every owner conversation\b)",
+        re.M,
+    )),
+    ("Becky deep auditor", re.compile(
+        r"^<!--[ \t]*becky-deep-audit[ \t]+fp=[a-f0-9]+", re.I | re.M
+    )),
+    ("prod log monitor", re.compile(
+        r"^Automatically detected production incident\. bym-prod-incident:[a-f0-9]+", re.M
+    )),
+)
+# Generic self-declaration for routines that file through the shared token:
+# a body line `<!-- filed-by: <name> -->` names the filer without a new
+# per-tool marker here. Checked after the specific markers above.
+_FILER_DECLARED = re.compile(
+    r"^<!--[ \t]*filed-by:[ \t]*([A-Za-z0-9][A-Za-z0-9 ._-]{0,39}?)[ \t]*-->", re.I | re.M
 )
 _META_START = "<!-- watchtower"
 _META_END = "-->"
@@ -2028,6 +2056,9 @@ def _github_filed_by(body: str, author: str, submitter: str) -> str:
     for filer, marker in _FILER_MARKERS:
         if marker.search(body):
             return filer
+    declared = _FILER_DECLARED.search(body)
+    if declared:
+        return declared.group(1)
     if submitter:
         return submitter
     if author.casefold() == "amirfish1":
