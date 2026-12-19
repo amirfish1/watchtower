@@ -97,6 +97,7 @@ def test_github_issue_author_maps_to_github_author(tmp_path, monkeypatch):
     ("[senior-review:followup:BECKY-4700:2]", "senior review"),
     ("<!-- owner-chat-review key=abc123 -->", "owner chat review"),
     ("Found by the 2026-12-18 Opus read of every owner conversation from", "owner chat review"),
+    ("Claude Duet ran a Becky owner-chat audit (duet-bridge task DUET-26, started 2026-12-19).", "Claude Duet"),
     ("<!-- filed-by: nightly-sweeper -->", "nightly-sweeper"),
     ("text <!-- filed-by: inline -->", "unknown (via amirfish1 token)"),
     ("<!-- filed-by: -->", "unknown (via amirfish1 token)"),

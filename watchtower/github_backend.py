@@ -127,6 +127,9 @@ _FILER_MARKERS = (
         r"^(?:<!--[ \t]*owner-chat-review[ \t]+key=\S|Found by the \S+ Opus read of every owner conversation\b)",
         re.M,
     )),
+    ("Claude Duet", re.compile(
+        r"^Claude Duet ran an? [^\r\n]*\(duet-bridge task DUET-\d+", re.M
+    )),
     ("Becky deep auditor", re.compile(
         r"^<!--[ \t]*becky-deep-audit[ \t]+fp=[a-f0-9]+", re.I | re.M
     )),
