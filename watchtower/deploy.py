@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -16,6 +17,9 @@ from typing import Any, Dict, List
 # per cause instead of every daemon tick (WT-18).
 STATE_FILE = Path.home() / ".watchtower" / "deploy-state.json"
 _HISTORY_DEPTH = 300
+# A worker caught mid-edit or between commit and push clears the refusal within
+# minutes; only one that outlasts this is worth a ticket (OPS-2047).
+_ALERT_AFTER_S = 30 * 60
 
 
 def installed_root() -> str:
@@ -165,18 +169,22 @@ def _alert(st: Dict[str, Any], reason: str) -> str:
 
 
 def _refuse(st: Dict[str, Any], reason: str) -> Dict[str, Any]:
-    """Record a refusal; alert once per distinct cause."""
+    """Record a refusal (``wt status`` shows it at once); file a ticket once per
+    distinct cause, after the tree has been refusing for ``_ALERT_AFTER_S``."""
     cause = f"{reason}|{st.get('head')}|{st.get('origin_head')}"
     state = _load_state()
     prev = state.get("refused") or {}
+    now = datetime.now(timezone.utc)
+    # ``since`` spans the whole unbroken refusal, even as the cause changes.
+    since = prev.get("since") or now.isoformat(timespec="seconds")
     rec = {"reason": reason, "behind": st.get("behind"), "cause": cause,
-           "since": prev.get("since") if prev.get("cause") == cause else None,
+           "since": since,
            "alerted_ref": prev.get("alerted_ref", "") if prev.get("cause") == cause else ""}
-    if not rec["alerted_ref"]:
-        rec["alerted_ref"] = _alert(st, reason)
-        from datetime import datetime, timezone
-        rec["since"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if prev.get("cause") != cause:
         _log("DEPLOY_REFUSED", reason)
+    if (not rec["alerted_ref"]
+            and (now - datetime.fromisoformat(since)).total_seconds() >= _ALERT_AFTER_S):
+        rec["alerted_ref"] = _alert(st, reason)
     state["refused"] = rec
     _save_state(state)
     return {**st, "action": "refused", "reason": reason}

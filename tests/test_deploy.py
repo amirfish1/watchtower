@@ -62,15 +62,18 @@ def test_stale_revert_is_restored_and_synced(tmp_path, monkeypatch):
     assert deploy.warning_line() == ""
 
 
-def test_novel_edit_refuses_loudly_and_alerts_once(tmp_path, monkeypatch):
+def test_novel_edit_warns_at_once_and_alerts_once_after_grace(tmp_path, monkeypatch):
     alerts.clear()
     _, dev, inst = _setup(tmp_path, monkeypatch)
     _land(dev)
     (inst / "a").write_text("brand new work")
     assert deploy.sync()["action"] == "refused"
+    assert alerts == []                     # a worker mid-edit is not a ticket
+    assert "1 behind" in deploy.warning_line() and "refused" in deploy.warning_line()
+    monkeypatch.setattr(deploy, "_ALERT_AFTER_S", 0)   # the refusal has now lasted
+    assert deploy.sync()["action"] == "refused"
     assert deploy.sync()["action"] == "refused"
     assert len(alerts) == 1
-    assert "1 behind" in deploy.warning_line() and "refused" in deploy.warning_line()
     assert (inst / "a").read_text() == "brand new work"
     (inst / "a").write_text("1")
     assert deploy.sync()["action"] == "moved"
