@@ -6498,3 +6498,86 @@ def test_renudge_rechecks_depth_before_delivery(wt, monkeypatch):
     assert wt.workers._renudge_idle_workers(
         "Q", live, set(), now=1000.0, depth=1, depth_fn=lambda: 0) == 0
     assert calls == []
+
+
+# --- one-off run workers end once their ticket leaves their hands ----------
+
+def _run_once_worker(wt, ref, *, kind=""):
+    proc = _spawn_sleeper()
+    rec = wt.workers.record_worker(
+        proc.pid, "Q", "claude", f"q-once-{proc.pid}",
+        str(wt.tmp), str(wt.tmp / f"{proc.pid}.log"), ref=ref, kind=kind,
+    )
+    return rec, proc
+
+
+def _stop(proc):
+    try:
+        proc.terminate()
+        proc.wait()
+    except Exception:
+        pass
+
+
+def test_finished_run_once_worker_is_ended(wt):
+    ref = wt.q.enqueue(project="Q", note="one-off")["ref"]
+    rec, proc = _run_once_worker(wt, ref)
+    try:
+        wt.q.claim_by_ref(ref, rec["worker_id"])
+        # Still holding its claim: stays up.
+        assert wt.workers.end_finished_run_once_workers(quiet_s=0) == []
+        wt.q.close(ref, rec["worker_id"], resolution={"summary": "done"})
+        actions = wt.workers.end_finished_run_once_workers(quiet_s=0)
+        assert [(a["worker_id"], a["action"]) for a in actions] == [
+            (rec["worker_id"], "sigterm")]
+        assert actions[0]["ref"] == ref
+        assert _wait_gone(proc.pid)
+    finally:
+        _stop(proc)
+
+
+def test_run_once_worker_waits_for_quiet_period(wt):
+    ref = wt.q.enqueue(project="Q", note="one-off")["ref"]
+    rec, proc = _run_once_worker(wt, ref)
+    try:
+        wt.q.claim_by_ref(ref, rec["worker_id"])
+        wt.q.close(ref, rec["worker_id"], resolution={"summary": "done"})
+        assert wt.workers.end_finished_run_once_workers(quiet_s=3600) == []
+        assert wt.workers._pid_alive(proc.pid)
+    finally:
+        _stop(proc)
+
+
+def test_unclaimed_open_ticket_keeps_run_once_worker(wt):
+    """Not yet claimed (or sent back): the run may still need to claim it."""
+    ref = wt.q.enqueue(project="Q", note="one-off")["ref"]
+    rec, proc = _run_once_worker(wt, ref)
+    try:
+        assert wt.workers.end_finished_run_once_workers(quiet_s=0) == []
+        assert wt.workers._pid_alive(proc.pid)
+    finally:
+        _stop(proc)
+
+
+def test_taken_over_ticket_ends_run_once_worker(wt):
+    ref = wt.q.enqueue(project="Q", note="one-off")["ref"]
+    rec, proc = _run_once_worker(wt, ref)
+    try:
+        wt.q.claim_by_ref(ref, "someone-else")
+        actions = wt.workers.end_finished_run_once_workers(quiet_s=0)
+        assert [a["reason"] for a in actions] == ["taken_over"]
+        assert _wait_gone(proc.pid)
+    finally:
+        _stop(proc)
+
+
+def test_adhoc_stage_session_is_not_ended_by_run_once_sweep(wt):
+    ref = wt.q.enqueue(project="Q", note="one-off")["ref"]
+    rec, proc = _run_once_worker(wt, ref, kind="adhoc")
+    try:
+        wt.q.claim_by_ref(ref, "w1")
+        wt.q.close(ref, "w1", resolution={"summary": "done"})
+        assert wt.workers.end_finished_run_once_workers(quiet_s=0) == []
+        assert wt.workers._pid_alive(proc.pid)
+    finally:
+        _stop(proc)

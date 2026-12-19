@@ -3911,6 +3911,133 @@ def reap_released_workers(
     return actions
 
 
+# A one-off run (RUN_ONCE_GOAL_TEMPLATE) is told to stop after its ticket, but
+# its engine keeps reading the stdin FIFO, so the process outlived the work by
+# RELEASE_IDLE_S + RELEASED_TTL_S (~90 min). Once its ticket has left its hands
+# it can never claim anything else, so end it after a short quiet period that
+# lets the final summary flush.
+FINISHED_RUN_ONCE_QUIET_S = 60
+_RUN_ONCE_FINISHED_STATUSES = ("closed", "in_review", "awaiting_release")
+
+
+def _run_once_finished(worker_id: str, item: Optional[Dict[str, Any]]) -> str:
+    """Why a ref-bound run is finished with its ticket, or "" if it is not.
+
+    A missing ticket fails closed. An open, unclaimed ticket is not finished:
+    the worker may not have claimed it yet, or it was sent back."""
+    if not item:
+        return ""
+    status = str(item.get("status") or "")
+    if status in _RUN_ONCE_FINISHED_STATUSES:
+        return status
+    holder = str(item.get("claimed_by") or "")
+    if holder and holder != worker_id and status != "open":
+        return "taken_over"
+    return ""
+
+
+def end_finished_run_once_workers(
+    quiet_s: float = FINISHED_RUN_ONCE_QUIET_S,
+    kill_grace_s: float = _RELEASED_KILL_GRACE_S,
+    now: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """End one-off ticket workers whose ticket is no longer theirs to work.
+
+    Applies to queue workers launched for one ``ref`` (not ``kind == "adhoc"``
+    stage sessions such as verifiers). The ticket must be closed, in review,
+    awaiting release, or claimed by a different worker; the worker must be
+    quiet for ``quiet_s`` and own no fresh park. Sends SIGTERM, then SIGKILL
+    ``kill_grace_s`` later, and drops the stop sentinel once it is dead.
+    Unknown queue state or pid identity fails closed.
+    """
+    from . import queue as _q
+    clock = time.time if now is None else (lambda: float(now))
+    now = clock()
+    candidates: Dict[str, List[Dict[str, Any]]] = {}
+    for w in list_workers(prune=False):
+        if (not w.get("alive") or not w.get("ref")
+                or w.get("kind") == "adhoc" or w.get("gc_skipped")):
+            continue
+        candidates.setdefault(str(w.get("queue") or ""), []).append(w)
+    if not candidates:
+        return []
+    # Read queues before taking workers.lock (queue -> workers lock order).
+    finished: Dict[str, Dict[str, Any]] = {}
+    for queue_name, rows in candidates.items():
+        if not queue_name:
+            continue
+        try:
+            items = _q.list_items(project=queue_name, fresh=True, strict=True)
+        except Exception:
+            continue
+        by_ref = {str(it.get("ref") or ""): it for it in items}
+        for w in rows:
+            wid = str(w.get("worker_id") or "")
+            reason = _run_once_finished(wid, by_ref.get(str(w.get("ref"))))
+            if not reason:
+                continue
+            if _activity_evidence(w)["effective"]["age_s"] < quiet_s:
+                continue  # let the closing turn finish writing
+            finished[wid] = {"reason": reason, "ref": str(w.get("ref"))}
+    if not finished:
+        return []
+    park_owners = _fresh_park_owners(now)
+    actions: List[Dict[str, Any]] = []
+    stamp = lambda: datetime.fromtimestamp(clock(), timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+    with _WorkersFileLock():
+        data = _load()
+        changed = False
+        handled: Set[tuple] = set()
+        for row in data["workers"]:
+            wid = str(row.get("worker_id") or "")
+            info = finished.get(wid)
+            if not info or row.get("gc_skipped") or wid in park_owners:
+                continue
+            pid = int(row.get("pid", 0) or 0)
+            if (wid, pid) in handled or not _pid_alive(pid):
+                continue
+            kill_sent_at = str(row.get("gc_kill_sent_at") or "")
+            if kill_sent_at and _iso_age_s(kill_sent_at, now) < kill_grace_s:
+                continue
+            identity = _worker_pid_identity(row, pid)
+            if identity == "unknown":
+                continue
+            if identity == "mismatch":
+                row["gc_skipped"] = "pid_reused"
+                changed = True
+                continue
+            handled.add((wid, pid))
+            action = "sigkill" if kill_sent_at else "sigterm"
+            scope = _signal_worker(pid, 9 if kill_sent_at else 15)
+            if kill_sent_at:
+                _cleanup_stop_signal(wid)
+            else:
+                row["gc_kill_sent_at"] = stamp()
+                row.setdefault("released_at", row["gc_kill_sent_at"])
+                changed = True
+            actions.append({
+                "worker_id": wid, "queue": str(row.get("queue") or ""),
+                "pid": pid, "ref": info["ref"], "reason": info["reason"],
+                "action": action, "scope": scope,
+            })
+        if changed:
+            _save(data)
+    if actions:
+        try:
+            from .queue import _log_many
+            _log_many([
+                ("RUN_ONCE_ENDED",
+                 f"worker {a['worker_id']} pid {a['pid']} {a['action']} "
+                 f"{a['scope']}: one-off run for {a['ref']} is done "
+                 f"({a['reason']})", a["queue"])
+                for a in actions
+            ])
+        except Exception:
+            pass
+    return actions
+
+
 def _load_worker_session_ledger() -> List[str]:
     """Return the de-duped, ordered list of worker session_ids from the ledger.
 
@@ -8240,6 +8367,10 @@ def _reconcile_once_locked(dry_run: bool = False,
         # design, so this is the only path that ever collects them.
         try:
             result["reaped"] = reap_released_workers()
+        except Exception:
+            pass
+        try:
+            result["run_once_ended"] = end_finished_run_once_workers()
         except Exception:
             pass
         try:
