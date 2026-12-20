@@ -1329,3 +1329,28 @@ def test_eve_private_resolution_accepts_direct_owner_stop_answers(wt, tmp_path):
         with pytest.raises(ValueError, match="final customer delivery"):
             q.close(bad_ref)
         assert q.get(bad_ref)["status"] == "open"
+
+
+def test_eve_direct_findings_report_preserves_named_outbound_hold(wt, tmp_path):
+    from watchtower.eve_delivery import close_basis
+
+    q = wt.q
+    instruction = ("[Q123:check] Do NOT message Alex. Check the records, "
+                   "keep the outbound hold to Alex intact, and report what files were found and matched.")
+    answer = dict(event="answer", by={"kind": "human"}, text=instruction)
+    for history in (
+        [dict(answer, by={"kind": "worker"})],
+        [dict(answer, text=instruction.replace("to Alex", "to Sam"))],
+        [dict(answer, text=instruction.split(", and report")[0])],
+        [dict(answer, text=instruction + " Then send Alex the result.")],
+        [dict(answer, text=instruction.replace("Check", "Message covers this ticket. Check"))],
+        [answer, dict(answer, text="Wait for my review.")],
+    ):
+        ref, _ = _eve_fixture(q, tmp_path, title="Check files", history=history)
+        with pytest.raises(ValueError, match="final customer delivery"):
+            q.close(ref)
+
+    ref, _ = _eve_fixture(q, tmp_path, title="Check files", history=[answer])
+    assert close_basis(q._db_path(), q.get(ref)) == "private"
+    assert q.close(ref)["status"] == "closed"
+    assert not (tmp_path / "whatsapp-outbox.jsonl").read_text()

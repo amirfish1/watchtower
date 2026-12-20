@@ -253,6 +253,21 @@ def _is_direct_human_answer(event):
             and by.get("worker") in (None, "", "ccc"))
 
 
+def _held_findings_report(text):
+    """A named no-message order must be reaffirmed in the final reporting instruction."""
+    low = " ".join(text.lower().split())
+    if "covers this ticket" in low:
+        return False
+    order = re.match(r"(?:\[q\d+:[a-z0-9-]+\] )?do not message ([\w'-]+)\. ", low)
+    if not order:
+        return False
+    recipient = re.escape(order.group(1))
+    return bool(re.search(
+        rf"(?:^|[.,] )keep the outbound hold to {recipient} intact,? and report "
+        r"what [\w -]+ (?:was|were) found(?: and matched)?\.?$", low,
+    ))
+
+
 def _private_resolution(ticket):
     """Direct human stop/no-outreach answer, or same [Qtag] on a worker-free human comment and routed answer."""
     history = ticket.get("history") or []
@@ -279,7 +294,14 @@ def _private_resolution(ticket):
             human.update(tags)
         elif event.get("event") == "answer":
             answered.update(tags)
-    return bool(human & answered)
+    if human & answered:
+        return True
+    # Only the latest direct answer can authorize a findings report under hold.
+    for event in reversed(history[start:]):
+        if isinstance(event, dict) and _is_direct_human_answer(event):
+            text = event.get("text")
+            return isinstance(text, str) and _held_findings_report(text)
+    return False
 
 
 def _left_out_matches(text, title):
