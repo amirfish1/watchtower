@@ -1113,7 +1113,10 @@ def cmd_add(args: argparse.Namespace) -> int:
     if result:
         print(json.dumps({"ok": False, "error": "ticket add failed; see stderr"}))
     else:
-        _print_item(q.get(args._created_ref))
+        item = q.get(args._created_ref)
+        if item and getattr(args, "_related_warnings", None):
+            item = dict(item, related_warnings=args._related_warnings)
+        _print_item(item)
     return result
 
 
@@ -1199,6 +1202,14 @@ def _cmd_add(args: argparse.Namespace) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 1
     args._created_ref = item["ref"]
+    try:
+        from . import related
+        args._related_warnings = related.filing_matches(item)
+        for hit in args._related_warnings:
+            title = " ".join((hit["title"] or "(untitled)").split())
+            print(f"Possible duplicate: {hit['ref']} [{hit['status']}] {title}", file=sys.stderr)
+    except Exception as exc:
+        print(f"[watchtower] duplicate check unavailable: {exc}", file=sys.stderr)
     print(f"FILED: {_display_ref(item)}  {item.get('title') or item.get('note','')}"
           + (f"  [deep, {item.get('budget_min')}m budget]" if q.is_deep(item) else ""))
     print("  you'll be notified" if getattr(args, "subscribe", False) else

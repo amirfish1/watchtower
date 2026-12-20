@@ -1787,6 +1787,11 @@ def timeline(item: Dict[str, Any]) -> List[Dict[str, Any]]:
             "text": f"[{item.get('history_base') or 0} earlier entries archived; "
                     f"unresolved: {state.get('err') or 'unknown'}]"})
 
+    if item.get("github_repo") and item.get("ref"):
+        from . import related
+        for note in related.github_rechecks(item["ref"]):
+            _add_timeline_event(events, note)
+
     hist = item.get("history")
     if isinstance(hist, list):
         for raw in hist:
@@ -2066,6 +2071,12 @@ def _notify_ticket_event(
     """
     if not item or not event:
         return
+    if event == "closed" and item.get("status") == "closed":
+        try:
+            from . import related
+            related.flag_waiting_siblings(item)
+        except Exception as exc:
+            _log("RELATED_RECHECK_FAILED", f"{item.get('ref')}: {exc}")
     if event in ("needs_input", "awaits_decision") and (current_wait(item) or {}).get("on") == "dependency":
         return  # Legacy dependency blocks never ask anyone a question.
     try:

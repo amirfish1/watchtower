@@ -443,3 +443,99 @@ def test_parser_and_json_claim_include_related(wt_env, monkeypatch, capsys):
     out = json.loads(capsys.readouterr().out)
     assert out["related"]["hits"][0]["ref"] == "A-1"
     assert "item" not in out["related"]["hits"][0]
+
+
+def parked_voucher(origin="worker"):
+    ticket = q.enqueue(project="A", title="Voucher recovery", note="missing voucher")
+    q.claim_by_ref(ticket["ref"], "first")
+    return q.block(ticket["ref"], session_id="first", question="Allow recovery?", wait_on="owner", origin=origin)
+
+
+def test_add_warns_without_refresh_or_duplicate_rejection(capsys, monkeypatch):
+    monkeypatch.setattr(related, "refresh", lambda *_: pytest.fail("no archive refresh"))
+    parked = parked_voucher()
+    args = ["add", "-q", "A", "--title", "Voucher recovery failure",
+            "--dedupe-key", "voucher", "--no-dispatch", "--json"]
+    for _ in range(2):
+        assert cli.main(args) == 0
+        output = capsys.readouterr()
+        result = json.loads(output.out)
+        assert result["ref"] == "A-2"
+        assert result["related_warnings"] == [
+            {key: parked[key] for key in ("ref", "title", "status")}]
+        assert "A-1 [awaiting_answer] Voucher recovery" in output.err
+    assert "related_warnings" not in q.get("A-2")
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_close_flags_wait_once_and_preserves_owner_question(confirmed):
+    parked = parked_voucher("system" if confirmed else "worker")
+    ticket = q.enqueue(project="A", title="Voucher recovery failure", note="missing voucher")
+    current = q.claim_by_ref(ticket["ref"], "second")
+    if confirmed:
+        related.confirm(current, parked, "in-progress", "same voucher", "second")
+    else:
+        related.lookup(current, worker="second")
+    for attempt in range(2):
+        if attempt:
+            q.reopen(ticket["ref"], reason="more work")
+            current = q.claim_by_ref(ticket["ref"], "second")
+            if not confirmed:
+                related.lookup(current, worker="second")
+        q.close(ticket["ref"], session_id="second",
+                resolution={"summary": "Restored vouchers", "commit": "abc1234"})
+        after = q.get(parked["ref"])
+        for field in ("needs_input", "status", "wait", "block_question", "answers", "blocked_at"):
+            assert after.get(field) == parked.get(field)
+        notes = [h for h in after["history"] if h.get("related_close") == ticket["ref"]]
+        assert len(notes) == 1
+        note = notes[0]
+        assert note["event"] == "comment" and note["by"]["kind"] == "system"
+        assert note["recheck"] and "Restored vouchers" in note["text"]
+        assert "abc1234" in note["text"] and ticket["ref"] in note["text"]
+
+
+def test_add_survives_recall_failure(monkeypatch, capsys):
+    def broken(_):
+        raise sqlite3.OperationalError("busy")
+    monkeypatch.setattr(related, "filing_matches", broken)
+    assert cli.main(["add", "-q", "A", "--title", "Recovery", "--json", "--no-dispatch"]) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)["ref"] == "A-1"
+    assert "duplicate check unavailable" in output.err
+
+
+def test_github_match_and_private_recheck_timeline(monkeypatch):
+    config.set_backend("GH", "github")
+    config.set_github_repo("GH", "fixture/tickets")
+    raw = dict(number=7, body="voucher", state="OPEN", title="Voucher recovery", labels=[],
+               createdAt=iso(time.time()-100), updatedAt=iso(time.time()))
+    gh._GH_LIST_CACHE_FILE.write_text(json.dumps({"fixture/tickets:open": {"at": time.time(), "data": [raw]}}))
+    source = item("A-1", "Voucher recovery")
+    related.lookup(source, worker="w")
+    assert related.filing_matches(source)[0]["ref"] == "GH-7"
+    sibling = dict(ref="GH-7", github_repo="fixture/tickets", status="open",
+                   needs_input=True, wait={"on": "owner"})
+    monkeypatch.setattr(q, "get", lambda ref: sibling)
+    source["history"] = [{"text": related.LINK_MARKER + json.dumps(dict(ref="GH-7", kind="in-progress"))}]
+    source.update(status="closed", resolution={"summary": "Recovered vouchers"})
+    for _ in range(2):
+        related.flag_waiting_siblings(source)
+    assert [h.get("related_close") for h in q.timeline(sibling) if h.get("recheck")] == ["A-1"]
+
+
+def test_related_feedback_waits_for_review_and_skips_resolved_questions(monkeypatch):
+    monkeypatch.setattr(q, "_notify_review", lambda *args: None)
+    parked = parked_voucher()
+    other = parked_voucher()
+    ticket = q.enqueue(project="A", title="Voucher recovery", note="missing voucher", gates=["review"])
+    current = q.claim_by_ref(ticket["ref"], "second")
+    related.lookup(current, worker="second")
+    assert cli.main(["close", ticket["ref"], "--worker", "second", "--no-code",
+                     "--summary", "Recovered vouchers", "--related-feedback", "useful"]) == 0
+    assert q.get(ticket["ref"])["status"] == "in_review"
+    assert not any(h.get("recheck") for h in q.get(parked["ref"])["history"])
+    q.close(other["ref"], force=True)
+    q.accept(ticket["ref"], by="reviewer")
+    assert any(h.get("recheck") for h in q.get(parked["ref"])["history"])
+    assert not any(h.get("recheck") for h in q.get(other["ref"])["history"])

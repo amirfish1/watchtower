@@ -165,7 +165,7 @@ def cached_tickets():
                         continue
                 body, meta = gh._split_body(str(raw.get("body") or ""))
                 ref = f"{project}-{raw['number']}"
-                it = dict(meta, ref=ref, project=project, title=raw.get("title") or "",
+                it = dict(meta, ref=ref, project=project, github_repo=repo, title=raw.get("title") or "",
                           text=body, comments=raw.get("comments") or [],
                           created_at=raw.get("createdAt"), updated_at=raw.get("updatedAt"),
                           closed_at=raw.get("closedAt"), url=raw.get("url") or "",
@@ -185,6 +185,10 @@ def connect(path=None):
     path.touch(mode=0o600, exist_ok=True)
     path.chmod(0o600)
     conn = sqlite3.connect(path, timeout=0.25)
+    return _schema(conn)
+
+
+def _schema(conn):
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript("""
@@ -194,6 +198,8 @@ def connect(path=None):
         CREATE VIRTUAL TABLE IF NOT EXISTS recall USING fts5(
           title, text, tokenize='porter unicode61');
         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS rechecks (
+          ref TEXT, source TEXT, event TEXT, PRIMARY KEY(ref, source));
         CREATE TABLE IF NOT EXISTS exposures (
           ref TEXT, worker TEXT, at TEXT, hits TEXT, PRIMARY KEY(ref, worker, at));
     """)
@@ -259,7 +265,8 @@ def refresh(conn):
             if row["ref"] not in seen:
                 conn.execute("DELETE FROM recall WHERE rowid=?", (row["id"],))
                 conn.execute("DELETE FROM docs WHERE id=?", (row["id"],))
-        for key, value in (("sources", stamp), ("coverage", json.dumps(coverage)),
+        active_github = [it["ref"] for it in items if it.get("github_repo") and it.get("status") != "closed"]
+        for key, value in (("sources", stamp), ("active_github", json.dumps(active_github)), ("coverage", json.dumps(coverage)),
                            ("refreshed_at", str(time.time()))):
             conn.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (key, value))
     return coverage
@@ -303,6 +310,143 @@ def search(conn, item, *, limit=10, at=None):
     return [dict(ref=r["ref"], kind=r["kind"], title=r["title"],
                  status=json.loads(r["payload"]).get("status"), excerpt=r["excerpt"],
                  rank=r["rank"], item=json.loads(r["payload"])) for r in rows]
+
+
+def filing_matches(item):
+    """Rank only active rows. Never refresh the archive or call a model on add."""
+    from . import queue as q
+
+    def active():
+        db = q._db_path()
+        if db.exists():
+            with _readonly(db) as local:
+                for row in local.execute("SELECT item_json FROM items WHERE status != 'closed'"):
+                    yield json.loads(row[0])
+        else:
+            path = q._resolve_store_path()
+            if path.exists():
+                yield from json.loads(path.read_text()).get("items", [])
+        if index_path().exists():
+            try:
+                with _readonly(index_path()) as snapshot:
+                    for row in snapshot.execute("""
+                        SELECT payload FROM docs WHERE ref IN
+                        (SELECT json_each.value FROM meta, json_each(meta.value)
+                         WHERE meta.key='active_github')"""):
+                        yield json.loads(row[0])
+            except (sqlite3.Error, ValueError, OSError):
+                pass  # Local matches still work during a snapshot outage.
+
+    with _schema(sqlite3.connect(":memory:")) as conn:
+        for other in active():
+            if other.get("status") == "closed" or other["ref"] == item["ref"]:
+                continue
+            # A small live projection also catches back-to-back filings before
+            # claim recall refreshes. Long-standing open questions stay eligible.
+            status = "awaiting_answer" if other.get("needs_input") else other.get("status")
+            upsert(conn, other["ref"], "ticket", 0, time.time(), other.get("title") or "",
+                   full_text(other), {"status": status})
+        return [{k: hit[k] for k in ("ref", "status", "title")}
+                for hit in search(conn, item, limit=3)]
+
+
+def _waiting(item):
+    from . import queue as q
+    return (item and item.get("status") != "closed" and
+            (item.get("status") == q.PARKED_STATUS or
+             (q.current_wait(item) or {}).get("on") == "owner"))
+
+
+def _exposed(item):
+    if not index_path().exists():
+        return set()
+    with _readonly(index_path()) as conn:
+        rows = conn.execute("SELECT hits FROM exposures WHERE ref=? AND at=?",
+                            (item["ref"], item.get("claimed_at") or ""))
+        return {ref for row in rows for ref in json.loads(row[0])}
+
+
+def flag_waiting_siblings(item):
+    """Advisory only. Never answer, release, or confirm a similarity match."""
+    from . import queue as q
+
+    confirmed = {link["ref"] for link in links(item) if link["kind"] != "unrelated"}
+    refs = confirmed.copy()
+    try:
+        refs.update(_exposed(item))
+    except (sqlite3.Error, OSError, ValueError):
+        pass  # Confirmations survive a missing or damaged recall index.
+    refs.discard(item["ref"])
+    if not refs:
+        return
+    res = item.get("resolution") or {}
+    if isinstance(res, str):
+        res = {"summary": res}
+    summary = " ".join(str(res.get("summary") or "").split())[:800]
+    commit = res.get("commit") or ""
+    source = item["ref"]
+
+    def event(ref):
+        basis = "confirmed link" if ref in confirmed else "possible match"
+        proof = f" ({commit})" if commit else ""
+        return dict(event="comment", by={"kind": "system"}, at=q._now_iso(),
+                    related_close=source, recheck=True, commit=commit,
+                    text=f"Re-check this question before answering. {source} closed{proof} "
+                         f"({basis}). {summary}")
+
+    local = set()
+    for ref in refs:
+        if q._github_backend_for_project(q._project_from_ident(ref)) is None:
+            local.add(ref)
+            continue
+        # Keep potentially private cross-queue summaries off GitHub. Surface a
+        # host-local event in the same timeline as remote issue history.
+        try:
+            if ref not in confirmed:
+                with _readonly(index_path()) as snapshot:
+                    row = snapshot.execute("SELECT payload FROM docs WHERE ref=?", (ref,)).fetchone()
+                    if row and not _waiting(json.loads(row[0])):
+                        continue
+            if _waiting(q.get(ref)):
+                with connect() as conn:
+                    conn.execute("INSERT OR IGNORE INTO rechecks VALUES(?,?,?)",
+                                 (ref, source, json.dumps(event(ref))))
+        except Exception as exc:
+            q._log("RELATED_RECHECK_FAILED", f"{source} -> {ref}: {exc}")
+    if not local:
+        return
+    # Avoid acquiring the queue writer for ordinary hits on closed tickets.
+    if q._db_path().exists():
+        with _readonly(q._db_path()) as db:
+            if not any(_waiting(json.loads(row[0])) for ref in local for row in
+                       db.execute("SELECT item_json FROM items WHERE ref=? AND status!='closed'", (ref,))):
+                return
+    with q._FileLock(q._lock_path()):
+        data = q._load_unlocked()
+        changed = False
+        for other in data["items"]:
+            ref = other.get("ref")
+            if ref not in local or not _waiting(other):
+                continue
+            if any(h.get("related_close") == source for h in other.get("history") or []):
+                continue
+            note = event(ref)
+            q._append_history(other, **note)
+            other["updated_at"] = note["at"]
+            changed = True
+        if changed:
+            q._save_unlocked(data)
+
+
+def github_rechecks(ref):
+    if index_path().exists():
+        try:
+            with _readonly(index_path()) as conn:
+                return [json.loads(row[0]) for row in conn.execute(
+                    "SELECT event FROM rechecks WHERE ref=?", (ref,))]
+        except (sqlite3.Error, ValueError, OSError):
+            pass
+    return []
 
 
 def lookup(item, *, limit=10, worker=""):

@@ -6,6 +6,24 @@ and resolutions; it does not invoke gh or a model. The first result is a
 candidate, not evidence that a fix shipped. See the worker runbook for triage,
 confirmation, repeat handling and close feedback.
 
+## Filing and closing (WT-168)
+
+After filing, `wt add` prints up to three possible duplicates to stderr.
+With `--json`, matches also appear in `related_warnings` as objects with
+`ref`, `status` and `title`. This search uses active local tickets and the
+latest indexed GitHub snapshot. It skips the archive refresh and Jev.
+An unavailable search leaves filing and exact `--dedupe-key` reuse intact.
+
+On final close, WatchTower checks the current claim's search results and
+confirmed links for questions still awaiting an answer or owner decision.
+A system comment with `recheck: true` and `related_close` identifies the
+first close for that pair, including its summary and commit when present.
+Reopening and closing again preserves the original note. Review the scope
+and evidence before answering. The suggestion grants no approval and leaves
+the question and wait intact. For GitHub siblings, `wt find` shows the event
+in the local timeline on the closing host. It lives in `related.db` so private
+summaries stay off GitHub. Removing that database clears these local events.
+
 ## Design and operating limits
 
 The owner selected all queues, open and closed tickets, a roughly 30-day
