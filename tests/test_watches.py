@@ -1048,3 +1048,24 @@ def test_receipt_may_be_one_pretty_printed_object(tmp_path):
         '{\n  "status": "pending",\n  "real_data": false,\n  "evidence": "waiting"\n}\n')
     result = watches._execute(dict(command="cat receipt.json", cwd=str(tmp_path)))
     assert result == dict(status="pending", real_data=False, evidence="waiting")
+
+
+def test_verifier_gets_pending_watch_before_scheduler_binding(env, tmp_path):
+    from watchtower import stages
+
+    q, cli, _, _, name = env
+    check(tmp_path)
+    ref = q.enqueue(project=name, note="Confirm next natural event", source="test",
+                    gates=["verify"])["ref"]
+    q.claim_by_ref(ref, "w1")
+    assert cli.main(["close", ref, "--worker", "w1", "--summary", "Prepared check",
+                     "--no-code", "--caveat", "No natural event yet", "--watch", "natural-check"]) == 0
+    item = q.get(ref)
+    assert item["status"] == "in_review"
+    goal = stages._goal(item, "verifier", token="", respawn=False, note="")
+    assert "Confirm next natural event" in goal and "No natural event yet" in goal
+    assert "natural-check" in goal and str(tmp_path) in goal
+    assert "pending" in goal and "--fail" in goal and "--pass" in goal
+    assert "WT-87" not in cli._verifier_goal(dict(item, resolution={}))
+    watches.sync([item])
+    assert not watches._load()["bindings"]
