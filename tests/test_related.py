@@ -503,6 +503,7 @@ def test_add_survives_recall_failure(monkeypatch, capsys):
     output = capsys.readouterr()
     assert json.loads(output.out)["ref"] == "A-1"
     assert "duplicate check unavailable" in output.err
+    assert not any(h["event"] == "filing_hint" for h in q.get("A-1")["history"])
 
 
 def test_github_match_and_private_recheck_timeline(monkeypatch):
@@ -539,3 +540,27 @@ def test_related_feedback_waits_for_review_and_skips_resolved_questions(monkeypa
     q.accept(ticket["ref"], by="reviewer")
     assert any(h.get("recheck") for h in q.get(parked["ref"])["history"])
     assert not any(h.get("recheck") for h in q.get(other["ref"])["history"])
+
+
+def test_filing_hints_count_once_per_new_ticket(capsys):
+    for project in ("A", "B"):
+        q.enqueue(project=project, title="Audit BYM Vercel crons", note="Vercel crons")
+    args = ["add", "-q", "OPS", "--title", "Audit BYM Vercel crons",
+            "--note", "Check apps/bookyourmat/vercel.json",
+            "--dedupe-key", "cron-audit", "--no-dispatch", "--json"]
+    for _ in range(2):
+        assert cli.main(args) == 0
+        output = capsys.readouterr()
+        result = json.loads(output.out)
+        refs = [hit["ref"] for hit in result["related_warnings"]]
+        assert set(refs) == {"A-1", "B-1"}
+        assert output.err.count("Possible duplicate:") == 2
+        assert "BYMOPS" in output.err
+        saved = q.get(result["ref"])
+        hints = [h for h in saved["history"] if h["event"] == "filing_hint"]
+        assert [(h["kind"], h["refs"]) for h in hints] == [
+            ("ops_scope", []), ("duplicate", refs)]
+        assert all(h["at"] == saved["created_at"] and h["by"] == {"kind": "system"}
+                   for h in hints)
+        plain = dict(saved, history=[h for h in saved["history"] if h not in hints])
+        assert q.exact_duplicate_key(saved) == q.exact_duplicate_key(plain) != ""

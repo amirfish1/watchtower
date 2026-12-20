@@ -5013,3 +5013,16 @@ def test_plain_labels_set_type_and_readiness_unless_metadata_does(tmp_path, monk
     items = {it["number"]: it for it in q.list_items(project="GHC")}
     assert [(items[n]["type"], items[n]["readiness"]) for n in range(1, len(cases) + 1)] == [
         (kind, readiness) for _, _, kind, readiness in cases]
+
+
+def test_filing_hints_survive_github_creation(tmp_path, monkeypatch):
+    _install_fake_gh(tmp_path, monkeypatch)
+    config, q = _reload_isolated(tmp_path, monkeypatch)
+    config.set_backend("GHI", "github")
+    config.set_github_repo("GHI", "test-owner/test-repo")
+    item = q.enqueue(project="GHI", note="Possible overlap",
+                     filing_hints={"duplicate": ["A-1", "B-2"]})
+    hints = [h for h in q.get(item["ref"])["history"] if h["event"] == "filing_hint"]
+    assert len(hints) == 1
+    assert hints[0]["kind"] == "duplicate" and hints[0]["refs"] == ["A-1", "B-2"]
+    assert hints[0]["at"] and hints[0]["by"] == {"kind": "system"}

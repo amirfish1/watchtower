@@ -3547,6 +3547,7 @@ class GitHubIssuesBackend:
         submitter_subscribed: bool = False,
         blocked_by: Optional[List[str]] = None,
         blocked_by_until_closed: Optional[List[str]] = None,
+        filing_hints: Optional[Dict[str, List[str]]] = None,
         depth_fields: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         note = _clip(note, 4000)
@@ -3582,7 +3583,8 @@ class GitHubIssuesBackend:
         }
         # The filing host's CCC node: workers on OTHER hosts block/close this
         # issue too, and need it to reach a bare submitter id (WATCHTOWER-42).
-        from .queue import _local_submitter_node
+        from .queue import _append_filing_hints, _local_submitter_node
+        _append_filing_hints(meta, filing_hints)
         submitter_node = _local_submitter_node(submitter)
         if submitter_node:
             meta["submitter_node"] = submitter_node

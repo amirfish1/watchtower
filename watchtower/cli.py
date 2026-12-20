@@ -1165,9 +1165,32 @@ def _cmd_add(args: argparse.Namespace) -> int:
     ticket_text = args.text or ""
     if customer_report and (note or ticket_text):
         ticket_text = f"Customer report reference: {customer_report}\n\n{ticket_text or note}"
+    args._queue_scope_warning = q.ops_scope_warning(
+        args.queue,
+        title=args.title or "",
+        note=note,
+        text=ticket_text,
+    )
+    # Compute once before the write so the warning and its audit share the
+    # same candidates. Keep the active-ticket scan outside the writer lock.
+    hints = {}
+    if args._queue_scope_warning:
+        hints["ops_scope"] = []
+    args._related_warnings = []
+    try:
+        from . import related
+        args._related_warnings = related.filing_matches({
+            "ref": "", "title": q._clip(args.title, 200), "note": q._clip(note, 4000),
+            "text": q._clip(ticket_text or note, 24000),
+        })
+        if args._related_warnings:
+            hints["duplicate"] = [hit["ref"] for hit in args._related_warnings]
+    except Exception as exc:
+        print(f"[watchtower] duplicate check unavailable: {exc}", file=sys.stderr)
     try:
         item = q.enqueue(
             project=args.queue,
+            filing_hints=hints,
             title=args.title or "",
             note=note,
             text=ticket_text,
@@ -1204,17 +1227,13 @@ def _cmd_add(args: argparse.Namespace) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 1
     args._created_ref = item["ref"]
-    args._queue_scope_warning = q.ops_scope_warning(
-        args.queue,
-        title=args.title or "",
-        note=note,
-        text=ticket_text,
-    )
     if args._queue_scope_warning:
         print(args._queue_scope_warning, file=sys.stderr)
     try:
-        from . import related
-        args._related_warnings = related.filing_matches(item)
+        # A dedupe-key retry may have matched the very ticket it reused.
+        if item["ref"] in hints.get("duplicate", []):
+            args._related_warnings = []
+            args._related_warnings = related.filing_matches(item)
         for hit in args._related_warnings:
             title = " ".join((hit["title"] or "(untitled)").split())
             print(f"Possible duplicate: {hit['ref']} [{hit['status']}] {title}", file=sys.stderr)

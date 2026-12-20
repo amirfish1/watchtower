@@ -2339,6 +2339,13 @@ def ops_scope_warning(project: str, *, title: str = "", note: str = "", text: st
     return ""
 
 
+def _append_filing_hints(item, hints):
+    """Store one event per warning category, only on initial creation."""
+    for kind, refs in (hints or {}).items():
+        _append_history(item, "filing_hint", by=_by("system"), at=item.get("created_at"),
+                        kind=kind, refs=refs)
+
+
 def enqueue(
     *,
     note: str,
@@ -2378,6 +2385,7 @@ def enqueue(
     placement: str = "",
     depth: str = "",
     budget_min: int = 0,
+    filing_hints: Optional[Dict[str, List[str]]] = None,
 ) -> Dict[str, Any]:
     """Append a new ``open`` item and return it (with its assigned ref).
 
@@ -2477,6 +2485,7 @@ def enqueue(
             blocked_by=blocked_by,
             blocked_by_until_closed=blocked_by_until_closed,
             depth_fields=_depth_fields(depth, budget_min),
+            filing_hints=filing_hints,
         )
         if gates:
             # OPS-204: the gates go to this host's sidecar once the issue exists.
@@ -2514,6 +2523,7 @@ def enqueue(
             gates=gates, accept_line=accept_line, assessment_origin=assessment_origin,
             placement=placement, depth=depth, budget_min=budget_min,
             dependency_items=dependencies, blocked_by_until_closed=blocked_by_until_closed)
+        _append_filing_hints(saved, filing_hints)
         saved["client_id"] = client_id
         if dedupe_key:
             saved["dedupe_key"] = dedupe_key
@@ -6136,12 +6146,14 @@ def exact_duplicate_key(item: Dict[str, Any]) -> str:
     Only filing identity/times may differ. Keep complete text, punctuation,
     Unicode, source context, attachments, acceptance criteria and unknown
     fields: an unfamiliar field is not evidence that it is safe to discard.
-    Discussion and prior work are not automatically merged.
+    Discussion and prior work are not automatically merged. Advisory filing
+    hints can differ even for identical submissions as the active queue changes.
     """
     if (item.get("status") != "open" or item.get("claimed_by")
             or item.get("needs_input") or item.get("pending_answer")
             or item.get("duplicate_of") or group_role(item)
-            or any(h.get("event") != "filed" for h in item.get("history", []))):
+            or any(h.get("event") not in ("filed", "filing_hint")
+                   for h in item.get("history", []))):
         return ""
     if not any(str(item.get(k) or "").strip() for k in ("title", "note", "text")):
         return ""
@@ -6149,7 +6161,7 @@ def exact_duplicate_key(item: Dict[str, Any]) -> str:
                "claimed_at", "closed_at", "history"}
     content = {k: v for k, v in item.items() if k not in ignored}
     filed = [{k: v for k, v in h.items() if k != "at"}
-             for h in item.get("history", [])]
+             for h in item.get("history", []) if h.get("event") == "filed"]
     return json.dumps({"content": content, "filed": filed,
                        "effective_gates": effective_gates(item)},
                       sort_keys=True, ensure_ascii=False)
