@@ -113,6 +113,42 @@ def test_confirmation_works_with_search_index_writer_and_does_not_duplicate(caps
     assert links[0]['ref'] == b['ref']
 
 
+def test_triage_uses_committed_snapshot_during_index_refresh_lock(capsys, monkeypatch):
+    saved = q.enqueue(project="A", note="voucher recovery")
+    query = q.enqueue(project="B", note="voucher recovery failure")
+    assert [hit["ref"] for hit in related.lookup(query)["hits"]] == [saved["ref"]]
+    newer = q.enqueue(project="C", note="voucher recovery failure")
+    monkeypatch.setattr(related, "triage", lambda item, hits: {
+        "reviewed": [hit["ref"] for hit in hits],
+    })
+    args = ["related", query["ref"], "--triage", "--json"]
+    with related.connect() as writer:
+        writer.execute("UPDATE meta SET value=? WHERE key='refreshed_at'",
+                       (str(time.time() - 61),))
+        writer.commit()
+        writer.execute("BEGIN IMMEDIATE")
+        assert cli.main(args) == 0
+        receipt = json.loads(capsys.readouterr().out)
+        assert receipt["triage"]["reviewed"] == [saved["ref"]]
+        assert "busy" in receipt["refresh_warning"]
+        assert receipt["refresh_warning"] in related_cli.render(receipt)
+        writer.rollback()
+
+    assert cli.main(args) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert set(receipt["triage"]["reviewed"]) == {saved["ref"], newer["ref"]}
+    assert "refresh_warning" not in receipt
+
+
+def test_triage_reports_index_lock_when_no_snapshot_exists(capsys):
+    query = q.enqueue(project="A", note="voucher recovery")
+    with related.connect() as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        assert cli.main(["related", query["ref"], "--triage", "--json"]) == 1
+        assert "database is locked" in capsys.readouterr().err
+        writer.rollback()
+
+
 def test_raw_github_full_body_and_metadata_resolution_not_clipped(tmp_path, monkeypatch):
     config.set_backend("GH", "github")
     config.set_github_repo("GH", "fixture/tickets")

@@ -307,18 +307,33 @@ def search(conn, item, *, limit=10, at=None):
 
 def lookup(item, *, limit=10, worker=""):
     started = time.monotonic()
+    refresh_warning = ""
     with connect() as conn:
-        coverage = refresh(conn)
+        try:
+            coverage = refresh(conn)
+        except sqlite3.OperationalError as exc:
+            primary_code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+            if (primary_code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                    or worker
+                    or not conn.execute("SELECT 1 FROM meta WHERE key='refreshed_at'").fetchone()):
+                raise
+            # Refresh rolled back any partial writes. WAL readers can use the
+            # last committed projection while a different process refreshes it.
+            coverage = _cached_coverage(conn)
+            refresh_warning = "Recall refresh was busy. Results use the last completed snapshot."
         hits = search(conn, item, limit=limit)
         if worker:
             conn.execute("INSERT OR REPLACE INTO exposures VALUES(?,?,?,?)",
                          (item["ref"], worker, item.get("claimed_at") or "",
                           json.dumps([h["ref"] for h in hits])))
-    return dict(hits=hits, coverage=coverage, elapsed_ms=round((time.monotonic()-started)*1000, 1),
+    result = dict(hits=hits, coverage=coverage, elapsed_ms=round((time.monotonic()-started)*1000, 1),
                 instructions="Run wt related REF --triage with Jev; inspect the evidence, then "
                 "record confirmed links with --confirm REF --kind KIND --evidence TEXT. "
                 "Candidates are suggestions, never proof of a shipped fix. At close pass "
                 "--related-feedback useful|not-useful (or unavailable when recall failed).")
+    if refresh_warning:
+        result["refresh_warning"] = refresh_warning
+    return result
 
 
 def commit_hits(item, limit=3):

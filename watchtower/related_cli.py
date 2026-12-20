@@ -20,6 +20,8 @@ def render(result):
         lines.append("  No matching tickets in the available snapshots.")
     if result.get("error"):
         lines.append("  Recall unavailable: " + result["error"])
+    if result.get("refresh_warning"):
+        lines.append("  " + result["refresh_warning"])
     missing = [c for c in result.get("coverage", []) if c.get("missing") or
                c.get("possibly_capped") or c.get("stale") or not c.get("comments_complete")]
     if missing:
