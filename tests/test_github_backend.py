@@ -904,6 +904,52 @@ def test_persisted_list_reparse_keeps_unchanged_lists_identical(tmp_path, monkey
     assert second["y:open"]["data"][0]["title"] == "b edited"
 
 
+def test_missing_checkout_does_not_pause_other_github_lists(tmp_path, monkeypatch):
+    _reload_isolated(tmp_path, monkeypatch)
+    from watchtower import github_backend as gh
+    backend = gh.GitHubIssuesBackend("GHI", repo="test/missing", repo_path=str(tmp_path / "missing"))
+    monkeypatch.setattr(backend, "_probe_list_change", lambda *args: (False, ""))
+    with pytest.raises(gh.GitHubBackendError, match="checkout missing"):
+        backend._list_issues("open", fresh=True)
+    assert not gh._gh_backoff_active()[0]
+
+
+def test_claim_repairs_stale_list_during_backoff(tmp_path, monkeypatch):
+    _install_fake_gh(tmp_path, monkeypatch)
+    config, q = _reload_isolated(tmp_path, monkeypatch)
+    from watchtower import github_backend as gh, health
+    repo = "test-owner/test-repo"
+    config.set_backend("GHI", "github")
+    config.set_github_repo("GHI", repo)
+    _drainable(config)
+    for note in ("live builder", "real work"):
+        q.enqueue(project="GHI", note=note, source="test")
+    assert len(q.list_items(project="GHI")) == 2
+    key = repo + ":open"
+    before = dict(gh._read_persisted_list_cache()[key])
+    assert q.claim_next("builder", project="GHI")["ref"] == "GHI-1"
+    # A full list started before verification finishes late. During a
+    # connectivity hold even fresh readers must use the shared snapshot.
+    gh._write_persisted_list_entry(key, before)
+    monkeypatch.setattr(gh, "_gh_backoff_active", lambda: (True, {}))
+    gh._LIST_CACHE.clear()
+    items = q.list_items(project="GHI")
+    assert items[0]["claimed_by"] == "builder"
+    assert health.queue_status("GHI", items)["claimable_depth"] == 1
+    entry = gh._read_persisted_list_cache()[key]
+    assert entry["stale"] and entry["at"] == before["at"]
+    assert "comments" not in next(row for row in entry["data"] if row["number"] == 1)
+    assert q.claim_next("other", project="GHI")["ref"] == "GHI-2"
+    gh._LIST_CACHE.clear()
+    health_row = health.queue_status("GHI", q.list_items(project="GHI"), stuck_minutes=0)
+    assert health_row["claimable_depth"] == 0
+    assert health_row["in_progress"] == 2
+    assert health_row["stuck_reason"] != "claimable"
+    assert q.release("GHI-2", session_id="other")["status"] == "open"
+    gh._LIST_CACHE.clear()
+    assert health.queue_status("GHI", q.list_items(project="GHI"))["claimable_depth"] == 1
+
+
 def test_claim_next_falls_through_stale_closed_candidate(tmp_path, monkeypatch):
     """OPS-841: a candidate that is open in the listing snapshot but already
     closed by the time claim_by_ref re-reads it (closed between list and

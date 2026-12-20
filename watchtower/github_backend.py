@@ -192,6 +192,10 @@ class GitHubBackendError(RuntimeError):
         self.cached = cached
 
 
+class _LocalLaunchError(GitHubBackendError):
+    """A local process failed to start. No request reached GitHub."""
+
+
 # `_list_issues` is on the hot path of a live dashboard (CCC polls
 # list_items() every few seconds per open conversation-list refresh) but each
 # GitHubIssuesBackend is a fresh, state-less instance per call (see
@@ -433,9 +437,55 @@ def _rewrite_persisted_list_cache(mutate, *, changed_repos=None) -> None:
 
 
 
+def _publish_claim_change(repo: str, issue: Dict[str, Any], started: float) -> None:
+    """Keep verified ownership visible even when list refresh is in backoff.
+
+    Only replace an existing open row. Leave list freshness, membership and
+    the next full refresh to the poller. Never persist view-only comments.
+    """
+    if issue.get("state") != "OPEN" or not issue.get("number"):
+        return
+    key = repo + ":open"
+
+    def owner(row):
+        meta = _split_body_shared(row.get("body") or "")[1]
+        meta = _issue_metadata_for_state(meta, "OPEN")
+        return meta.get("claimed_by"), meta.get("claimed_at")
+
+    entry = _read_persisted_list_cache().get(key) or {}
+    rows = entry.get("data") or []
+    old = next((r for r in rows if r.get("number") == issue["number"]), None)
+    if not old or owner(old) == owner(issue):
+        return
+    if (old.get("updatedAt") or "") > (issue.get("updatedAt") or ""):
+        return
+    replacement = {k: issue[k] for k in _LIST_JSON_FIELDS.split(",") if k in issue}
+
+    def mutate(data):
+        current = data.get(key) or {}
+        if float(current.get("fetched_at") or 0) > started:
+            return False
+        updated = list(current.get("data") or [])
+        # Recheck under lock in case another view or poll won the race.
+        if old not in updated:
+            return False
+        updated[updated.index(old)] = replacement
+        data[key] = dict(current, data=updated, stale=True, claim_observed_at=time.time())
+        private = _LIST_CACHE.get(key)
+        if private is not None:
+            _LIST_CACHE[key] = dict(private, data=updated, stale=True)
+        return True
+
+    _rewrite_persisted_list_cache(mutate, changed_repos={repo})
+
+
 def _write_persisted_list_entry(key: str, entry: Dict[str, Any], *, revalidated=False) -> None:
     def mutate(data: Dict[str, Any]) -> bool:
         old = data.get(key)
+        # An in-flight list must not undo a newer verified claim or release.
+        if isinstance(old, dict) and float(old.get("claim_observed_at") or 0) > float(
+                entry.get("fetched_at") or 0):
+            return False
         # A 304 only validates the list we probed. A concurrent fetch or
         # invalidation must not be overwritten by that older list.
         if revalidated and isinstance(old, dict) and (
@@ -2541,7 +2591,9 @@ class GitHubIssuesBackend:
                 **extra,
             )
         except FileNotFoundError as exc:
-            raise GitHubBackendError(
+            raise _LocalLaunchError(
+                f"GitHub checkout missing: {self.repo_path}"
+                if self.repo_path and not os.path.isdir(self.repo_path) else
                 "GitHub backend requires the gh CLI to be installed and on PATH"
             ) from exc
         except subprocess.TimeoutExpired as exc:
@@ -2583,7 +2635,9 @@ class GitHubIssuesBackend:
                     **extra,
                 )
             except FileNotFoundError as exc:
-                raise GitHubBackendError(
+                raise _LocalLaunchError(
+                    f"GitHub checkout missing: {self.repo_path}"
+                    if self.repo_path and not os.path.isdir(self.repo_path) else
                     "GitHub backend requires the gh CLI to be installed and on PATH"
                 ) from exc
             except subprocess.TimeoutExpired as exc:
@@ -3421,7 +3475,9 @@ class GitHubIssuesBackend:
             if own_marker:
                 _mark_poll_finished(self.repo)
                 own_marker = False
-            _record_gh_failure(str(exc))
+            # A missing checkout on one queue must not freeze every repo.
+            if not isinstance(exc, _LocalLaunchError):
+                _record_gh_failure(str(exc))
             prev_data = cached.get("data") if cached else None
             _LIST_CACHE[key] = {
                 # The stale data keeps its own validator; nothing probes with
@@ -3749,6 +3805,7 @@ class GitHubIssuesBackend:
         number = self._issue_number(ident)
         if number is None:
             return None
+        started = time.time()
         raw = self._run([
             "issue", "view", str(number),
             *self._repo_args(),
@@ -3760,6 +3817,11 @@ class GitHubIssuesBackend:
             raise GitHubBackendError("gh issue view returned invalid JSON") from exc
         if not isinstance(issue, dict) or not issue:
             return None
+        try:
+            _publish_claim_change(self.repo, issue, started)
+        except (OSError, ValueError, TypeError) as exc:
+            # A cache failure must never turn a verified claim into a retry.
+            _log_quota("claim_cache_error", repo=self.repo, error=type(exc).__name__)
         # Preserve full prose already paid for by this read. Recall never
         # fetches comments on claim; a snapshot failure must not break get().
         try:
