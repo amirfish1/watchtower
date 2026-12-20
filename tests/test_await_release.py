@@ -15,6 +15,9 @@ from tests.test_release_wait import repo  # noqa: F401
 
 @pytest.fixture(params=["file", "github"])
 def env(request, tmp_path, monkeypatch):
+    # The file case also reads and removes the GitHub list cache. Never
+    # inherit an earlier backend reload's HOME or the operator's live cache.
+    monkeypatch.setenv("WATCHTOWER_GH_LIST_CACHE_FILE", str(tmp_path / "gh-list-cache.json"))
     result = _load(tmp_path, monkeypatch, request.param)
     from watchtower import releases
     importlib.reload(releases)
