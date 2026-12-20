@@ -3552,6 +3552,7 @@ def _wait_extra(args: argparse.Namespace) -> Dict[str, str]:
     consequence, dependency ref host); {} when none was passed."""
     out = {"root": getattr(args, "wait_root", ""), "decide_by": getattr(args, "decide_by", ""),
            "consequence": getattr(args, "if_unanswered", ""),
+           "lane": getattr(args, "owner_lane", ""),
            "ref_host": getattr(args, "wait_ref_host", "")}
     return {k: str(v).strip() for k, v in out.items() if str(v or "").strip()}
 
@@ -3701,7 +3702,8 @@ def cmd_wait_on(args: argparse.Namespace) -> int:
         return 0
     w = item.get("wait") or {}
     who = w.get("actor") or w.get("ref") or ""
-    print(f"WAITING: {_display_ref(item)} on {w.get('on')}{(' — ' + who) if who else ''}")
+    lane = f" [{w['lane']}]" if w.get("lane") else ""
+    print(f"WAITING: {_display_ref(item)} on {w.get('on')}{lane}{(' — ' + who) if who else ''}")
     return 0
 
 
@@ -8641,6 +8643,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "flagged for a re-check; it is never treated as handled")
     s.add_argument("--if-unanswered", dest="if_unanswered", default="",
                    help="owner wait: what happens if nobody answers (a named consequence), or 'none'")
+    s.add_argument("--owner-lane", dest="owner_lane", default="",
+                   choices=["", "decision", "hands", "precondition", "reviewer"],
+                   help="owner wait lane: decision (default), hands (owner-only chore), precondition, or reviewer")
     s.add_argument("--json", action="store_true")
     _add_redundant_queue_flag(s)
     s.set_defaults(func=cmd_block)
@@ -8665,6 +8670,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "flagged for a re-check; it is never treated as handled")
     s.add_argument("--if-unanswered", dest="if_unanswered", default="",
                    help="owner wait: what happens if nobody answers (a named consequence), or 'none'")
+    s.add_argument("--owner-lane", dest="owner_lane", default="",
+                   choices=["", "decision", "hands", "precondition", "reviewer"],
+                   help="owner wait lane: decision (default), hands (owner-only chore), precondition, or reviewer")
     s.add_argument("--worker", default="", help="your worker id (blank = human)")
     s.add_argument("--json", action="store_true")
     _add_redundant_queue_flag(s)

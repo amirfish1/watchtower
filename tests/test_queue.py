@@ -1354,3 +1354,26 @@ def test_eve_direct_findings_report_preserves_named_outbound_hold(wt, tmp_path):
     assert close_basis(q._db_path(), q.get(ref)) == "private"
     assert q.close(ref)["status"] == "closed"
     assert not (tmp_path / "whatsapp-outbox.jsonl").read_text()
+
+
+def test_wait_owner_lanes_and_preserve_qtag(wt):
+    q = wt.q
+    for lane in ("decision", "hands", "precondition", "reviewer"):
+        assert q.wait_owner_fields("owner", {"lane": lane}) == {"lane": lane}
+    with pytest.raises(ValueError, match="owner lane"):
+        q.wait_owner_fields("owner", {"lane": "bogus"})
+
+    # Stacked tags from queue moves collapse to the oldest matching tag
+    assert q._preserve_existing_qtag(
+        "[Q1837:renew-team-gmail] [Q1554:renew-team-gmail] Complete login."
+    ) == "[Q1554:renew-team-gmail] Complete login."
+    # Same-slug re-block keeps previous older Q number
+    assert q._preserve_existing_qtag(
+        "[Q1900:renew-team-gmail] Still needs login.",
+        previous="[Q1554:renew-team-gmail] Complete login.",
+    ) == "[Q1554:renew-team-gmail] Still needs login."
+    # Different slug gets its own new Q number
+    assert q._preserve_existing_qtag(
+        "[Q1901:new-question] Brand new ask.",
+        previous="[Q1554:renew-team-gmail] Complete login.",
+    ) == "[Q1901:new-question] Brand new ask."

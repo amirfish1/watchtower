@@ -194,7 +194,40 @@ def supervision_owns(item: Dict[str, Any]) -> bool:
 # act (ISO 8601 WITH a UTC offset, or the literal "none"); ``consequence`` =
 # what happens if nobody answers (or "none"). A passed ``decide_by`` is a
 # reason to re-check the facts -- never evidence the matter was handled.
-WAIT_OWNER_FIELDS = ("root", "decide_by", "consequence")
+WAIT_OWNER_FIELDS = ("root", "decide_by", "consequence", "lane")
+WAIT_OWNER_LANES = ("decision", "hands", "precondition", "reviewer")
+
+
+def _preserve_existing_qtag(question: str, previous: str = "") -> str:
+    """Stop Q-tag renumbering on queue moves or same-slug re-blocks.
+
+    1) Stacked leading tags like ``[Q1837:slug] [Q1554:slug] body`` collapse to
+       the original ``[Q1554:slug] body``.
+    2) A re-block whose leading tag shares the same slug as ``previous`` keeps
+       the older Q number instead of adopting a newly reserved number.
+    """
+    import re
+    text = str(question or "")
+    tag_re = re.compile(r"^\s*(\[Q(\d+):([a-z0-9-]+)\])\s*", re.I)
+    tags = []
+    rest = text
+    while True:
+        m = tag_re.match(rest)
+        if not m:
+            break
+        tags.append((m.group(1), int(m.group(2)), m.group(3).lower()))
+        rest = rest[m.end():]
+    if not tags:
+        return text
+    chosen_tag, chosen_num, chosen_slug = tags[-1]
+    if len(tags) > 1:
+        same_slug = [t for t in tags if t[2] == tags[-1][2]]
+        chosen_tag, chosen_num, chosen_slug = min(same_slug, key=lambda t: t[1])
+    if previous:
+        pm = tag_re.match(str(previous))
+        if pm and pm.group(3).lower() == chosen_slug and int(pm.group(2)) < chosen_num:
+            chosen_tag = pm.group(1)
+    return f"{chosen_tag} {rest}" if rest else chosen_tag
 
 
 def parse_decide_by(value: Any) -> Optional[datetime]:
@@ -242,6 +275,11 @@ def wait_owner_fields(on: str, extra: Optional[Dict[str, Any]]) -> Dict[str, str
         out["decide_by"] = "none" if given["decide_by"].lower() == "none" else given["decide_by"]
     if "consequence" in given:
         out["consequence"] = _clip(given["consequence"], 600)
+    if "lane" in given:
+        lane = given["lane"].lower()
+        if lane not in WAIT_OWNER_LANES:
+            raise ValueError(f"owner lane must be one of {', '.join(WAIT_OWNER_LANES)}, not {given['lane']!r}")
+        out["lane"] = lane
     return out
 
 
@@ -9856,7 +9894,7 @@ def block(
                                or _coerce_session_uuid(session_id) or "")
                 park_machine = str(it.get("claimed_machine") or machine_tag())
                 it["needs_input"] = True
-                it["block_question"] = _clip(question, 4000)
+                it["block_question"] = _clip(_preserve_existing_qtag(question, str(it.get("block_question") or "")), 4000)
                 it["block_kind"] = kind
                 # Who raised this block: "worker" (`wt block`) or WatchTower itself
                 # (stage, plan_gate, system). Read-only metadata for the
