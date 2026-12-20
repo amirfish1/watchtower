@@ -14,6 +14,11 @@ def foreign_claim_status(item, by_ref, ctx, stall):
     if verdict == 'remote':
         return 'pass', evidence
 
+    # Only the owning host parks expired GitHub claims on open questions.
+    # Keep missing heartbeats visible without demanding a route nobody files.
+    if item.get('github_repo') and item.get('needs_input'):
+        return 'pending', f'{evidence}; open person decision, awaiting owning-host proof'
+
     routes = liveness._owner_routes(item, by_ref)
     due_at = liveness._store_activity(item) + min_idle
     if routes:

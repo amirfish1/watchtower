@@ -398,6 +398,8 @@ def test_permanent_audit_cannot_pass_without_current_claim_liveness(wt_env,monke
     (60, 3600, 'none', 'pass'),
     (2100, 2100, 'none', 'pending'),
     (3600, 3600, 'none', 'fail'),
+    (3600, 3600, 'human', 'pending'),
+    (3600, 3600, 'answered', 'fail'),
     (3600, 3600, 'open', 'pending'),
     (3600, 3600, 'recently-closed', 'pending'),
     (3600, 3600, 'closed', 'fail'),
@@ -430,7 +432,10 @@ def test_audit_foreign_claim_follows_backstop_recovery(
             at=ago(heartbeat_age),
         )
     items = [item]
-    if route != 'none':
+    if route in ('human', 'answered'):
+        item.update(github_repo='org/repo', needs_input=route == 'human',
+                    wait={'on': 'owner'}, block_question='Approve the proposed operation?')
+    elif route != 'none':
         generation = dict(item, claimed_session_id='previous') if route == 'prior-claim' else item
         route_key = liveness._owner_route_key(generation)
         route_count = liveness.OWNER_ROUTE_MAX if route == 'exhausted' else 1
