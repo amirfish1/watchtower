@@ -787,6 +787,28 @@ def session_process_live(item: Dict[str, Any], ctx: ResolverContext) -> bool:
     return bool(argv) and any(argv_names_session(line, sid) for line in argv)
 
 
+def _active_handback(item: Dict[str, Any], ctx: ResolverContext) -> str:
+    """A helper reclaiming for a peer stamps its own session on GitHub.
+    Require evidence of both identities on this ticket before trusting the
+    original builder after its worker record has been pruned (OPS-2083).
+    """
+    wid, sid = item.get("claimed_by"), item.get("claimed_session_id")
+    host = item.get("claimed_machine")
+    if not wid or not sid or host != q.machine_tag() or not _github(item.get("project") or ""):
+        return ""
+    claims = [(h.get("worker"), h.get("session_id")) for h in item.get("history") or []
+              if isinstance(h, dict) and h.get("event") == "claim" and h.get("machine") == host]
+    if not any(worker and worker != wid and session == sid for worker, session in claims):
+        return ""
+    original = next((session for worker, session in claims if worker == wid), "")
+    if (not original or original == sid or not q._SESSION_ID_RE.fullmatch(str(original))
+            or any(worker != wid and session == original for worker, session in claims)
+            or not _registry_alive(original)):
+        return ""
+    mt = _transcript_mtime("claude", original)
+    return original if mt and ctx.now - mt < RECENT_SESSION_S else ""
+
+
 def _bound_session_working(item: Dict[str, Any], ctx: ResolverContext) -> str:
     """Proof source when a claim with no ``claim_proc`` (a GitHub-backed claim,
     or a legacy local one) is held by a native session bound to this exact
@@ -1119,6 +1141,11 @@ def claim_owner(item: Dict[str, Any], ctx: Optional[ResolverContext] = None) -> 
     if cp is None and item.get("status") != q.PARKED_STATUS:
         cp = _legacy_proc(item, ctx)
     if cp is None:
+        if item.get("status") == "in_progress":
+            builder = _active_handback(item, ctx)
+            if builder:
+                return Verdict("alive", "active_handback", "",
+                               {"session_id": builder, "engine": "claude"})
         source = _bound_session_working(item, ctx) \
             if item.get("status") != q.PARKED_STATUS else ""
         if source:
@@ -1667,7 +1694,9 @@ def assess(item: Dict[str, Any], by_ref: Optional[Dict[str, Dict[str, Any]]] = N
         elif v.verdict == "alive":
             # WT-153: a live owner is not proof of progress. A session that
             # has written nothing for silent_claim_s is nudged, then released.
-            silent = _silent_claim(item, ctx, now)
+            owner_item = dict(item, claimed_session_id=v.proc["session_id"]) if (
+                v.source == "active_handback") else item
+            silent = _silent_claim(owner_item, ctx, now)
             if silent["evidence"]:
                 evidence = f"{evidence}; {silent['evidence']}"
                 out["idle_s"] = int(silent["silent_s"])

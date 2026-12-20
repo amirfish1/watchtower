@@ -1526,3 +1526,21 @@ def test_silent_ambient_claim_is_reported_not_steered(lv, monkeypatch):
     assert a["verdict"] == "alive" and a["action"] == ""
     assert "not a WatchTower queue worker" in a["evidence"]
     assert lv.liveness.sweep(now=base) == [] and sent == []
+
+
+def test_github_handback_needs_live_work_by_original_builder(lv, monkeypatch):
+    machine = lv.q.machine_tag()
+    item, _, _ = _gh_legacy(lv, monkeypatch, history=[
+        dict(event="claim", machine=machine, worker="becky-1", session_id=SID),
+        dict(event="claim", machine=machine, worker="helper", session_id=SID2),
+        dict(event="claim", machine=machine, worker="becky-1", session_id=SID2),
+    ])
+    now = time.time()
+    resolver = lv.liveness
+    monkeypatch.setattr(resolver, "_registry_alive", lambda sid: sid == SID)
+    monkeypatch.setattr(resolver, "_transcript_mtime", lambda engine, sid: now if sid == SID else 0)
+    result = resolver.assess(item, {}, resolver.ResolverContext(now))
+    assert (result["verdict"], result["action"]) == ("alive", "")
+    assert _owner(lv, item, now + resolver.RECENT_SESSION_S + 1).verdict != "alive"
+    item["history"][0]["machine"] = "elsewhere"
+    assert _owner(lv, item, now).verdict != "alive"
