@@ -278,7 +278,8 @@ def _private_resolution(ticket):
             start = idx + 1
     human = set()
     answered = set()
-    for event in history[start:]:
+    current = history[start:]
+    for event in current:
         if not isinstance(event, dict):
             continue
         text = event.get("text")
@@ -297,7 +298,7 @@ def _private_resolution(ticket):
     if human & answered:
         return True
     # Only the latest direct answer can authorize a findings report under hold.
-    for event in reversed(history[start:]):
+    for event in reversed(current):
         if isinstance(event, dict) and _is_direct_human_answer(event):
             text = event.get("text")
             return isinstance(text, str) and _held_findings_report(text)

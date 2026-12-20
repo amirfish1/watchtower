@@ -114,6 +114,7 @@ def _row(item: Dict[str, Any], kind: str, now: datetime) -> Dict[str, Any]:
     if kind == "owner":
         decide_by = str(w.get("decide_by") or "")
         row.update(root=str(w.get("root") or ""), decide_by=decide_by,
+                   lane=str(w.get("lane") or "decision"),
                    consequence=str(w.get("consequence") or ""))
         row["missing"] = [k for k in q.WAIT_OWNER_FIELDS if k != "root" and not row[k]]
         try:

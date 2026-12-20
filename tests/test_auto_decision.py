@@ -21,6 +21,8 @@ def _git(repo, *a):
 
 @pytest.fixture
 def env(wt_env, tmp_path, monkeypatch):
+    # Synthetic blocks must never invoke the host operator review hook.
+    monkeypatch.setenv("HOME", str(tmp_path))
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "-q")

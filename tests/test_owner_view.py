@@ -22,6 +22,8 @@ NOW = datetime(2026, 11, 14, 18, 0, tzinfo=timezone.utc)
 
 def _load(tmp_path, monkeypatch, backend):
     """(q, cli, answers, owner_view, queue name) on the file or GitHub backend."""
+    # Keep synthetic CLI blocks away from the host operator review hook.
+    monkeypatch.setenv("HOME", str(tmp_path))
     if backend == "github":
         _install_fake_gh(tmp_path, monkeypatch)
         config, q = _reload_isolated(tmp_path, monkeypatch)
@@ -138,12 +140,13 @@ def test_owner_context_is_stored_and_needs_a_time_zone(env):
         legacy_block(q, ref, session_id="w1", question="?", wait_extra={"consequence": "none"})
     legacy_block(q, ref, session_id="w1", question="Restore the booking?", wait_on="owner",
             wait_extra={"decide_by": "2026-11-17T09:00:00-08:00",
-                        "consequence": "Client arrives for the wrong class type"})
+                        "lane": "hands", "consequence": "Client arrives for the wrong class type"})
     w = q.get(ref)["wait"]
     assert w["decide_by"] == "2026-11-17T09:00:00-08:00"
     assert w["consequence"].startswith("Client arrives")
     row = _rows(ov.build(q.list_items(), project=name, now=NOW))[ref]
     assert row["missing"] == [] and row["recheck_due"] is False
+    assert row["lane"] == "hands"
     # 'none' is an explicit, valid answer -- not a missing field.
     legacy_wait(q, ref, "owner", extra={"decide_by": "none", "consequence": "none"})
     view = ov.build(q.list_items(), project=name, now=NOW)
@@ -155,6 +158,7 @@ def test_owner_wait_without_context_is_reported_missing(env):
     ref = _ticket(q, name)
     legacy_block(q, ref, session_id="w1", question="Which option?", wait_on="owner")
     view = ov.build(q.list_items(), project=name, now=NOW)
+    assert _rows(view)[ref]["lane"] == "decision"
     assert view["owner_missing_context"] == [{"ref": ref, "missing": ["decide_by", "consequence"]}]
 
 
