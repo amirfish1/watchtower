@@ -1377,3 +1377,92 @@ def test_wait_owner_lanes_and_preserve_qtag(wt):
         "[Q1901:new-question] Brand new ask.",
         previous="[Q1554:renew-team-gmail] Complete login.",
     ) == "[Q1901:new-question] Brand new ask."
+
+
+def test_ops_scope_warning(wt, capsys):
+    q = wt.q
+    # BYM cron audit filed in OPS warns even if body says "never print secrets"
+    warn = q.ops_scope_warning(
+        "OPS",
+        title="Read-only audit of all 61 BYM Vercel crons",
+        note="Audit apps/bookyourmat/vercel.json routes",
+        text="Check /api/cron/* and never print secrets.",
+    )
+    assert "BYMOPS" in warn
+
+    # CCC/WT and EVE/WhatsApp repo work filed in OPS also warns
+    assert "CCC or WT" in q.ops_scope_warning(
+        "OPS",
+        title="Group Needs you lanes",
+        text="Update claude-command-center static/app.js",
+    )
+    assert "INTAKE" in q.ops_scope_warning(
+        "OPS",
+        title="Allow approved edits",
+        text="Fix eve/scripts/guide.mjs and client_comms_gate",
+    )
+
+    # Genuine host/infra issues stay silent in OPS
+    assert q.ops_scope_warning(
+        "OPS",
+        title="launchd job failed",
+        note="OAuth invalid_grant for apps/bookyourmat helper",
+    ) == ""
+    assert q.ops_scope_warning(
+        "OPS",
+        title="Restore ccc-notary credential on signing Mac",
+        note="notarytool submit failed in claude-command-center release",
+    ) == ""
+
+    # Non-OPS queues stay silent
+    assert q.ops_scope_warning(
+        "BYMOPS",
+        title="Audit apps/bookyourmat/vercel.json crons",
+    ) == ""
+
+    # CLI wt add emits non-blocking JSON field + stderr hint (exit 0)
+    from watchtower import cli
+    import argparse, json
+    args = argparse.Namespace(
+        queue="OPS",
+        title="Audit BYM Vercel crons",
+        note="Check apps/bookyourmat/vercel.json",
+        text="Inspect /api/cron/* schedules",
+        url="",
+        lane="normal",
+        type="feature",
+        readiness="ready",
+        priority="p2",
+        value="",
+        confidence="",
+        model_floor="",
+        placement="",
+        planner_model="",
+        verifier_model="",
+        dedupe_key="",
+        submitter="",
+        subscribe=False,
+        pre_ack=False,
+        after=[],
+        after_close=None,
+        gate=[],
+        accept="",
+        group_parent=False,
+        group="",
+        children="",
+        depth="",
+        budget_min=0,
+        claim=False,
+        run=False,
+        no_dispatch=True,
+        json=True,
+        client_id="",
+        customer_report="",
+    )
+    capsys.readouterr()
+    rc = cli.cmd_add(args)
+    out = capsys.readouterr()
+    assert rc == 0
+    assert "BYMOPS" in out.err
+    payload = json.loads(out.out)
+    assert "BYMOPS" in payload["queue_scope_warning"]

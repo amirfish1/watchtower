@@ -2285,6 +2285,60 @@ def _new_item_unlocked(data: Dict[str, Any], *, note: str, text: str, source: st
     return next(it for it in data["items"] if it.get("number") == number)
 
 
+_OPS_INFRA_RE = _re.compile(
+    r"\b(?:launchd|systemd|disk|inode|oauth|refresh_token|invalid_grant|"
+    r"notarytool|keychain|certificate|ssh|tailscale|runner|daemon|"
+    r"credentials?|secrets?|tokens?|passwords?|api[_ -]?key|vault|bws|"
+    r"gh auth|claude auth|permissions?|chmod|quota|oom|ssl|tls|dns|"
+    r"nginx|socket|pid)\b",
+    _re.IGNORECASE,
+)
+_OPS_NON_INFRA_RULES = (
+    (
+        _re.compile(
+            r"apps/bookyourmat|vercel\.json|/api/cron/|billing truth|"
+            r"prisma/migrations|milestone_celebrations|\bpilates_[a-z_]+\b|"
+            r"studio-facing",
+            _re.IGNORECASE,
+        ),
+        "Queue scope hint: OPS is for machine/infra mechanics only; BYM app, "
+        "cron, billing, or migration work belongs in BYMOPS (or BECKY / SMALL-BUGS).",
+    ),
+    (
+        _re.compile(
+            r"\bclaude-command-center\b|\bapps/watchtower\b|"
+            r"\bwatchtower/(?:queue|cli|related|workers)\.py\b|\bstatic/app\.js\b",
+            _re.IGNORECASE,
+        ),
+        "Queue scope hint: OPS is for machine/infra mechanics only; CCC or "
+        "WatchTower repo changes belong in CCC or WT.",
+    ),
+    (
+        _re.compile(
+            r"\beve/(?:scripts|gateway)/|\bwhatsapp_client_comms_guard\b|"
+            r"\bclient_comms_gate\b",
+            _re.IGNORECASE,
+        ),
+        "Queue scope hint: OPS is for machine/infra mechanics only; EVE or "
+        "WhatsApp bridge changes belong in INTAKE.",
+    ),
+)
+
+
+def ops_scope_warning(project: str, *, title: str = "", note: str = "", text: str = "") -> str:
+    """Non-blocking hint when a clearly app/repo ticket is filed into OPS."""
+    if _norm_project(project) != "OPS":
+        return ""
+    headline = "\n".join(part for part in (title, note) if part)
+    blob = "\n".join(part for part in (title, note, text) if part)
+    if not blob or (headline and _OPS_INFRA_RE.search(headline)):
+        return ""
+    for pattern, message in _OPS_NON_INFRA_RULES:
+        if pattern.search(blob):
+            return message
+    return ""
+
+
 def enqueue(
     *,
     note: str,

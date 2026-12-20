@@ -1116,6 +1116,8 @@ def cmd_add(args: argparse.Namespace) -> int:
         item = q.get(args._created_ref)
         if item and getattr(args, "_related_warnings", None):
             item = dict(item, related_warnings=args._related_warnings)
+        if item and getattr(args, "_queue_scope_warning", ""):
+            item = dict(item, queue_scope_warning=args._queue_scope_warning)
         _print_item(item)
     return result
 
@@ -1202,6 +1204,14 @@ def _cmd_add(args: argparse.Namespace) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 1
     args._created_ref = item["ref"]
+    args._queue_scope_warning = q.ops_scope_warning(
+        args.queue,
+        title=args.title or "",
+        note=note,
+        text=ticket_text,
+    )
+    if args._queue_scope_warning:
+        print(args._queue_scope_warning, file=sys.stderr)
     try:
         from . import related
         args._related_warnings = related.filing_matches(item)
