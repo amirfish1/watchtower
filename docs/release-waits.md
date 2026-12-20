@@ -119,9 +119,14 @@ must identify an existing ticket in that repository on this ledger. Use
 `hostname/QUEUE-123` to name the ledger explicitly, or a bare ref with an
 `Agent-Machine` trailer that names this host. The worker label `watchtower`
 is shared across hosts. A wait can still cite the commit SHA directly, and
-a dependency can be rechecked from its own repository. For each matching block
-generation and commit, the observer files one `REPO-FIXER`
-recheck and leaves a system comment linking it from the original ticket.
+a dependency can be rechecked from its own repository. Each observed branch
+advance groups its newly reachable commits into one landing. The observer
+files one `REPO-FIXER` review per matching ticket and live wait, with the new tip
+and matching commits in the review. The same tip in another branch or checkout
+of the same origin shares that review. Satisfied dependency-only waits are
+skipped. For GitHub targets, the system comment assigns the landing review to
+one host before that host enqueues it. The assignment survives retries and
+keeps other hosts from filing the review again.
 It reads GitHub's existing open-issue snapshots and retries when coverage is
 missing or stale. The local `REPO-FIXER` queue must have auto-drain enabled.
 

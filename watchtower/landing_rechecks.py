@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -141,24 +142,62 @@ def _matches(refs, shas, cited_refs, cited_shas):
     ))
 
 
-def _record(item, repo, branch, sha, refs, shas, queues):
+def _record(item, repo, branch, tip, matched, queues):
+    backend = q._github_backend_for_project(item["project"])
+    # GitHub targets are shared, but REPO-FIXER queues are machine-local.
+    # Elect the queue that will file the review under the existing issue write lock.
+    with backend._body_lock(sweep=True) if backend else nullcontext():
+        return _record_locked(item, repo, branch, tip, matched, queues, backend)
+
+
+def _record_locked(item, repo, branch, tip, matched, queues, backend):
     ref = item["ref"]
     current = q.get(ref)
     if not current or not _blocked(current) or _episode(current) != _episode(item):
         return None
+    edges = current.get("blocked_by") or []
+    if edges and not current.get("needs_input"):
+        blockers = dependencies.resolve([], edges, fresh=True)
+        if q.blocker_verdict(current, blockers)[0] == "ok":
+            return None
+    cited_refs, cited_shas = _citations(current, queues)
     if current.get("repo_path") != item.get("repo_path"):
         # A concurrent edit may have invalidated the provenance of its own ref.
-        refs = refs - {ref}
-    if not _matches(refs, shas, *_citations(current, queues)):
+        cited_refs.discard(ref)
+    evidence = [sha for sha, refs, shas in matched
+                if _matches(refs, shas, cited_refs, cited_shas)]
+    if not evidence:
         return None
-    signature = (ref, _episode(current), sha)
+
+    target = (backend.repo.lower(), current["number"]) if backend else ref
+    signature = (target, _episode(current), q._repo_identity(repo) or repo, tip)
     key = hashlib.sha256(json.dumps(signature).encode()).hexdigest()
+    marker = f"\nLanding key: {key}"
+    note = (f"Integration recheck for {tip} on {branch}. "
+            "The review will check shipped behavior and whether the current wait is still needed.")
+    if backend:
+        host = dependencies.local_host()
+        reservation = f"{marker} ({host})"
+        # The comment is durable before the local enqueue. If interrupted, the
+        # owning host retries the same dedupe key and peers leave it alone.
+        comments = [str(c.get("body") or "") for c in current.get("_github_comments") or []
+                    if isinstance(c, dict)]
+        if any(marker in comment for comment in comments):
+            if not any(reservation in comment for comment in comments):
+                return None
+        elif not q.comment(ref, f"{note}\n\nReview assigned to {host}.{reservation}", by="system"):
+            raise ValueError(f"could not reserve landing recheck on {ref}")
+
+    evidence_text = ", ".join(evidence[:20])
+    if len(evidence) > 20:
+        evidence_text += f" (+{len(evidence) - 20} more)"
     job = q.enqueue(
         project=_REVIEW_QUEUE, source="landing-recheck", placement=q.machine_placement(),
         dedupe_key=f"landing-recheck:{key}",
-        title=f"Recheck {ref} after {sha[:12]} landed",
+        title=f"Recheck {ref} after {tip[:12]} landed",
         note=(
-            f"WatchTower observed {sha} newly reachable from {branch} in the configured checkout {repo}. "
+            f"WatchTower observed {branch} advance to {tip} in the configured checkout {repo}. "
+            f"Matching newly reachable commits: {evidence_text}. "
             f"Re-read {ref} and its current wait before acting. A ticket citation or Git reachability "
             "is a lead. Fetch the integration branch, verify the actual change and any required live "
             "acceptance, and check whether the exact wait has become moot. Record the evidence on "
@@ -168,12 +207,12 @@ def _record(item, repo, branch, sha, refs, shas, queues):
             "identity and distinguish obsolete from answered by the owner. Verify the resulting state."
         ),
     )
-    note = (f"Integration recheck {job['ref']}: {sha} reached {branch}. "
-            "The review will check shipped behavior and whether the current wait is still needed.")
-    if not any(h.get("event") == "comment" and h.get("text") == note
-               for h in current.get("history") or []):
-        if not q.comment(ref, note, by="system"):
-            raise ValueError(f"could not record landing recheck on {ref}")
+    if not backend:
+        note = f"{note} Review ticket: {job['ref']}.{marker}"
+        if not any(h.get("event") == "comment" and marker in (h.get("text") or "")
+                   for h in current.get("history") or []):
+            if not q.comment(ref, note, by="system"):
+                raise ValueError(f"could not record landing recheck on {ref}")
     return job["ref"]
 
 
@@ -211,9 +250,8 @@ def reconcile(*, store=None, force=False):
                     landed = _landed(repo, old, tip)
                     if landed is None:
                         continue
-                    for sha, message, machine in landed:
-                        if _FULL_SHA.fullmatch(sha):
-                            changes.setdefault((repo, sha), (branch, message, machine))
+                    _, commits = changes.setdefault((repo, tip), (branch, {}))
+                    commits.update({sha: (message, machine) for sha, message, machine in landed})
                 after[repo][branch] = tip
 
         jobs = []
@@ -234,13 +272,18 @@ def _recheck(changes, items, queues):
     by_ref = {item["ref"]: item for item in items}
     blocked = [(item, *_citations(item, queues)) for item in items if _blocked(item)]
     jobs = []
-    for (repo, sha), (branch, message, machine) in changes.items():
-        refs = _scoped_refs(repo, message, machine, by_ref, queues)
-        shas = {sha, *(cited.lower() for cited in _SHA.findall(message))}
+    for (repo, tip), (branch, landed) in changes.items():
+        commits = [
+            (sha, _scoped_refs(repo, message, machine, by_ref, queues),
+             {sha, *(cited.lower() for cited in _SHA.findall(message))})
+            for sha, (message, machine) in landed.items() if _FULL_SHA.fullmatch(sha)
+        ]
         for item, cited_refs, cited_shas in blocked:
-            if not _matches(refs, shas, cited_refs, cited_shas):
+            matched = [(sha, refs, shas) for sha, refs, shas in commits
+                       if _matches(refs, shas, cited_refs, cited_shas)]
+            if not matched:
                 continue
-            job = _record(item, repo, branch.removeprefix("refs/remotes/"), sha, refs, shas, queues)
+            job = _record(item, repo, branch.removeprefix("refs/remotes/"), tip, matched, queues)
             if job:
                 jobs.append(job)
     return jobs

@@ -1,6 +1,8 @@
 """A remote branch update routes re-verification without answering for a human."""
 
 import json
+import os
+from pathlib import Path
 import subprocess
 
 import pytest
@@ -40,6 +42,19 @@ def test_landing_rechecks_current_waits_once(env, tmp_path, monkeypatch):
     git(repo, "commit", "--allow-empty", "-qm", f"Bug repair ({dependency['ref']})",
         "-m", f"Agent-Machine: {q.machine_tag()}")
     sha = git(repo, "rev-parse", "HEAD")
+    # The integration parent can be the second parent (a merge of origin
+    # into a feature branch) when the resulting merge is pushed to origin.
+    for index in range(35):
+        git(repo, "commit", "--allow-empty", "-qm", f"Repair part {index} ({dependency['ref']})",
+            "-m", f"Agent-Machine: {q.machine_tag()}")
+    git(repo, "branch", "feature")
+    git(repo, "branch", "integration", old)
+    git(repo, "switch", "-q", "integration")
+    git(repo, "commit", "--allow-empty", "-qm", "Parallel integration change")
+    old = git(repo, "rev-parse", "HEAD")
+    git(repo, "switch", "-q", "feature")
+    git(repo, "merge", "--no-ff", "-qm", "Land feature batch", "integration")
+
     refs = []
     for note in (f"Check the outcome of {dependency['ref']}", f"Has {sha[:9]} shipped?", "Unrelated"):
         item = q.enqueue(project=project, title=note, note=note)
@@ -47,6 +62,14 @@ def test_landing_rechecks_current_waits_once(env, tmp_path, monkeypatch):
         q.claim_by_ref(item["ref"], "worker")
         q.block(item["ref"], "worker", note, wait_on="owner")
     assert landing_rechecks.reconcile(store=store, force=True) == []
+
+    completed = q.enqueue(project=project, title="Already dispatched", note=f"Wait for {dependency['ref']}",
+                          blocked_by=[dependency["ref"]])
+    live = q.enqueue(project=project, title=f"Pending check for {dependency['ref']}", note="Fixture")
+    q.close(dependency["ref"], resolution="Delivered")
+    q.claim_by_ref(completed["ref"], "dispatched-worker")
+    q.claim_by_ref(live["ref"], "worker")
+    q.block(live["ref"], "worker", f"Check {dependency['ref']}", wait_on="owner")
 
     git(repo, "update-ref", branch, "HEAD")
     git(repo, "update-ref", "refs/remotes/origin/next", "HEAD")
@@ -57,31 +80,64 @@ def test_landing_rechecks_current_waits_once(env, tmp_path, monkeypatch):
         github_backend.refresh_persisted_list_cache("test-owner/test-repo")
     inventory = landing_rechecks.watches.inventory
     with monkeypatch.context() as patch:
-        snapshot, _ = inventory(open_only=True)
+        snapshot, _ = inventory(open_only=True, include_closed_local=True)
         patch.setattr(landing_rechecks.watches, "inventory", lambda **kw: (
             snapshot, [{"missing": False, "stale": True}],
         ))
+        if project == "GHI":
+            with monkeypatch.context() as fault:
+                def interrupted_enqueue(**kwargs):
+                    assert kwargs["project"] == "REPO-FIXER"
+                    raise OSError("interrupted after GitHub reservation")
+
+                fault.setattr(q, "enqueue", interrupted_enqueue)
+                with pytest.raises(OSError, match="interrupted after GitHub reservation"):
+                    landing_rechecks.reconcile(store=store, force=True)
         jobs = landing_rechecks.reconcile(store=store, force=True)
         assert json.loads(store.read_text())[str(repo)][branch] == old
-    assert len(jobs) == 2
+    refs.insert(2, live["ref"])
+    assert len(jobs) == 3
     assert {j["ref"] for j in q.list_items(project="REPO-FIXER")} == set(jobs)
-    for ref in refs[:2]:
+    for ref in refs[:3]:
         item = q.get(ref)
         assert item["needs_input"]
         assert q.current_wait(item)["on"] == "owner"
         assert sum("Integration recheck" in h.get("text", "") for h in item["history"]) == 1
-    assert not any("Integration recheck" in h.get("text", "")
-                   for h in q.get(refs[2])["history"])
+    for ref in (refs[3], completed["ref"]):
+        assert not any("Integration recheck" in h.get("text", "") for h in q.get(ref)["history"])
 
     # Replay after a crash between recording the jobs and saving the branch tips.
     if project == "GHI":
         github_backend.refresh_persisted_list_cache("test-owner/test-repo")
     store.write_text(json.dumps({str(repo): {branch: old}}))
     assert landing_rechecks.reconcile(store=store, force=True) == jobs
-    for ref in refs[:2]:
+    for ref in refs[:3]:
         assert sum("Integration recheck" in h.get("text", "")
                    for h in q.get(ref)["history"]) == 1
     assert landing_rechecks.reconcile(store=store, force=True) == []
+
+    if project == "GHI":
+        # A peer sees the same advance through its own ledger. The raw issue
+        # gets one notice per waiting target and only the elected host enqueues.
+        state_path = Path(os.environ["FAKE_GH_STATE"])
+        peer_store = tmp_path / "peer-heads.json"
+        peer_store.write_text(json.dumps({str(repo): {branch: old}}))
+        with monkeypatch.context() as patch:
+            patch.setattr(dependencies, "local_host", lambda: "peer")
+            patch.setenv("WATCHTOWER_STORE", str(tmp_path / "peer-queue.json"))
+            assert landing_rechecks.reconcile(store=peer_store, force=True) == []
+            assert q.list_items(project="REPO-FIXER") == []
+        for issue in json.loads(state_path.read_text())["issues"]:
+            count = sum(c["body"].startswith("Integration recheck") for c in issue["comments"])
+            assert count == int(f"GHI-{issue['number']}" in refs[:3])
+
+    # A later tip still gets its own recheck for a matching live wait.
+    git(repo, "commit", "--allow-empty", "-qm", f"Later repair ({dependency['ref']})",
+        "-m", f"Agent-Machine: {q.machine_tag()}")
+    git(repo, "update-ref", branch, "HEAD")
+    later = landing_rechecks.reconcile(store=store, force=True)
+    assert len(later) == 2
+    assert not set(later) & set(jobs)
 
 
 @pytest.mark.parametrize(("origin", "scope", "local_match"), [
