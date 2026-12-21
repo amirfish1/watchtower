@@ -2,6 +2,7 @@
 import contextlib
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -397,12 +398,35 @@ def test_darwin_holds_idle_sleep_assertion_for_the_whole_transaction(tmp_path, m
     from watchtower import github_write_lock as lock
     record = tmp_path / "caffeinate.json"
     fake = tmp_path / "caffeinate"
+    script = """\
+import errno
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+fds = []
+for name in os.listdir('/dev/fd'):
+    try:
+        stat = os.fstat(int(name))
+    except OSError as exc:
+        # The descriptor used by listdir itself has already been closed.
+        if exc.errno != errno.EBADF:
+            raise
+    else:
+        fds.append([stat.st_dev, stat.st_ino])
+
+record = Path(sys.argv[1])
+pending = record.with_suffix('.tmp')
+pending.write_text(json.dumps({'argv': sys.argv[2:], 'fds': fds}))
+pending.replace(record)
+time.sleep(60)
+"""
     fake.write_text(
         "#!/bin/sh\n"
-        f"{sys.executable} -c 'import json,os,sys; json.dump({{\"argv\": sys.argv[1:], "
-        "\"fds\": [os.readlink(\"/proc/self/fd/\" + f) for f in os.listdir(\"/proc/self/fd\") "
-        f"if os.path.exists(\"/proc/self/fd/\" + f)]}}, open(\"{record}\", \"w\"))' \"$@\"\n"
-        "exec sleep 60\n")
+        f"exec {shlex.join([sys.executable, '-c', script, str(record)])} \"$@\"\n"
+    )
     fake.chmod(0o755)
     monkeypatch.setattr(lock, "CAFFEINATE", str(fake))
     monkeypatch.setattr(lock.sys, "platform", "darwin")
@@ -426,13 +450,15 @@ def test_darwin_holds_idle_sleep_assertion_for_the_whole_transaction(tmp_path, m
     monkeypatch.setattr(lock, "_delete", delete)
     with backend._body_lock():
         assert lock.LABEL in json.loads(state.read_text())["mutex_labels"]
+        (fence_fd,) = lock.child_options()["pass_fds"]
+        fence_stat = os.fstat(fence_fd)
         deadline = time.time() + 5
         while not record.exists() and time.time() < deadline:
             time.sleep(0.02)
         assert seen["live"].poll() is None
     info = json.loads(record.read_text())
     assert info["argv"] == ["-i", "-w", str(os.getpid())]
-    assert not any("gh-write-fences" in fd for fd in info["fds"])
+    assert [fence_stat.st_dev, fence_stat.st_ino] not in info["fds"]
     assert seen["live"].poll() is not None
     assert json.loads(state.read_text())["mutex_labels"] == {}
 
