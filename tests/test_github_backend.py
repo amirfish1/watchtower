@@ -1400,6 +1400,96 @@ def test_ingest_owner_answer_ignores_nonowner_and_unmarked(tmp_path, monkeypatch
     assert backend.get("GHI-1")["needs_input"] is True
 
 
+# BECKY-5227's worker note, verbatim (IC_kwDOQ6EXIs8AAAAB2KhZDQ).
+_WT175_NOTE = (
+    "Recheck of d684e414069a (REPO-FIXER-2102): the owner wait still applies. The commit is "
+    "on origin/next but not in production (live build d199fa07dc9c). It adds terms to explicit "
+    "sales only. PaymentMatchingEngine passes terms for generated single sessions only when an "
+    "order or purchase intent exists, so payments matched by amount alone still get no expiry. "
+    "The regression test 'keeps amount-only payments unexpired without a disclosed purchase "
+    "term' passes. That preserves the current behavior pending a decision; it does not answer "
+    "[Q2111:direct-credit-expiry], and no owner answer was found. Release of the commit is "
+    "tracked on BECKY-5222.")
+
+
+def _post_as_owner_login(state, backend, text, by):
+    """`wt comment` through the owner's gh login, as every worker posts."""
+    backend.comment("GHI-1", text, by=by, session_id="w9" if by == "worker" else "")
+    data = json.loads(state.read_text())
+    comment = data["issues"][0]["comments"][-1]
+    assert "watchtower-entry" in comment["body"]
+    comment["author"] = {"login": "test-owner"}
+    state.write_text(json.dumps(data))
+
+
+@pytest.mark.parametrize("by,text", [
+    ("worker", _WT175_NOTE),
+    ("human", _WT175_NOTE),   # `wt comment` without --by records a human
+    ("worker", "OWNER ANSWER: approved"),
+    ("system", "OWNER ANSWER: approved"),
+])
+def test_worker_note_is_never_ingested_as_owner_answer(tmp_path, monkeypatch, by, text):
+    """WT-175: a note posted through the owner's login cleared a money block."""
+    state, _config, q = _setup_blocked_github_ticket(
+        tmp_path, monkeypatch, with_session=False)
+    backend = q._github_backend_for_project("GHI")
+    _post_as_owner_login(state, backend, text, by)
+
+    assert backend.ingest_owner_answer("GHI-1") is None
+    item = backend.get("GHI-1")
+    assert item["needs_input"] is True
+    assert item["block_question"] == "A or B?"
+    assert "answer" not in [e["event"] for e in item["history"]]
+
+    # A genuine answer beside the note still lands.
+    _add_issue_comment(state, 1, "test-owner", "OWNER ANSWER: go with A")
+    updated = backend.ingest_owner_answer("GHI-1")
+    assert updated["needs_input"] is False
+    answer = next(e for e in updated["history"] if e["event"] == "answer")
+    assert answer["text"] == "OWNER ANSWER: go with A"
+
+
+@pytest.mark.parametrize("body", [
+    "[watchtower] Ingested owner answer (IC_1); requeued.",
+    "[watchtower] note\n\nOWNER ANSWER: approved",
+    "WatchTower resolution: Done\n\nOwner answer: yes",
+    "OWNER ANSWER: yes\n\n<!-- watchtower-entry: 0123456789abcdef -->",
+    "- Owner answer: yes",
+    "> OWNER ANSWER: yes",
+    "Owner answered Q1 yesterday",
+])
+def test_machine_or_quoted_owner_answer_is_ignored(tmp_path, monkeypatch, body):
+    state, _config, q = _setup_blocked_github_ticket(
+        tmp_path, monkeypatch, with_session=False)
+    _add_issue_comment(state, 1, "test-owner", body)
+    backend = q._github_backend_for_project("GHI")
+    assert backend.ingest_owner_answer("GHI-1") is None
+    assert backend.get("GHI-1")["needs_input"] is True
+
+
+@pytest.mark.parametrize("body", [
+    "Owner answer to the blocking questions:\n\n1) Mirror it",
+    "**OWNER ANSWER (tracking question):** keep it",
+    "## Owner answers to the shaping questions",
+    "Thanks.\r\nOWNER ANSWER: yes",
+])
+def test_owner_answer_forms_seen_in_production_still_ingest(tmp_path, monkeypatch, body):
+    state, _config, q = _setup_blocked_github_ticket(
+        tmp_path, monkeypatch, with_session=False)
+    _add_issue_comment(state, 1, "test-owner", body)
+    updated = q._github_backend_for_project("GHI").ingest_owner_answer("GHI-1")
+    assert updated is not None and updated["needs_input"] is False
+
+
+def test_human_wt_comment_answer_still_ingests(tmp_path, monkeypatch):
+    state, _config, q = _setup_blocked_github_ticket(
+        tmp_path, monkeypatch, with_session=False)
+    backend = q._github_backend_for_project("GHI")
+    _post_as_owner_login(state, backend, "OWNER ANSWER: go with A", "human")
+    updated = backend.ingest_owner_answer("GHI-1")
+    assert updated is not None and updated["needs_input"] is False
+
+
 def test_poll_owner_answers_once_sweeps_blocked_tickets(tmp_path, monkeypatch):
     """The module sweep enumerates github queues, finds blocked tickets, and
     ingests owner answers -- the path wired into the daemon poller."""

@@ -1602,6 +1602,27 @@ def _clip(value: Any, max_len: int) -> str:
 # phrase (case-insensitive). We require BOTH the marker AND author==repo owner
 # so an ordinary owner comment ("looks good!") can never silently clear a block.
 _OWNER_ANSWER_MARKER = "OWNER ANSWER"
+# The phrase must open a line (a heading or bold is fine): workers post through
+# the owner's gh login, and prose such as "no owner answer was found" is not an
+# answer (WT-175). Bullets and quotes are how notes and closes cite one.
+_OWNER_ANSWER_LINE_RE = re.compile(
+    r"^ {0,3}(?:#{1,6}[ \t]+)?[*_]{0,3}OWNER ANSWERS?\b", re.IGNORECASE | re.MULTILINE)
+# Comments WatchTower posts without an entry marker (acks, close resolutions).
+_MACHINE_COMMENT_PREFIXES = ("[watchtower]", "watchtower resolution:")
+
+
+def _is_machine_comment(body: str, history: Any) -> bool:
+    """Whether WatchTower posted this comment for anyone but a human. A keyed
+    comment counts as human only when its own history entry says so; an entry
+    that cannot be found fails closed (WT-175)."""
+    if body.lstrip().lower().startswith(_MACHINE_COMMENT_PREFIXES):
+        return True
+    _text, key = _strip_entry_marker(body)
+    if not key:
+        return False
+    return not any(
+        isinstance(h, dict) and h.get("entry_key") == key and h.get("kind") == "human"
+        for h in (history if isinstance(history, list) else []))
 
 
 def _owner_answer_comment_key(comment: Dict[str, Any]) -> str:
@@ -5231,8 +5252,9 @@ class GitHubIssuesBackend:
         requeues exactly as ``wt answer`` does.
 
         Detection is deliberately conservative: the comment author must be the
-        repo owner AND the body must carry the ``OWNER ANSWER`` marker AND (when
-        timestamps are available) post-date the block. Idempotent: the source
+        repo owner AND a line must open with the ``OWNER ANSWER`` marker AND
+        WatchTower must not have posted it for a worker or itself (WT-175) AND
+        (when timestamps are available) post-date the block. Idempotent: the source
         comment's key is recorded in metadata, so re-polling can never clear the
         block twice. Returns the updated item when it ingested one, else None.
         """
@@ -5251,8 +5273,11 @@ class GitHubIssuesBackend:
             author = str((c.get("author") or {}).get("login") or "").lower()
             if author != owner_l:
                 return False
-            if _OWNER_ANSWER_MARKER not in str(c.get("body") or "").upper():
+            text = str(c.get("body") or "").replace("\r\n", "\n")
+            if not _OWNER_ANSWER_LINE_RE.search(text):
                 return False
+            if _is_machine_comment(text, meta.get("history")):
+                return False  # a worker's note is never the owner's word (WT-175)
             if gha.is_archive_comment(c.get("body")):
                 return False  # archived history is never an answer (WT-47)
             created = str(c.get("createdAt") or "")
