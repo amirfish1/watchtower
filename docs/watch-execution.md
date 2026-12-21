@@ -8,7 +8,9 @@ External ticket bodies cannot introduce or change a command. A later duplicate
 inherits the most recent receipt immediately. One execution failure creates one
 failure ticket, without reopening the originals.
 
-Hosted CI alerts deduplicate by repository, run, attempt and check coverage.
+Within a queue, full and partial hosted CI reports for the same repository,
+run and attempt share one investigation. Check all failed jobs on the run even
+when the first report covers a subset. A rerun gets a separate investigation.
 Each contributing watch still records its receipt and its origin in the alert.
 To confirm a recurrence automatically, a hosted CI receipt can carry
 `evidence.failure_fingerprints`, a mapping from failed check names to lists of

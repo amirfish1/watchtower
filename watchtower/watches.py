@@ -504,6 +504,7 @@ def _execution_key(spec):
 _ACTIONS_RUN = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/actions/runs/([1-9][0-9]*)",
                           re.ASCII)
 _CI_INCIDENT_PREFIX = "watch-ci:"
+_CI_RUN_PREFIX = _CI_INCIDENT_PREFIX + "run:"
 _BYM_CI_COMMAND = re.compile(r"\bbym_hosted_next_test_watch\.py\b")
 _STARTUP_COMMAND = re.compile(r"(?:^|\s)-m\s+watchtower\.startup_check(?:\s|$)")
 WATCH_LINK_WORKER = "watchtower-watch"
@@ -521,23 +522,22 @@ def _hosted_ci_run(evidence):
 
 
 def _hosted_ci_key(evidence):
-    """Identify hosted CI receipts by repository, run, attempt and check coverage."""
+    """Validate each report format, then share one investigation per run attempt."""
     run = _hosted_ci_run(evidence)
     if not run:
         return ""
     # The hosted CI producer reports either full job coverage or the
     # narrower Cloud unit-tests receipt plus the hosted test jobs.
     if "conclusion" in evidence:
-        scope, checks = "full-ci", evidence.get("checks")
+        checks = evidence.get("checks")
     elif {"cloud_job", "cloud_unit_tests"} <= evidence.keys():
-        scope, checks = "cloud-and-tests", evidence.get("test_jobs")
+        checks = evidence.get("test_jobs")
     else:
         return ""
     if not isinstance(checks, dict) or not checks or not all(
             isinstance(check, str) and check.strip() for check in checks):
         return ""
-    identity = (*run, scope, sorted(checks))
-    return _CI_INCIDENT_PREFIX + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    return _CI_RUN_PREFIX + hashlib.sha256(json.dumps(run).encode()).hexdigest()
 
 
 def _filed_ci_evidence(item):
@@ -599,11 +599,12 @@ def legacy_ci_observation(item, link):
 
 
 def _legacy_ci_keys(items):
-    """Reuse existing actionable alerts whose keys predate incident deduplication."""
+    """Reuse generic and coverage-specific alerts, including closed investigations."""
     keys = {}
     for item in items:
         old_key = item.get("dedupe_key") or ""
-        if item.get("duplicate_of") or not old_key.startswith("watch:"):
+        if (item.get("duplicate_of") or old_key.startswith(_CI_RUN_PREFIX)
+                or not old_key.startswith(("watch:", _CI_INCIDENT_PREFIX))):
             continue
         if incident := _hosted_ci_key(_filed_ci_evidence(item)):
             keys.setdefault((item["project"], incident), old_key)
@@ -771,7 +772,9 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
         origins = ", ".join(original["ref"] for _, _, original in group)
         names = ", ".join(dict.fromkeys(b["spec"]["name"] for _, b, _ in group))
         evidence_quality = ""
-        if result.get("real_data") is not True and hosted_ci:
+        if incident_key:
+            evidence_quality = "Check all failed jobs in this run attempt, even if this report covers only some.\n"
+        elif result.get("real_data") is not True and hosted_ci:
             evidence_quality = "Real data: False\n"
         footer = _CI_FAILURE_FOOTER if hosted_ci else _FAILURE_FOOTER
         if startup_failures:

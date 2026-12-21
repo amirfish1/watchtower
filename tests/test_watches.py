@@ -722,7 +722,7 @@ def test_identically_executing_watches_run_once_and_file_one_ticket(env, tmp_pat
     assert {r["status"] for r in results} == {"pending"}
 
 
-@pytest.mark.parametrize("legacy_alert", [False, True])
+@pytest.mark.parametrize("legacy_alert", ["", "generic", "coverage"])
 def test_hosted_ci_incidents_share_alerts_across_repair_pins(env, tmp_path, legacy_alert):
     from watchtower import related
 
@@ -763,7 +763,8 @@ def test_hosted_ci_incidents_share_alerts_across_repair_pins(env, tmp_path, lega
 
     if legacy_alert:
         old = q.enqueue(project="WATCH-FAIL", source="wt-watch", title="Existing hosted CI alert",
-                        dedupe_key=f"watch:{origins[first_name]}:{first_name}:0",
+                        dedupe_key=("watch-ci:old-scope" if legacy_alert == "coverage" else
+                                    f"watch:{origins[first_name]}:{first_name}:0"),
                         note=f"Command: old check\nEvidence: {evidence}{watches._FAILURE_FOOTER}")
         assert q.close(old["ref"], resolution="Already investigated")
 
@@ -791,19 +792,23 @@ def test_hosted_ci_incidents_share_alerts_across_repair_pins(env, tmp_path, lega
         assert last["real_data"] is True and last["evidence"] == evidence
         assert last["failure_ref"] == incident
 
-    # A new attempt and different check coverage are distinct incidents even
-    # while the first alert is actionable. The other pin keeps its old receipt.
+    # A different report shares the investigation, even after closure.
     def report(value):
         receipts[first_name].write_text(json.dumps(dict(status="fail", real_data=True, evidence=value)))
         return run(first_name)[first_name]["failure_ref"]
 
     retry = report(dict(evidence, attempt=2))
     narrower = report(dict(evidence, checks={"unit-tests": "failure"}))
-    assert len({incident, retry, narrower}) == 3
+    assert retry != incident == narrower
+    cloud = dict(url=evidence["url"], attempt=1, cloud_job="failure",
+                 cloud_unit_tests="failure", test_jobs={"test": "failure"})
+    assert report(cloud) == incident
+    assert watches._load()["bindings"][f"{origins[first_name]}:{first_name}"]["last"]["evidence"] == cloud
     assert run(other_name)[other_name]["failure_ref"] == incident
     if not legacy_alert:
         assert q.close(incident, resolution="Investigated")
-    assert report(evidence) == incident
+    assert report(cloud) == incident
+    assert len(alerts()) == 2
 
     # An unusable receipt falls back to the watch's own failure episode.
     receipts[first_name].write_text(json.dumps(dict(status="fail", real_data=False, evidence=evidence)))
@@ -869,7 +874,7 @@ def test_full_ci_watch_confirms_only_the_repair_with_a_matching_fingerprint(env,
     assert repeated["depth"] == "deep"
 
 
-def test_hosted_ci_key_uses_repository_run_attempt_and_scope():
+def test_hosted_ci_key_uses_repository_run_attempt_across_scopes():
     evidence = dict(url="https://github.com/owner/repo/actions/runs/123", attempt=1,
                     conclusion="failure", checks={"test": "failure", "lint": "success"})
     key = watches._hosted_ci_key(evidence)
@@ -877,11 +882,10 @@ def test_hosted_ci_key_uses_repository_run_attempt_and_scope():
     assert watches._hosted_ci_key(dict(evidence, url=evidence["url"].replace("owner/repo", "Owner/Repo"),
                                       checks={"lint": None, "test": "failure"})) == key
     for changed in (dict(url=evidence["url"].replace("owner/repo", "owner/other")),
-                    dict(url=evidence["url"].replace("/123", "/124")), dict(attempt=2),
-                    dict(checks={"test": "failure"})):
+                    dict(url=evidence["url"].replace("/123", "/124")), dict(attempt=2)):
         assert watches._hosted_ci_key(dict(evidence, **changed)) not in ("", key)
     assert watches._hosted_ci_key(dict(url=evidence["url"], attempt=1, cloud_job="failure",
-                                      cloud_unit_tests="failure", test_jobs=evidence["checks"])) not in ("", key)
+                                      cloud_unit_tests="failure", test_jobs=evidence["checks"])) == key
     assert not watches._hosted_ci_key(dict(evidence, attempt=True))
     assert not watches._hosted_ci_key(dict(evidence, checks={}))
 
