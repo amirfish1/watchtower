@@ -1,6 +1,7 @@
 import json
 import os
 
+from watchtower import startup_check
 from watchtower.startup_check import _lookup_ticket, check, instant
 
 
@@ -84,6 +85,26 @@ def test_window_preserves_delayed_appends_and_fractional_cutoff(tmp_path):
     }
     assert result["status"] == "pending"
     assert receipt(tmp_path, since=BASE + 0.5)["status"] == "pending"
+
+
+def test_window_read_is_bounded_by_the_window_not_the_whole_log(tmp_path, monkeypatch):
+    """WT-174: rereading the never-rotated log hit the 30-second deadline in a disk stall."""
+    monkeypatch.setattr(startup_check, "_TAIL_BLOCK", 1024)
+    first, last = "2026-11-17 00:00:00", "2026-11-17 00:01:00"
+    old = "2026-11-10 00:00:00 UTC WT CLAIM WT-9 by wt-old — é\n"
+    window = [
+        "2026-11-17 00:00:00 UTC WT ENQUEUE WT-1 — first\n",
+        "2026-11-17 00:00:09 UTC WT CLAIM WT-1 by wt-new — é\n",
+    ]
+    path = tmp_path / "activity.log"
+    # Late old appends and untimestamped output inside the window do not end the search.
+    path.write_text(old * 4000 + window[0] + old * 40 + "  continuation\n" * 1000
+                    + window[1] + "2026-11-17 00:02:00 UTC WT CLAIM WT-2 by wt-new — later\n")
+    assert list(startup_check._window_lines(path, first, last)) == window
+    with path.open("rb") as log:
+        offset = startup_check._window_offset(log, first.encode())
+    before_window = len((old * 4000).encode())
+    assert before_window - 6 * 1024 < offset < before_window
 
 
 def test_local_startup_lookup_reads_closed_ticket_without_loading_store(wt_env, monkeypatch):

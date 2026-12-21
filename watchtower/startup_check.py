@@ -129,13 +129,43 @@ def check(path, *, since, lookup, now=None, threshold=30,
                 evidence=json.dumps(evidence, sort_keys=True))
 
 
+_TAIL_BLOCK = 1 << 20
+_QUIET_BLOCKS = 4
+_LINE_STAMP = re.compile(rb"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", re.MULTILINE)
+
+
+def _window_offset(log, first_second):
+    """Find where the window's lines begin by reading backward from the end.
+
+    The log is never rotated, so reading it whole costs more disk time every
+    day (WT-174). Writers can append out of timestamp order, so one old line
+    does not end the search: it takes several consecutive blocks holding only
+    older lines. Blocks without any timestamp prove nothing and do not count.
+    """
+    offset = log.seek(0, 2)
+    quiet = 0
+    while offset and quiet < _QUIET_BLOCKS:
+        size = min(_TAIL_BLOCK, offset)
+        offset -= size
+        log.seek(offset)
+        stamps = _LINE_STAMP.findall(log.read(size))
+        if stamps:
+            quiet = quiet + 1 if max(stamps) < first_second else 0
+    return offset
+
+
 def _window_lines(path, first_second, last_second):
     # Writers can append out of timestamp order. Scan the timestamp prefixes
     # in file order and leave exact, sub-second bounds to the event parser.
-    with path.open() as log:
+    first, last = first_second.encode(), last_second.encode()
+    with path.open("rb") as log:
+        offset = _window_offset(log, first)
+        log.seek(offset)
+        if offset:
+            log.readline()  # The offset can land inside an older line.
         for line in log:
-            if first_second <= line[:19] <= last_second:
-                yield line
+            if first <= line[:19] <= last:
+                yield line.decode("utf-8", "replace")
 
 
 def _lookup_ticket(ref):

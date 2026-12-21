@@ -515,3 +515,23 @@ claiming). From count start through verified persisted ownership, the old
 path took 33.48s and the new path took 18.05s. These holds model contention
 and do not reconstruct the precise production lock schedule. The ongoing
 30s natural check includes launcher overhead omitted by this replay.
+
+## WT-174: the startup check timed out again during a disk stall
+
+On December 21 at 22:34 UTC the shared startup command timed out while the
+one-minute load rose from 19.99 to 30.99 in 30 seconds. Natural startups in
+the window took 9-12s, so startup had not regressed. The check still read the
+whole activity log, which is never rotated: 330 MB for a 24-hour window that
+occupied the last 9 MB.
+
+The check now reads backward from the end in 1 MiB blocks until four
+consecutive timestamped blocks hold only lines older than the window, then
+scans forward in file order. The four-block margin keeps late appends from
+ending the search early.
+
+On a frozen log, old and new receipts were identical, as were the selected
+lines for windows of 1, 2, 5, 10 and 25 days. Bytes read fell from 330 MB to
+27 MB. With log reads slowed to 10 MB/s, the old check hit the 30-second
+deadline and the new one took 2.92s. The replay models a stalled disk; the
+historical log does not record which phase was waiting. A timeout still
+files a ticket, because a check that hangs must stay visible.
