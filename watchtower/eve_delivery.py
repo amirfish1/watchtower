@@ -78,7 +78,7 @@ def _eve_managed(policy, tenant):
     data = Path(config["data"])
     if (data / "intake-seeds" / (tenant + ".json")).exists():
         return True
-    for channel in ("imessage", "whatsapp"):
+    for channel in ("imessage", "whatsapp", "telegram"):
         links = data / (channel + "-links.json")
         if links.exists() and tenant in json.loads(links.read_text()).values():
             return True
@@ -128,7 +128,7 @@ def _request_basis(data, ticket, request):
         return "owner-handled"
     if route is not None and _final_proof(data, ticket, request, route):
         return "final"
-    if route is not None and _reconciled(data, ticket, request, route):
+    if route is not None and route[0] != "telegram" and _reconciled(data, ticket, request, route):
         return "receipt"
     if _private_resolution(ticket):
         return "private"
@@ -137,8 +137,12 @@ def _request_basis(data, ticket, request):
 
 def _route(data, ticket, request):
     tenant = ticket["client_id"]
+    # Telegram is eligible only as an explicit original route. Its short,
+    # chat-local IDs must never participate in legacy receipt reconciliation.
     routes = []
-    for channel in ("imessage", "whatsapp"):
+    for channel in ("imessage", "whatsapp", "telegram"):
+        if channel == "telegram" and not (request.get("transport") == channel and request.get("chatId")):
+            continue
         links = data / (channel + "-links.json")
         if links.exists():
             routes.extend((channel, chat) for chat, owner in json.loads(links.read_text()).items()
@@ -422,7 +426,17 @@ def _result_matches(data, *, chat, since, ids, final):
                     and all(isinstance(mid, str) and mid.strip() for mid in mids)):
                 continue
             if final is not None:
-                if result.get("finalDelivery") == final:
+                expected = final
+                if final["transport"] == "telegram":
+                    # customer-updates.mjs binds a single photo to the
+                    # provider ID and the reviewed preview in the same row.
+                    sha = result.get("previewSha")
+                    if (len(mids) != 1 or not re.fullmatch(r"[1-9][0-9]*", mids[0])
+                            or type(result.get("sent")) is not int or result["sent"] != 1
+                            or not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{64}", sha)):
+                        continue
+                    expected = dict(final, previewSha=sha, messageId=mids[0])
+                if result.get("finalDelivery") == expected:
                     return True
             elif any(provider_id in mids for provider_id in ids):
                 return True
@@ -433,7 +447,24 @@ def _final_proof(data, ticket, request, route):
     transport, chat = route
     since = _since(ticket, data, transport, chat, honor_handoff=True)
     final = dict(tenantId=ticket["client_id"], transport=transport, ref=ticket["ref"])
-    return _result_matches(data, chat=chat, since=since, ids=(), final=final)
+    if _result_matches(data, chat=chat, since=since, ids=(), final=final):
+        return True
+
+    # Q2061, gateway/tal-tickets.mjs. Only final ticket updates can cross
+    # chats. Keep original ownership and honor later handoffs in either chat.
+    target = "tg:-5438178402"
+    links = data / "telegram-links.json"
+    preference = data / "tal-ticket-route"
+    if (ticket["client_id"] != "tal-hayat-e49e0c"
+            or not re.fullmatch(r"SITE-TAL-E49E0C-[1-9][0-9]*", ticket["ref"])
+            or route != ("whatsapp", "120363430683147571@g.us")
+            or route != (request.get("transport"), request.get("chatId"))
+            or not preference.exists() or preference.read_text().strip() != target
+            or not links.exists() or json.loads(links.read_text()).get(target) != ticket["client_id"]):
+        return False
+    since = max(since, _since(ticket, data, "telegram", target, honor_handoff=True))
+    return _result_matches(data, chat=target, since=since, ids=(),
+                           final=dict(final, transport="telegram"))
 
 
 def _reconciled(data, ticket, request, route):
