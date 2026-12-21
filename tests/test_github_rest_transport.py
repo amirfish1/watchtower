@@ -9,6 +9,7 @@ tests drive the real `_run` -> `_run_raw` -> subprocess path against a fake
 import json
 import os
 import stat
+import subprocess
 import sys
 from collections import OrderedDict
 from pathlib import Path
@@ -326,6 +327,39 @@ def test_full_comment_page_does_not_hide_new_page(metered_reads):
     assert [(r["page"], r["conditional"]) for r in rows if r["route"] == "comments"] == [
         (1, False), (1, False), (2, False),
     ]
+
+
+def test_cold_process_revalidates_shared_issue_and_comments(metered_reads, monkeypatch):
+    b, state, log = metered_reads
+    b._run(["issue", "comment", "1", "--repo", "o/r"], body="Original")
+    script = """
+from watchtower.github_backend import GitHubIssuesBackend
+b = GitHubIssuesBackend.__new__(GitHubIssuesBackend)
+b.repo = "o/r"
+b.repo_path = None
+print(b._run(["issue", "view", "1", "--repo", "o/r", "--json", "body,comments"]))
+"""
+
+    def read():
+        result = subprocess.check_output([sys.executable, "-c", script], text=True)
+        return json.loads(result)["comments"][0]["body"]
+
+    assert [read() for _ in range(4)] == ["Original"] * 4
+    data = _state(state)
+    data["issues"][0]["comments"][0]["body"] = "Edited elsewhere"
+    state.write_text(json.dumps(data))
+    assert read() == "Edited elsewhere"
+    monkeypatch.setenv("GH_TOKEN", "another-test-credential")
+    assert read() == "Edited elsewhere"
+
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [r["http_status"] for r in rows] == [
+        200, 200, 304, 304, 304, 304, 304, 304, 304, 200, 200, 200,
+    ]
+    database = Path(os.environ["WATCHTOWER_DATA_DIR"]) / "github-rest-cache" / "reads.sqlite3"
+    assert stat.S_IMODE(database.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(database.stat().st_mode) == 0o600
+    assert b"another-test-credential" not in database.read_bytes()
 
 
 def test_rest_measurement_rotates_bounded_files(tmp_path, monkeypatch):
