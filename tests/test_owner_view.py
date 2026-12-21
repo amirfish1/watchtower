@@ -428,3 +428,12 @@ def test_both_worker_goals_require_owner_brief_at_block_time():
         for field in ("What happened", "Last word", "Why blocked", "Recommendation",
                       "Why not", "Confidence", "Time relevance", "Impact and risk", "Your call"):
             assert "\n" + field + ":" in goal
+
+
+def test_both_worker_goals_require_delivery_check():
+    from watchtower import workers
+    for goal in (workers.DRAIN_GOAL_TEMPLATE, workers.RUN_ONCE_GOAL_TEMPLATE):
+        assert goal.count("DELIVERY CHECK:") == 1
+        assert "original human request" in goal
+        assert "in their current state" in goal
+        assert "hold the send" in goal

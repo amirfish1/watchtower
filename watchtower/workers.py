@@ -541,6 +541,15 @@ SUMMARY_STYLE = (
 # follow-up/unresolved item that cites no ticket ref.
 # No braces: safe for the templates' .format() calls.
 CLOSE_COMPLETENESS = (
+    "DELIVERY CHECK: Before sending, closing or reporting success, reread the "
+    "original human request and latest clarifications. Compare each requested "
+    "outcome, recipient, format, link and constraint with the actual deliverable. "
+    "Verify the recipient can use it for the requested task in their current "
+    "state, stopping before any unauthorized action. A receipt proves transport "
+    "only. A dashboard without the requested action, future eligibility or "
+    "instructions for a different task do not satisfy the request. Record the "
+    "check and evidence in the resolution. If a required outcome is missing, "
+    "hold the send, keep working or record the real blocker. "
     "CLOSED MEANS DONE: done means the reason the ticket was filed has gone "
     "away -- the symptom it reports no longer reproduces -- not that you "
     "fixed one plausible cause of it. Close a ticket only when every part it "
