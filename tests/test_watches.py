@@ -147,6 +147,102 @@ def test_still_red_watch_files_new_evidence_after_its_ticket_closes(env, tmp_pat
     assert third not in (first, new) and q.get(third)["status"] == "open"
 
 
+@pytest.mark.parametrize("env", ["file"], indirect=True)
+@pytest.mark.parametrize("legacy_registry", [False, True])
+def test_flapping_watch_returns_to_its_unclosed_ticket(env, tmp_path, legacy_registry):
+    """WT-176: a load dip mid-repair filed OPS-2222 beside in-progress OPS-2221."""
+    q, *_ = env
+    receipt = check(tmp_path)
+    ref = close(env, tmp_path)
+
+    def run(status, evidence):
+        receipt.write_text(json.dumps(dict(status=status, real_data=True, evidence=evidence)))
+        items = [q.get(ref), *q.list_items(project="WATCH-FAIL")]
+        return watches.run("natural-check", items=items)[0].get("failure_ref")
+
+    def passes():
+        run("pass", "load1 9.09")
+        if legacy_registry:  # The pass was recorded before the field existed.
+            with watches._lock():
+                data = watches._load()
+                data["bindings"][ref + ":natural-check"].pop("cleared_failure_ref", None)
+                watches._save(data)
+
+    def flaps(alert):
+        return [e["text"] for e in q.get(alert)["history"]
+                if e.get("text", "").startswith(watches._FLAP_PREFIX)]
+
+    first = run("fail", "load1 22.5")
+    assert q.claim_by_ref(first, "ops-worker")["status"] == "in_progress"
+    passes()
+    assert run("fail", "load1 31.2") == first
+    # Still red after returning: the ticket's own episode is in force again.
+    assert run("fail", "load1 33.0") == first
+    passes()
+    run("pass", "load1 8.0")
+    assert run("fail", "load1 40.0") == first
+    assert [t["ref"] for t in q.list_items(project="WATCH-FAIL")] == [first]
+    assert q.get(first)["status"] == "in_progress"
+    # Repeats differing only in numbers add one comment; a new kind adds another.
+    assert len(flaps(first)) == 1 and "31.2" in flaps(first)[0]
+    passes()
+    assert run("fail", "swap exhausted") == first
+    assert len(flaps(first)) == 2 and "swap exhausted" in flaps(first)[1]
+
+    # Closed, then red again after a pass: a new incident gets a new ticket.
+    passes()
+    assert q.close(first, resolution="Load repaired")["status"] == "closed"
+    second = run("fail", "load1 22.5")
+    assert second != first and q.get(second)["status"] == "open"
+    assert run("fail", "load1 22.5") == second
+    passes()
+    assert run("fail", "load1 22.5") == second
+    # Closing it while red still re-alerts only for materially new evidence.
+    assert q.close(second, resolution="Load repaired")["status"] == "closed"
+    assert run("fail", "load1 25.0") == second
+    third = run("fail", "disk full")
+    assert third not in (first, second) and q.get(third)["status"] == "open"
+
+
+@pytest.mark.parametrize("env", ["file"], indirect=True)
+def test_replaced_watch_does_not_return_to_the_old_revisions_ticket(env, tmp_path):
+    q, *_ = env
+    receipt = check(tmp_path, dict(status="fail", real_data=True, evidence="old rule"))
+    item = q.get(close(env, tmp_path))
+    first = watches.run("natural-check", items=[item])[0]["failure_ref"]
+    receipt.write_text(json.dumps(dict(status="pass", real_data=True, evidence="ok")))
+    watches.run("natural-check", items=[item])
+    command = shlex.join(["cat", "receipt.json"])
+    watches.register("natural-check", command=command, cwd=str(tmp_path), where="test host",
+                     schedule="daemon every minute", every=60, queue="WATCH-FAIL",
+                     replace=True, reason="new rule")
+    receipt.write_text(json.dumps(dict(status="fail", real_data=True, evidence="new rule")))
+    assert watches.run("natural-check", items=[item])[0]["failure_ref"] != first
+
+
+@pytest.mark.parametrize("env", ["file"], indirect=True)
+def test_generic_failure_does_not_return_to_a_hosted_ci_incident(env, tmp_path):
+    q, *_ = env
+    evidence = dict(url="https://github.com/o/r/actions/runs/123", attempt=1,
+                    conclusion="failure", checks={"unit": "failure"})
+    receipt = check(tmp_path)
+    ref = close(env, tmp_path)
+    # A pre-incident-key alert for this run is still open and gets adopted.
+    old = q.enqueue(project="WATCH-FAIL", source="wt-watch", title="Existing CI alert",
+                    dedupe_key=f"watch:{ref}:natural-check:0",
+                    note=f"Command: old\nEvidence: {evidence}{watches._FAILURE_FOOTER}")
+
+    def run(status, value):
+        receipt.write_text(json.dumps(dict(status=status, real_data=True, evidence=value)))
+        return watches.run("natural-check", items=[q.get(ref), q.get(old["ref"])])[0].get("failure_ref")
+
+    assert run("fail", evidence) == old["ref"]
+    run("pass", "green")
+    assert run("fail", "runner unreachable") != old["ref"]
+    run("pass", "green")
+    assert run("fail", evidence) == old["ref"]
+
+
 def test_material_change_ignores_volatile_numbers_and_clipped_tokens():
     def filed(evidence):
         return dict(note=f"Check: x\nEvidence: {evidence}{watches._FAILURE_FOOTER}")

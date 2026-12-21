@@ -8,6 +8,11 @@ External ticket bodies cannot introduce or change a command. A later duplicate
 inherits the most recent receipt immediately. One execution failure creates one
 failure ticket, without reopening the originals.
 
+A check that passes and then fails again returns to its previous failure ticket
+while that ticket is unclosed, and adds the new evidence as a comment (once per
+materially distinct diagnostic). After the ticket closes, a pass followed by a
+failure files a new one. Hosted CI incidents follow the run-attempt rule below.
+
 Within a queue, full and partial hosted CI reports for the same repository,
 run and attempt share one investigation. Check all failed jobs on the run even
 when the first report covers a subset. A rerun gets a separate investigation.

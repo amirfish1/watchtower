@@ -134,7 +134,8 @@ def register(name, *, command, cwd, where, schedule, queue, every=300,
                         first_real_pass=bound.get("first_real_pass", "")))
                     bound.update(spec=dict(spec, origin=bound["spec"]["origin"]),
                                  last={}, first_real_pass="", episode=bound.get("episode", 0) + 1,
-                                 failure_ref="", pending_after_failure=False)
+                                 failure_ref="", cleared_failure_ref="",
+                                 pending_after_failure=False)
         data["checks"][name] = spec
         data.setdefault("registered_at", {}).setdefault(name, time.time())
         _save(data)
@@ -229,6 +230,8 @@ def sync(items):
                                                 episode=peer.get("episode", 0),
                                                 failure_ref=peer.get("failure_ref", ""),
                                                 pending_after_failure=peer.get("pending_after_failure", False))
+                    if "cleared_failure_ref" in peer:
+                        data["bindings"][key]["cleared_failure_ref"] = peer["cleared_failure_ref"]
                 data["bindings"][key]["origin_item"] = {
                     k: item[k] for k in ("ref", "project", "title", "created_at", "status") if k in item}
                 # A repair can age out of the inventory while its watch keeps running.
@@ -611,6 +614,38 @@ def _legacy_ci_keys(items):
     return keys
 
 
+_FLAP_PREFIX = "Watch failed again after passing while this ticket was still open.\nEvidence: "
+
+
+def _cleared_alert(q, binding, by_ref, anchor, episode):
+    """The generic alert a pass cleared, if the check should return to it.
+
+    A pass does not prove the incident is over while someone still works its
+    ticket (WT-176: a load dip mid-repair filed a second ticket and worker).
+    Hosted CI incidents are keyed by run attempt and never reused here.
+    """
+    if "cleared_failure_ref" in binding:
+        ref = binding["cleared_failure_ref"]
+        alert = (by_ref.get(ref) or q.get(ref)) if ref else None
+    else:  # A registry entry whose last pass predates the field.
+        key = f"watch:{anchor}:{episode - 1}"
+        alert = next((i for i in by_ref.values() if i.get("dedupe_key") == key), None)
+    if (not alert or not re.fullmatch(r"watch:.+:\d+", alert.get("dedupe_key") or "")
+            or _hosted_ci_key(_filed_ci_evidence(alert))):
+        return None
+    return alert
+
+
+def _record_flap(q, failure, evidence):
+    """Add a returning failure's evidence, once per materially distinct diagnostic."""
+    text = _FLAP_PREFIX + q._clip(str(evidence), 4000)
+    if any(event.get("event") == "comment"
+           and _mask_volatile(event.get("text", "")) == _mask_volatile(text)
+           for event in failure.get("history", [])):
+        return failure
+    return q.comment(failure["ref"], text, by="system") or failure
+
+
 def _record_ci_contributors(q, failure, group):
     contributors = sorted({(bound["spec"]["name"], original["ref"]) for _, bound, original in group})
     text = "Hosted CI watch observations: " + ", ".join(f"{name} ({ref})" for name, ref in contributors)
@@ -739,6 +774,7 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
     pending_after_failure = bool(failure_ref and (
         representative.get("pending_after_failure") or _real_pending(representative.get("last", {}))))
     first_real_pass = representative.get("first_real_pass", "")
+    cleared_failure_ref = representative.get("cleared_failure_ref")
     failure = None
     hosted_ci = bool(_hosted_ci_run(result["evidence"]) or _BYM_CI_COMMAND.search(spec["command"]))
     if result["status"] in ("fail", "error"):
@@ -751,6 +787,7 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
         anchor = peers[0][0]
         dedupe_key = f"watch:{anchor}:{episode}"
         predecessor = ""
+        cleared = None
         previous_key = (previous or {}).get("dedupe_key", "")
         # Older registration replacements advanced the episode but
         # could leave the previous revision's failure ref in place.
@@ -769,6 +806,9 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
                 predecessor = failure_ref
             else:
                 dedupe_key = previous_key
+        elif not failure_ref:
+            cleared = _cleared_alert(q, representative, by_ref, anchor, episode)
+            predecessor = cleared["ref"] if cleared else ""
         origins = ", ".join(original["ref"] for _, _, original in group)
         names = ", ".join(dict.fromkeys(b["spec"]["name"] for _, b, _ in group))
         evidence_quality = ""
@@ -789,7 +829,13 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
                                  f"Evidence: {evidence}{footer}")
         if incident_key:
             failure = _record_ci_contributors(q, failure, group)
-        if failure["ref"] != failure_ref:
+        if cleared:
+            if failure["ref"] == cleared["ref"]:
+                # Resume that alert's episode, or the next red run would not
+                # recognise its key and would file the duplicate after all.
+                episode = int(failure["dedupe_key"].rsplit(":", 1)[1])
+                failure = _record_flap(q, failure, evidence)
+        elif failure["ref"] != failure_ref:
             if predecessor:
                 episode += 1
             pending_after_failure = False
@@ -798,6 +844,7 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
         first_real_pass = first_real_pass or q._now_iso()
         if failure_ref:
             episode += 1
+            cleared_failure_ref = failure_ref
         failure_ref = ""
         pending_after_failure = False
     elif failure_ref and _real_pending(result):
@@ -811,6 +858,8 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
                 continue
             target.update(episode=episode, failure_ref=failure_ref, first_real_pass=first_real_pass,
                           pending_after_failure=pending_after_failure, last=result)
+            if cleared_failure_ref is not None:
+                target["cleared_failure_ref"] = cleared_failure_ref
             if original.get("status") == "closed":
                 results.append(dict(origin=original["ref"], check=bound["spec"]["name"], **result))
         _save(current)
