@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+from zoneinfo import ZoneInfo
 
 
 _BOUNDARY = ("close", "closed", "reopen", "reopened")
@@ -106,11 +107,94 @@ def _basis(policy, ticket):
     if not requests and seed.exists():
         requests = [r for r in json.loads(seed.read_text())["requests"]
                     if r.get("tenantId") == tenant and (r.get("ticketRef") or "").split(":")[0] == ref]
+    if not requests and _scheduled_receipt(data, ticket):
+        return "receipt"
     if requests and all(r.get("fromTeam") is True for r in requests):
         return "staff"
     if len(requests) != 1:
         return ""
     return _request_basis(data, ticket, requests[0])
+
+
+def _scheduled_receipt(data, ticket):
+    """One same-day WhatsApp follow-up, explicitly routed through its origin.
+
+    The scheduled job has no intake of its own. Never inherit the original's
+    close basis. Require a unique approved delivery and a single audited answer.
+    """
+    text = ticket.get("text") or ""
+    if not text.startswith("Send ONE follow-up ") or not ticket.get("dedupe_key"):
+        return False
+    eastern = ZoneInfo("America/New_York")
+    created = datetime.fromisoformat(ticket["created_at"].replace("Z", "+00:00"))
+    if created.tzinfo is None:
+        return False
+    day = created.astimezone(eastern)
+    window = f"WhatsApp group, today ({day:%A, %b} {day.day}, {day.year}, ET) only."
+    if not text.splitlines()[0].endswith(window) or text.count("Origin:") != 1:
+        return False
+    origin = re.search(r"^Origin: ([A-Z0-9-]+-([1-9]\d*)) / (REQ-[a-f0-9]+)\.", text, re.M)
+    if not origin or text.count("WT_TICKET_REF=") != 1 or text.count("PILOT_DELIVERY_CHAT=") != 1:
+        return False
+    ref, number, request_id = origin.groups()
+    command = re.search(r"^WT_TICKET_REF=(\S+) .*?PILOT_DELIVERY_CHAT='(\d+@g\.us)' ", text, re.M)
+    if (not command or command[1] != ref or ref == ticket["ref"]
+            or ref.rsplit("-", 1)[0] != ticket["ref"].rsplit("-", 1)[0]):
+        return False
+    chat = command[2]
+    tenant = ticket["client_id"]
+    originals = [r for r in _rows(data / "requests.jsonl")
+                 if r.get("tenantId") == tenant and
+                 (r.get("id") == request_id or (r.get("ticketRef") or "").split(":")[0] == ref)]
+    if len(originals) != 1:
+        return False
+    request = originals[0]
+    if (request.get("id") != request_id or request.get("ticketRef") != ref
+            or request.get("fromTeam") or request.get("transport") != "whatsapp"
+            or request.get("chatId") != chat or _route(data, ticket, request) != ("whatsapp", chat)
+            or not request.get("createdAt") or _ms(request["createdAt"]) > created.timestamp() * 1000):
+        return False
+
+    return _approved_followup(data, ticket, ref, number, chat, day)
+
+
+def _approved_followup(data, ticket, ref, number, chat, day):
+    tenant = ticket["client_id"]
+    path = data / "whatsapp-outbox.jsonl"
+    if not path.exists():
+        return False
+    deliveries = []
+    for row in _rows(path):
+        if (row.get("tenantId") != tenant or row.get("chatId") != chat
+                or row.get("live") is not True or row.get("delivery") is not True
+                or ref not in (row.get("ticketRef"), *(row.get("ticketRefs") or []))):
+            continue
+        sent = datetime.fromisoformat(row["at"].replace("Z", "+00:00"))
+        if sent.tzinfo is None:
+            return False
+        if sent.astimezone(day.tzinfo).date() == day.date():
+            deliveries.append(row)
+    if len(deliveries) != 1:
+        return False
+    row = deliveries[0]
+    mids = row.get("messageIds")
+    public = row.get("publicText") or ""
+    if (row.get("approvedOnCard") is not True or row.get("handoff") or row.get("expectsAnswer")
+            or row.get("ticketRef") != ref or row.get("ticketRefs") not in (None, [], [ref])
+            or not public.startswith(f"#{number}\n") or not row.get("receiptId")
+            or not isinstance(mids, list) or len(mids) != 1
+            or not isinstance(mids[0], str) or not _PROVIDER.fullmatch(mids[0])):
+        return False
+    at = _ms(row["at"])
+    if at <= _since(ticket, data, "whatsapp", chat, honor_handoff=False):
+        return False
+    for event in ticket.get("history") or []:
+        answer = event.get("text") or ""
+        if (event.get("event") == "answer" and event.get("at") and _ms(event["at"]) >= at
+                and answer.startswith(f"Message {mids[0]} covers this ticket.")
+                and _credits(dict(row, message=public), ticket["ref"], [answer])):
+            return True
+    return False
 
 
 def _request_basis(data, ticket, request):
