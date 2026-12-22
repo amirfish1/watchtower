@@ -179,7 +179,9 @@ def _print_status(rows: List[dict]) -> None:
                 print(f"  ⚠ {s['ref']}{check}: {s['reason'][:200]}")
 
     rows_w = workers.list_workers(prune=False)
-    workers.annotate_activity(rows_w, q.list_items())
+    items = q.list_items(readonly=True)
+    workers.annotate_activity(rows_w, items)
+    by_ref = {str(it.get("ref")): it for it in items}
     print()
     print(f"workers ({sum(1 for w in rows_w if w.get('alive'))} live / {len(rows_w)})")
     if not rows_w:
@@ -194,7 +196,7 @@ def _print_status(rows: List[dict]) -> None:
         ref = w.get("active_ref")
         if ref:
             since = w.get("active_since_human")
-            activity = f"-> {_display_ref(ref)}" + (f" ({since})" if since else "")
+            activity = f"-> {_display_ref(by_ref.get(ref) or ref)}" + (f" ({since})" if since else "")
         elif w.get("last_closed_ref"):
             activity = f"idle (last: {w['last_closed_ref']})"
         else:
@@ -484,10 +486,16 @@ def _waiting_note(item: dict, by_ref: dict) -> str:
     if item.get("status") != "open" or not (item.get("blocked_by") or item.get("duplicate_of")):
         return ""
     state, ref = q.blocker_verdict(item, by_ref)
+    if state not in ("waiting", "stuck"):
+        return ""
+    # The record is normally loaded already; reading it again just for its name
+    # costs a GitHub call per row (WT-182). Remote evidence carries no title.
+    known = by_ref.get(ref) or {}
+    shown = _display_ref(known if known.get("title") else ref)
     if state == "waiting":
-        return f"waiting on {_display_ref(ref)}"
+        return f"waiting on {shown}"
     if state == "stuck":
-        return f"blocked: {_display_ref(ref)} declined/unresolved"
+        return f"blocked: {shown} declined/unresolved"
     return ""
 
 
@@ -668,7 +676,7 @@ def cmd_ls(args: argparse.Namespace) -> int:
                                       client_id=getattr(args, "client_id", None))
         blockers = sorted({str(b) for i in items for b in (i.get("blocked_by") or [])}
                           | ({str((i.get("wait") or {}).get("ref") or "") for i in items} - {""}))
-        all_items = items + list(q.items_by_refs(blockers).values())
+        by_ref = q._refs_index(items + list(q.items_by_refs(blockers).values()))
         unresolved_total = 0
     else:
         # fresh=True for the same reason as `wt status`: a CLI read always
@@ -676,10 +684,7 @@ def cmd_ls(args: argparse.Namespace) -> int:
         items = q.list_items(project=args.queue, fresh=True)
         if getattr(args, "client_id", None) is not None:
             items = [i for i in items if i.get("client_id", "") == args.client_id]
-        from .dependencies import resolve
-        all_items = list(resolve(items, [b for it in items
-                              for b in (it.get("blocked_by") or [])],
-                                 fresh=True).values())
+        listed = items
         # Counted over the WHOLE queue, before the status filter, so the default
         # (active) view still surfaces that closed-but-unresolved work exists.
         unresolved_total = len(_unresolved_items(items))
@@ -702,15 +707,15 @@ def cmd_ls(args: argparse.Namespace) -> int:
     else:
         total = len(items)
         limit = args.limit or max(total - offset, 0)
+        # Only the shown rows need blockers. An exact GitHub read per blocker
+        # of the whole queue took over a minute (WT-182); claims still do them.
+        from .dependencies import with_blockers
+        by_ref = with_blockers(listed, rows=items[offset:offset + limit])
     if args.json:
         if windowed:
-            # Resolve blockers by ref lookup, not by loading every queue.
-            by_ref = q._refs_index(all_items)
             rows = [dict(i, waiting_on=q.waiting_on(i, by_ref)) for i in items]
             print(json.dumps({**wmeta, "items": rows}, indent=2))
             return 0
-        # all_items includes only this queue and its named parents.
-        by_ref = q._refs_index(all_items)
         page = items[offset:offset + limit]
         rows = [dict(i, waiting_on=q.waiting_on(i, by_ref)) for i in page]
         if offset:
@@ -734,7 +739,6 @@ def cmd_ls(args: argparse.Namespace) -> int:
               f"items (wt unresolved -q {args.queue})")
     print(f"{'REF':<14}{'STATUS':<12}{'WORKER':<22}TITLE")
     print("-" * 72)
-    by_ref = q._refs_index(all_items)
     for it in items[offset:offset + limit]:
         machine = it.get("claimed_machine") or it.get("closed_machine") or ""
         worker = q.with_machine(

@@ -232,13 +232,15 @@ def resolve(items, refs, *, project="", fresh=True, transitive=False):
     return by_ref
 
 
-def with_blockers(items, *, fresh=False):
+def with_blockers(items, *, rows=None, fresh=False):
     """``_refs_index(items)`` plus blockers of unfinished tickets that the list
-    view lacks. Judged without them, an old closed blocker reads as waiting."""
+    view lacks. Judged without them, an old closed blocker reads as waiting.
+    ``rows`` limits the tickets whose blockers matter (default: ``items``)."""
     from . import queue as q
 
     by_ref = q._refs_index(items)
-    missing = [str(ref) for it in items if it.get("status") != "closed"
+    missing = [str(ref) for it in (items if rows is None else rows)
+               if it.get("status") != "closed"
                for ref in it.get("blocked_by") or []
                if not q._effective_blocker(str(ref), by_ref)[1]]
     return resolve(items, missing, fresh=fresh) if missing else by_ref

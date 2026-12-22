@@ -525,17 +525,13 @@ def all_status(
         if not include_archived and not project and config.ticket_is_archived(it):
             continue
         by_queue.setdefault(it.get("project") or "GEN", []).append(it)
-    from .dependencies import resolve, with_blockers
-    by_ref = q._refs_index(fetched) if project else with_blockers(fetched, fresh=fresh)
+    # Status is advisory: listed rows and the closed-blocker memo are enough.
+    # Exact reads, one GitHub call at a time, are for claims (WT-182).
+    from .dependencies import with_blockers
+    by_ref = with_blockers(fetched, rows=[it for it in fetched if it.get("status") == "open"])
     # Unscoped, ``fetched`` is every ticket: the group-plan index each queue
     # row needs. A scoped read holds one queue, so rows list the rest.
     group_index = None if project else by_ref
-    # Resolve only named parents for scoped health; never enumerate unrelated
-    # GitHub queues just to explain a local dependency.
-    if project:
-        by_ref = resolve(fetched, [b for it in fetched
-                         if it.get("status") == "open"
-                         for b in (it.get("blocked_by") or [])], fresh=fresh)
     waiting_refs = {
         str(it.get("ref")) for it in fetched
         if it.get("status") == "open" and (it.get("blocked_by") or it.get("duplicate_of"))

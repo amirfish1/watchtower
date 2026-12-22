@@ -132,6 +132,63 @@ def test_closed_blocker_outside_the_recent_view_does_not_strand_a_dead_claim(mix
     assert q.count_claimable(project="LOCAL") == 1
 
 
+def count_exact_reads(q, monkeypatch):
+    backend_type = type(q._github_backend_for_project("REMOTE"))
+    reads, get = [], backend_type.get
+    monkeypatch.setattr(backend_type, "get",
+                        lambda self, ref, *a, **kw: reads.append(ref) or get(self, ref, *a, **kw))
+    return backend_type, reads
+
+
+@pytest.mark.parametrize("command", [
+    ["ls", "-q", "REMOTE"], ["ls", "-q", "REMOTE", "--status", "open"], ["status", "-q", "REMOTE"]])
+def test_display_reuses_listed_blockers(mixed, monkeypatch, capsys, command):
+    """WT-182: listing read every blocker of the queue again, one GitHub call each."""
+    from watchtower import cli
+
+    q, _ = mixed
+    upstream = parent(q)
+    waiting = [q.enqueue(project="REMOTE", title=f"step {n}", note="n",
+                         blocked_by=[upstream])["ref"] for n in range(3)]
+    _, reads = count_exact_reads(q, monkeypatch)
+
+    assert cli.main(command) == 0
+
+    out = capsys.readouterr().out
+    assert reads == []
+    if command[0] == "ls":
+        assert out.count(f"waiting on {upstream}:owner-acceptance") == len(waiting)
+    else:
+        assert f"[{len(waiting)} waiting on deps]" in out
+
+
+def test_list_reads_only_displayed_rows_unlisted_blockers(mixed, monkeypatch, capsys):
+    from watchtower import cli, github_backend
+
+    q, _ = mixed
+    upstreams = [parent(q) for _ in range(5)]
+    for upstream in upstreams:
+        child(q, blocked_by=[upstream])
+    finished = parent(q)
+    done = child(q, blocked_by=[finished])
+    for ref in [*upstreams[1:], finished]:
+        q.claim_by_ref(ref, "upstream")
+        q.close(ref, "upstream", resolution={"summary": "accepted", "no_code": True})
+    q.claim_by_ref(done, "downstream")
+    q.close(done, "downstream", resolution={"summary": "done", "no_code": True})
+    backend_type, reads = count_exact_reads(q, monkeypatch)
+    monkeypatch.setattr(backend_type, "list_items", lambda *_a, **_kw: [])
+    monkeypatch.setattr(github_backend, "_read_persisted_list_cache", lambda: {})
+
+    assert cli.main(["ls", "-q", "LOCAL", "--limit", "2"]) == 0
+
+    out = capsys.readouterr().out
+    # The open blocker still shows as waiting, the closed one does not.
+    assert out.count("waiting on") == 1
+    assert f"waiting on {upstreams[0]}:owner-acceptance" in out
+    assert sorted(reads) == sorted(upstreams[:2])
+
+
 def test_supersession_keeps_cross_backend_and_release_gates(mixed):
     from watchtower.dependencies import local_host, resolve
 
