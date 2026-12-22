@@ -148,6 +148,7 @@ def test_codex_reject_resume_requires_new_activity_and_expires(wt, monkeypatch, 
     resume_at = wt.q.get(ref)["resume"]["at"]
     from watchtower.queue import _iso_ts
     started = _iso_ts(resume_at)
+    wt.base = started  # setup can take seconds; keep the clock and the writes on one origin
     written = started + 60 if resumed_write else started
     os.utime(rollout, (written, written))
     wt.clock(90)
