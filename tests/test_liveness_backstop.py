@@ -1528,6 +1528,43 @@ def test_silent_ambient_claim_is_reported_not_steered(lv, monkeypatch):
     assert lv.liveness.sweep(now=base) == [] and sent == []
 
 
+def _watch_script():
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().parent.parent / "scripts" / "watch-silent-claims.py"
+    spec = importlib.util.spec_from_file_location("watch_silent_claims", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_silent_claims_watch_assesses_only_claims(lv, monkeypatch, tmp_path):
+    """WT-185: the check must stay cheap enough to finish on a busy host."""
+    ref, _clock, _sent = _silent_claim(lv, monkeypatch, time.time(), silent_s=5 * 3600)
+    lv.q.enqueue(project=PQ, title="nobody holds this", note="n")
+    assessed = []
+    assess = lv.liveness.assess
+    monkeypatch.setattr(lv.liveness, "assess",
+                        lambda it, *a, **k: assessed.append(it["ref"]) or assess(it, *a, **k))
+    monkeypatch.setattr(lv.q, "list_items", lambda *a, **k: pytest.fail("full listing"))
+    result = _watch_script().check(tmp_path / "none.log")
+    assert result["status"] == "fail" and ref in result["evidence"]
+    assert assessed == [ref]
+
+
+def test_silent_claims_watch_never_passes_on_unread_github_claims(lv, monkeypatch, tmp_path):
+    from watchtower import watches
+    log = tmp_path / "activity.log"
+    log.write_text("x SILENT_CLAIM_NUDGE LQ-1\n")
+    script = _watch_script()
+    assert script.check(log)["status"] == "pass"
+    monkeypatch.setattr(watches, "inventory", lambda **k: (
+        [], [dict(source="o/r:open", missing=False, stale=True)]))
+    result = script.check(log)
+    assert (result["status"], result["real_data"]) == ("pending", False)
+    assert "o/r:open" in result["evidence"]
+
+
 def test_github_handback_needs_live_work_by_original_builder(lv, monkeypatch):
     machine = lv.q.machine_tag()
     item, _, _ = _gh_legacy(lv, monkeypatch, history=[

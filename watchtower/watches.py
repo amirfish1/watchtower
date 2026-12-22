@@ -377,10 +377,34 @@ _TIMEOUT_EVIDENCE = "check exceeded 30 seconds"
 # One timeout may only mean the host was overloaded, so it files nothing until
 # the check times out again. A slow cadence must not delay that second look.
 TIMEOUT_RETRY_S = 300
+# A timeout on a starved host says nothing about the check, so it keeps being
+# retried while the overload lasts. The cap keeps a permanently busy host from
+# hiding a check that really hangs (WT-185).
+OVERLOAD_RETRY_MAX_S = 2 * 3600
 
 
 def _timed_out(result):
     return result.get("status") == "error" and result.get("evidence") == _TIMEOUT_EVIDENCE
+
+
+def _overloaded(*samples):
+    from .spawn_pacing import LOAD_PER_CORE
+    cpus = max(1, os.cpu_count() or 1)
+    return any((sample["load_1m"] or 0) / cpus >= LOAD_PER_CORE for sample in samples)
+
+
+def _retry_timeout_since(result, previous):
+    """When this run of timeouts began if it needs another look, else None."""
+    if not _timed_out(result):
+        return None
+    if not _timed_out(previous):
+        return result["at"]
+    if not previous.get("retry_timeout"):
+        return None  # Already filed; back to the normal cadence.
+    since = previous.get("timeout_since", previous["at"])
+    if result.get("overloaded") and result["at"] - since < OVERLOAD_RETRY_MAX_S:
+        return since
+    return None
 
 
 def _execute(spec):
@@ -758,10 +782,13 @@ def _execute_all(due, workers, batch_at):
         started = time.monotonic()
         result = dict(_execute(spec), took=round(time.monotonic() - started, 1))
         if _timed_out(result):
+            end_sample = _runner_sample()
             _log("WATCH_TIMEOUT", json.dumps(dict(
                 batch_at=batch_at, batch_due=len(due), workers=workers, logical_cpus=os.cpu_count(),
-                check=spec["name"], took=result["took"], started=start_sample, ended=_runner_sample(),
+                check=spec["name"], took=result["took"], started=start_sample, ended=end_sample,
             )))
+            if _overloaded(start_sample, end_sample):
+                result["overloaded"] = True
         return result
     if workers <= 1 or len(due) <= 1:
         for row in due:
@@ -787,8 +814,10 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
     failure = None
     hosted_ci = bool(_hosted_ci_run(result["evidence"]) or _BYM_CI_COMMAND.search(spec["command"]))
     previous_run = max((b.get("last", {}) for _, b, _ in peers), key=lambda row: row.get("at", 0))
-    if _timed_out(result) and not _timed_out(previous_run):
-        result["retry_timeout"] = True  # Recorded; the next run decides (WT-181).
+    timeout_since = _retry_timeout_since(result, previous_run)
+    if timeout_since is not None:
+        # Recorded; the next run decides (WT-181).
+        result.update(retry_timeout=True, timeout_since=timeout_since)
     elif result["status"] in ("fail", "error"):
         previous = (by_ref.get(failure_ref) or q.get(failure_ref)) if failure_ref else None
         evidence = result["evidence"]

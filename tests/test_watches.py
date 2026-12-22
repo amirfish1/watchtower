@@ -1058,7 +1058,7 @@ def test_runner_timeouts_log_batch_and_host_samples_without_changing_alerts(env,
     monkeypatch.setattr(watches, "_execute", lambda spec: (
         dict(status="pass", real_data=True, evidence="healthy") if spec["name"] == "healthy"
         else dict(status="error", real_data=False, evidence=timed_out)))
-    monkeypatch.setattr(watches.os, "getloadavg", lambda: (24.12, 13.0, 7.0))
+    monkeypatch.setattr(watches.os, "getloadavg", lambda: (12.12, 13.0, 7.0))
     monkeypatch.setattr(watches.os, "cpu_count", lambda: 10)
     original_log = q._log
     events = []
@@ -1085,7 +1085,7 @@ def test_runner_timeouts_log_batch_and_host_samples_without_changing_alerts(env,
         assert event["batch_at"] == 1234 and event["batch_due"] == 3
         assert event["workers"] == 2 and event["logical_cpus"] == 10
         assert event["started"]["at"] <= event["ended"]["at"]
-        assert event["started"]["load_1m"] == event["ended"]["load_1m"] == 24.12
+        assert event["started"]["load_1m"] == event["ended"]["load_1m"] == 12.12
 
 
 TIMED_OUT = dict(status="error", real_data=False, evidence="check exceeded 30 seconds")
@@ -1101,8 +1101,10 @@ def hourly(env, tmp_path, monkeypatch):
     assert cli.main(["close", ref, "--worker", "w1", "--summary", "watching", "--no-code",
                      "--watch", "hourly"]) == 0
     items = [q.get(ref)]
+    monkeypatch.setattr(watches.os, "cpu_count", lambda: 16)
 
-    def run(at, result):
+    def run(at, result, load=1.0):
+        monkeypatch.setattr(watches.os, "getloadavg", lambda: (load, load, load))
         monkeypatch.setattr(watches, "_execute", lambda spec: dict(result))
         return watches.run(now=1_000_000 + at, items=items, limit=None)
 
@@ -1130,6 +1132,40 @@ def test_a_check_that_keeps_timing_out_files_one_ticket(hourly):
     assert run(600, TIMED_OUT) == []  # filed: back to the normal cadence
     assert run(3900, TIMED_OUT)[0]["failure_ref"] == ref
     assert [item["ref"] for item in q.list_items(project="WATCH-FAIL")] == [ref]
+
+
+def test_timeouts_on_an_overloaded_host_are_retried_until_it_recovers(hourly):
+    q, run = hourly
+    healthy = dict(status="pass", real_data=True, evidence="fine")
+    for at in range(0, 3600, 300):
+        result, = run(at, TIMED_OUT, load=80.0)
+        assert result["overloaded"] and result["retry_timeout"] and "failure_ref" not in result
+    assert run(3600, healthy)[0]["status"] == "pass"
+    assert q.list_items(project="WATCH-FAIL") == []
+
+
+def test_a_timeout_after_the_overload_ends_files(hourly):
+    _q, run = hourly
+    run(0, TIMED_OUT, load=80.0)
+    assert "failure_ref" not in run(300, TIMED_OUT, load=80.0)[0]
+    assert run(600, TIMED_OUT)[0]["failure_ref"]
+
+
+def test_endless_overload_does_not_hide_a_hanging_check(hourly):
+    q, run = hourly
+    cap = watches.OVERLOAD_RETRY_MAX_S
+    for at in range(0, cap, 300):
+        assert "failure_ref" not in run(at, TIMED_OUT, load=80.0)[0]
+    ref = run(cap, TIMED_OUT, load=80.0)[0]["failure_ref"]
+    assert run(cap + 300, TIMED_OUT, load=80.0) == []  # filed: normal cadence
+    assert run(cap + 3600, TIMED_OUT, load=80.0)[0]["failure_ref"] == ref
+    assert [item["ref"] for item in q.list_items(project="WATCH-FAIL")] == [ref]
+
+
+def test_a_failure_on_an_overloaded_host_files_at_once(hourly):
+    _q, run = hourly
+    failed = dict(status="fail", real_data=True, evidence="record 7 is wrong")
+    assert run(0, failed, load=80.0)[0]["failure_ref"]
 
 
 def test_a_failure_files_at_once_even_after_a_timeout(hourly):
