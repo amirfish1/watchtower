@@ -473,7 +473,8 @@ def test_footer_owner_wait_exports_stable_episode(env, style):
     obs = o.observe(SID, 'claude')
     question = 'Choose the destination'
     footer = dict(next_step_user=question if style == 'next-step' else 'None',
-                  completion=dict(decision_dependency=dict(score=1 if style == 'dependency' else 0),
+                  completion=dict(decision_dependency=dict(score=1, evidence=question)
+                                  if style == 'dependency' else dict(score=0),
                                   remaining_actions=[dict(owner='user', text=question)]
                                   if style == 'user-action' else []))
     obs.update(completed_turn='owner-turn', footer=footer)
@@ -976,3 +977,145 @@ def test_tracker_live_check_stays_listed_until_someone_can_act(env, monkeypatch)
     assert not t.stranded(item)
     assert not t.stranded(dict(item,status='closed'))
     assert not t.stranded(dict(item,supervision={},project='WORK'))
+
+
+def _footer(next_user='None.', score=0, owner='agent', **dependency):
+    return dict(next_step_user=next_user, completion=dict(
+        decision_dependency=dict(score=score, **dependency),
+        remaining_actions=[dict(owner=owner, within_scope=True, text='Run verification')]))
+
+
+def _tick_footer(env, a, turn, footer):
+    obs = o.observe(SID, 'claude')
+    obs.update(completed_turn=turn, footer=footer)
+    t._update(a['ticket'], a['generation'], lambda i, s: t._tick(i, obs, time.time()))
+
+
+@pytest.mark.parametrize('dependency', [dict(score=.2, evidence='Release hold remains'), dict(score=.9), dict(score=1)])
+def test_footer_without_a_question_never_blocks_the_owner(env, dependency):
+    """WT-186: a score with nothing to ask posted a contentless Decisions card."""
+    from watchtower import owner_blocks_export as export
+    a = adopt(env)
+    _tick_footer(env, a, 'vague', _footer(**dependency))
+    assert not q.get(a['ticket'])['needs_input']
+    assert export.snapshot()['items'] == []
+    assert t.status(SID)['state'] == 'pending_delivery'
+
+
+@pytest.mark.parametrize('score,state', [(.2, 'running'), (1, 'waiting')])
+def test_only_a_claimed_decision_keeps_an_external_wait(env, score, state):
+    a = _waiting_for_client(env)
+    _tick_footer(env, a, 'agent-turn', _footer(score=score))
+    assert t.status(SID)['state'] == state
+
+
+def _answered(env, text='Approve the release', question='Release it?'):
+    a = adopt(env)
+    q.block(a['ticket'], session_id=SID, question=question, origin='worker')
+    q.answer(a['ticket'], text)
+    return a
+
+
+@pytest.mark.parametrize('later', ['owner', 'external'])
+def test_undelivered_answer_is_sent_once_despite_a_later_footer_wait(env, monkeypatch, later):
+    a = _answered(env)
+    working = liveness.deliver
+    failed = []
+    _fail_sends(env, monkeypatch, failed)
+    now = time.time()
+    t.reconcile(now=now)
+    assert len(failed) == 1
+    _tick_footer(env, a, 'later', _footer('Which colour?') if later == 'owner' else _footer(owner='external'))
+    waiting = 'needs_input' if later == 'owner' else 'waiting'
+    assert t.status(SID)['state'] == waiting
+    t.reconcile(now=now+1300)
+    assert len(failed) == 2 and t.status(SID)['state'] == waiting
+    monkeypatch.setattr(liveness, 'deliver', working)
+    t.reconcile(now=now+2600)
+    assert len(env[3]) == 1
+    text = env[3][0][1]
+    assert 'Approve the release' in text and 'Release it?' in text
+    assert ('does not answer it' in text) == (later == 'owner')
+    env[2][t.status(SID)['supervision']['intent']['key']] = {'state': 'confirmed'}
+    t.reconcile(now=now+3900); t.reconcile(now=now+4000)
+    assert len(env[3]) == 1
+    result = t.status(SID)
+    assert result['delivery_state'] == 'confirmed' and result['state'] == waiting
+    assert result['question'] == ('Which colour?' if later == 'owner' else '')
+
+
+def test_answer_during_later_wait_needs_the_same_idle_session(env, monkeypatch):
+    a = _answered(env)
+    _tick_footer(env, a, 'later', _footer('Which colour?'))
+    observe = o.observe
+    for change in (dict(state='busy'), dict(error='broken'), dict(repo_path='/elsewhere')):
+        monkeypatch.setattr(o, 'observe', lambda *x, **k: dict(observe(*x, **k), **change))
+        t.reconcile()
+        assert not env[3]
+
+
+def test_later_answer_carries_an_unsent_one(env, monkeypatch):
+    a = _answered(env)
+    working = liveness.deliver
+    _fail_sends(env, monkeypatch, [])
+    now = time.time()
+    t.reconcile(now=now)
+    q.answer(a['ticket'], 'Continue')
+    q.answer(a['ticket'], 'And use blue')
+    monkeypatch.setattr(liveness, 'deliver', working)
+    t.reconcile(now=now+1)
+    assert len(env[3]) == 1
+    text = env[3][0][1]
+    assert text.count('Approve the release') == 1
+    assert text.index('Approve the release') < text.index('#2: Continue') < text.index('#3: And use blue')
+
+
+def test_answer_stored_before_the_upgrade_is_carried(env):
+    a = _answered(env)
+    t._update(a['ticket'], a['generation'], lambda i, s: s['intent'].pop('answers'))
+    q.answer(a['ticket'], 'Continue')
+    t.reconcile()
+    assert len(env[3]) == 1
+    assert 'Approve the release' in env[3][0][1] and '#2: Continue' in env[3][0][1]
+
+
+@pytest.mark.parametrize('outcome', ['confirmed', 'lost-landed', 'lost', 'lost-unreadable'])
+def test_later_answer_waits_for_one_in_flight(env, monkeypatch, outcome):
+    a = _answered(env)
+    t.reconcile()
+    first = t.status(SID)['supervision']['intent']['key']
+    q.answer(a['ticket'], 'Continue')
+    t.reconcile()
+    assert len(env[3]) == 1  # the first is neither repeated nor dropped yet
+    env[2][first] = {'state': outcome.split('-')[0], 'nonce': '<wt:n1>'}
+    if outcome == 'lost-landed':
+        with env[1].open('a') as f:
+            f.write(json.dumps(dict(type='system', sessionId=SID, note='<wt:n1>'))+'\n')
+    if outcome == 'lost-unreadable':
+        observe = o.observe
+        monkeypatch.setattr(o, 'observe', lambda *x, **k: dict(observe(*x, **k), transcript=''))
+    t.reconcile()
+    assert len(env[3]) == 2
+    text = env[3][1][1]
+    assert '#2: Continue' in text
+    assert ('Approve the release' in text) == (outcome in ('lost', 'lost-unreadable'))
+    assert ('at most once' in text) == (outcome == 'lost-unreadable')
+
+
+def test_resend_keeps_carried_answers_for_the_next_one(env):
+    a = _answered(env)
+    t.reconcile()
+    env[2][t.status(SID)['supervision']['intent']['key']] = {'state': 'lost', 'nonce': '<wt:n1>'}
+    t._update(a['ticket'], a['generation'], lambda i, s: t._tick(i, o.observe(SID, 'claude'), time.time()))
+    q.answer(a['ticket'], 'Continue')
+    t.reconcile()
+    assert len(env[3]) == 2
+    assert env[3][1][1].count('Approve the release') == 1 and '#2: Continue' in env[3][1][1]
+
+
+def test_cancelled_supervision_holds_every_answer(env):
+    a = adopt(env); t.cancel(SID)
+    q.answer(a['ticket'], 'Approve the release')
+    q.answer(a['ticket'], 'Continue')
+    held = t.status(SID)['supervision']['held_answer']
+    assert held.splitlines() == ['Approve the release', 'Continue']

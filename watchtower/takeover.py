@@ -96,7 +96,7 @@ def _mark_reachability(it, s, now):
     state = intent.get('state')
     unsent = state == 'queued' and intent.get('attempts', 0) >= UNREACHABLE_AFTER
     blind = bool(s.get('blind_since')) and now - s['blind_since'] >= UNOBSERVABLE_S
-    if s['state'] in TERMINAL or s['state'] == 'waiting' or not (unsent or blind or state == 'uncertain'):
+    if s['state'] in TERMINAL or (s['state'] == 'waiting' and intent.get('kind') != 'answer') or not (unsent or blind or state == 'uncertain'):
         # A queued retry below the bound proves nothing either way.
         if s['state'] in TERMINAL or state != 'queued':
             s.pop('unreachable_at', None)
@@ -150,6 +150,86 @@ def _intent(s, kind, text, turn=''):
     s['state'] = 'pending_delivery'
 
 
+def _answer_text(ref, answers):
+    """Each answer names its question: a later one may be open on arrival."""
+    rows = []
+    for a in answers:
+        if a.get('raw'):
+            rows.append(a['raw'])  # composed before answers were stored separately
+            continue
+        asked = f" (to the question: {a['question']})" if a.get('question') else ''
+        maybe = ' (may already have reached you; act on it at most once)' if a.get('maybe') else ''
+        rows.append(f"Answer for {ref} #{a['n']}{asked}{maybe}: {a['text']}.")
+    head = 'Several answers, oldest first; where they conflict the latest wins.\n' if len(rows) > 1 else ''
+    return head + '\n'.join(rows) + ' Continue the same authorized task.'
+
+
+def _unsettled_answers(s):
+    """Answers in an intent not proven delivered, for the next one to carry.
+
+    Entries whose message may be in flight keep its key in ``after``; it must
+    settle before they are sent again (WT-186).
+    """
+    old = s.get('intent') or {}
+    if old.get('kind') != 'answer' or old.get('state') in ('confirmed', 'cancelled'):
+        return []
+    answers = copy.deepcopy(old.get('answers') or [dict(raw=old['text'])])
+    if old.get('attempts'):
+        for a in answers:
+            a.update(after=old['key'], sent=old['state'] in ('pending', 'uncertain'))
+    return answers
+
+
+def _landed(row, key, obs):
+    """Whether the transcript shows the message; None when it is unreadable."""
+    path = obs.get('transcript') or ''
+    try:
+        text = Path(path).read_text(errors='replace') if path and Path(path).is_file() else None
+    except OSError:
+        text = None
+    if text is None:
+        return None
+    # The delivered text always carries the action key.
+    return ((row or {}).get('nonce') or key) in text or key in text
+
+
+def _settle_carried(it, s, obs):
+    from . import liveness
+    intent, kept = s['intent'], []
+    for a in intent['answers']:
+        key = a.get('after')
+        row = liveness.delivery_row(key) if key else None
+        state = (row or {}).get('state')
+        if state in ('pending', 'sending'):
+            kept.append(a)  # still in flight; hold the whole message
+            continue
+        if state == 'confirmed':
+            continue
+        if state == 'lost' or key and a.get('sent'):
+            landed = _landed(row, key, obs)
+            if landed:
+                continue
+            if landed is None:
+                a['maybe'] = True
+        a.pop('after', None)
+        a.pop('sent', None)
+        kept.append(a)
+    intent.update(answers=kept, text=_answer_text(it['ref'], kept))
+
+
+def _sendable(s, obs, now):
+    intent = s.get('intent') or {}
+    if (obs['state'] != 'idle' or intent.get('state') != 'queued' or intent.get('next_attempt', 0) > now
+            or any(a.get('after') for a in intent.get('answers') or [])):
+        return False
+    if s['state'] == 'pending_delivery':
+        return True
+    # A later question or external wait must not strand an answer already given.
+    return (intent['kind'] == 'answer' and s['state'] in ('needs_input', 'waiting')
+            and s.get('wait_identity') != 'queue-gate'
+            and not obs.get('error') and _identity(obs) == s['session'])
+
+
 def _claim(it, s):
     if config.is_tracker(it.get('project', '')):
         return
@@ -191,13 +271,21 @@ def _owner_question_unlocked(it, s, question, *, source, turn=''):
     s.update(state='needs_input', reason=question)
 
 
+def _no_user_step(f):
+    return f['next_step_user'].lower().rstrip('.') == 'none'
+
+
+def _claims_decision(f):
+    """Only a full score claims an owner decision; a fraction is uncertainty."""
+    return f['completion']['decision_dependency']['score'] >= 1
+
+
 def _footer_wait(it, s, f, turn):
     """Honor recorded owner/external waits at adoption and on fresh turns."""
     if not f:
         return False
-    next_user = f['next_step_user']
-    if next_user.lower().rstrip('.') != 'none' or f['completion']['decision_dependency']['score'] > 0:
-        question = next_user if next_user.lower().rstrip('.') != 'none' else 'Owner decision recorded in session footer'
+    question = '' if _no_user_step(f) else f['next_step_user']
+    if question:
         _owner_question_unlocked(it, s, question, source='takeover-footer', turn=turn)
         return True
     actions = f['completion']['remaining_actions']
@@ -206,6 +294,13 @@ def _footer_wait(it, s, f, turn):
         question = '; '.join(str(a.get('text') or 'Owner action required') for a in user_actions)
         _owner_question_unlocked(it, s, question, source='takeover-footer', turn=turn)
         return True
+    if _claims_decision(f):
+        # Without a stated question there is nothing the owner could answer
+        # (WT-186); the normal reminder tells the session to use wt block.
+        question = str(f['completion']['decision_dependency'].get('evidence') or '').strip()
+        if question:
+            _owner_question_unlocked(it, s, question, source='takeover-footer', turn=turn)
+            return True
     external = [a for a in actions if isinstance(a, dict) and a.get('owner') == 'external']
     if external:
         s.update(state='waiting', reason='; '.join(str(a.get('text') or 'External trigger required') for a in external),
@@ -368,15 +463,19 @@ def answer_unlocked(it, text, now):
     """Queue.answer transaction hook: retain affinity, including when cancelled."""
     s=it['supervision']
     s['answer_generation']=int(s.get('answer_generation',0))+1
+    question=q._clip(it.get('block_question') or '', 400)
     _claim(it,s)
     q._supersede_pending_unlocked(it, now)
     it.pop('parked',None)
     it.update(needs_input=False, block_question='', block_kind='', blocked_at=None)
     if s['state'] in TERMINAL:
-        s['held_answer']=text
+        s['held_answer']='\n'.join(filter(None, [s.get('held_answer'), text]))
         s['reason']='Answer retained; explicit takeover required to resume cancelled supervision'
         return
-    _intent(s,'answer',f"Answer for {it['ref']} #{s['answer_generation']}: {text}. Continue the same authorized task.",str(s['answer_generation']))
+    n=s['answer_generation']
+    answers=_unsettled_answers(s)+[dict(n=n,question=question,text=text)]
+    _intent(s,'answer',_answer_text(it['ref'],answers),str(n))
+    s['intent']['answers']=answers
     s['wait_identity']=''
     s['reason']='Answer accepted for same-session delivery'
 
@@ -427,7 +526,8 @@ def _tick(it, obs, now):
             s['next_deadline']=now+IDLE_SECONDS
             if intent['kind']=='remind':
                 s['reminders']+=1
-            s['state']='running'
+            if s['state']!='waiting':  # an answer can land during a later wait
+                s['state']='running'
         elif row and row['state'] in ('pending','sending'):
             intent['state']='pending'
         elif (row and row['state'] in ('lost','failed')) or (not row and intent['state']=='uncertain'):
@@ -441,15 +541,8 @@ def _tick(it, obs, now):
                 s.update(state='cancelled',reason='Takeover resend failed; supervision cancelled')
                 return
             if not row or row['state']=='lost':
-                # The delivered text always carries the action key.
-                nonce=(row or {}).get('nonce') or intent['key']
-                tpath=obs.get('transcript') or ''
-                try:
-                    text=Path(tpath).read_text(errors='replace') if tpath and Path(tpath).is_file() else None
-                except OSError:
-                    text=None
-                landed=bool(nonce) and text is not None and (nonce in text or intent['key'] in text)
-                if text is None or not nonce:
+                landed=_landed(row,intent['key'],obs)
+                if landed is None:
                     # No readable transcript (e.g. broker): absence is unproven.
                     s.update(state='paused_unreachable', reason='Delivery outcome unknown; inspect receipt before explicit recovery')
                     intent['state']='uncertain'
@@ -467,7 +560,11 @@ def _tick(it, obs, now):
                     turn=intent['key'].split(':')[4] if intent['key'].count(':')>=5 else ''
                     _intent(s,intent['kind'],intent['text'],turn)
                     s['intent']['resent']=True
+                    if intent.get('answers'):
+                        s['intent']['answers']=intent['answers']
                     return
+        if intent['state']=='queued' and any(a.get('after') for a in intent.get('answers') or []):
+            _settle_carried(it,s,obs)
     wait=q.current_wait(it)
     if wait and wait.get('on') in ('dependency','external','worker'):
         s.update(state='waiting',wait_identity=json.dumps(wait,sort_keys=True),wait_source='queue',reason='Recorded dependency wait')
@@ -495,8 +592,7 @@ def _tick(it, obs, now):
         if f:
             actions=f['completion']['remaining_actions']
             if (s['state']=='waiting' and not wait and actions
-                    and f['completion']['decision_dependency']['score']==0
-                    and f['next_step_user'].lower().rstrip('.')=='none'
+                    and not _claims_decision(f) and _no_user_step(f)
                     and all(isinstance(a,dict) and a.get('owner')=='agent'
                             and a.get('within_scope') is True for a in actions)):
                 s.update(state='running',wait_identity='',wait_source='',next_deadline=now+IDLE_SECONDS,
@@ -542,8 +638,7 @@ def reconcile(*, now=None, dry_run=False):
                 if not updated:
                     continue
                 s=updated['supervision']; intent=s.get('intent') or {}
-                if (s['state']=='pending_delivery' and obs['state']=='idle'
-                    and intent.get('state')=='queued' and intent.get('next_attempt',0)<=now):
+                if _sendable(s,obs,now):
                     from . import liveness
                     # Intent and attempts are committed before any transport side effect.
                     def attempting(i,r):
@@ -553,7 +648,9 @@ def reconcile(*, now=None, dry_run=False):
                                                          else min(1200,30*2**min(n,5)))
                     updated=_update(it['ref'],s['generation'],attempting)
                     s=updated['supervision']; intent=s['intent']
-                    sent=liveness.deliver(s['session']['session_id'],intent['text']+'\nAction key: '+intent['key'],
+                    later=('\nA later question on this ticket is still unanswered; this message does not answer it.'
+                           if updated.get('needs_input') else '')
+                    sent=liveness.deliver(s['session']['session_id'],intent['text']+later+'\nAction key: '+intent['key'],
                         purpose='takeover', dedupe_key=intent['key'],ref=it['ref'],session_id=s['session']['session_id'],
                         engine=s['session']['engine'],transports=('message',),
                         message=dict(fn='send',mode='send',queue_on_fail=False,same_session=True,session_settings=s.get('settings',{}),engine=s['session']['engine'],
@@ -565,7 +662,7 @@ def reconcile(*, now=None, dry_run=False):
                             return
                         r['intent']['state']='pending' if sent.get('ok') else 'queued'
                         r['reason']=sent.get('error','')
-                        if not sent.get('ok'):
+                        if not sent.get('ok') and r['state']=='pending_delivery':
                             r['state']='paused_unreachable'
                         _mark_reachability(i,r,now)
                     updated=_update(it['ref'],s['generation'],outcome)
@@ -667,8 +764,7 @@ def _enroll_policy(path, *, now=None):
             if not why and (obs.get('repo_path')!=scope['repo_path'] or obs['state']!='idle' or obs.get('error')
                             or not 120 <= now-obs['activity_at'] <= 172800):
                 why='native session is outside scope, busy, unknown, too recent or stale'
-            if not why and (not f or f['next_step_user'].lower().rstrip('.')!='none'
-                            or f['completion']['decision_dependency']['score']!=0
+            if not why and (not f or not _no_user_step(f) or _claims_decision(f)
                             or f['completion']['resolution']['score']>=0.9
                             or not f['completion']['remaining_actions']):
                 why='no eligible unfinished-work footer'

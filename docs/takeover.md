@@ -54,7 +54,16 @@ the ticket; or `wt takeover cancel` and hand it on.
 `wt block` records owner questions or named dependencies. `wt answer REF TEXT`
 persists an answer for the same session; missing transcripts and failed delivery
 never reopen it for another worker. Cancelled supervision retains answers for
-explicit re-enrollment. Cancel increments the generation, fences future sends,
+explicit re-enrollment. An answer that has not reached the session yet is still
+sent, once, when a later question or external wait appears. A second answer
+carries earlier undelivered ones in the same message, oldest first; if one may
+be in flight, both wait for its receipt.
+
+A footer becomes an owner question only when it says something the owner can
+answer: a `NEXT_STEP_USER`, a remaining action owned by `user`, or a
+`decision_dependency` score of 1 with evidence. A fractional score, or a score
+of 1 with no evidence, creates no question; the normal reminder tells the
+session to use `wt block`. Cancel increments the generation, fences future sends,
 preserves the ticket and its question, and suppresses automatic re-enrollment.
 The retained claim no longer subscribes the cancelled session to ticket comments;
 comments remain in ticket history. Explicit re-enrollment restores that subscription

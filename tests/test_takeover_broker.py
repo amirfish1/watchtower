@@ -168,7 +168,7 @@ def test_adoption_honors_current_footer_before_first_delivery(env, broker, engin
     completion = parsed['completion']
     next_user = 'Choose a destination' if wait == 'question' else 'None'
     if wait == 'decision':
-        completion['decision_dependency']['score'] = .5
+        completion['decision_dependency'].update(score=1, evidence='Owner must choose the destination')
     if wait in ('user-action', 'external'):
         completion['remaining_actions'] = [dict(owner='user' if wait == 'user-action' else 'external',
                                               text='Wait for named trigger', within_scope=True)]
