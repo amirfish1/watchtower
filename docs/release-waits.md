@@ -123,9 +123,13 @@ a dependency can be rechecked from its own repository. Each observed branch
 advance groups its newly reachable commits into one landing. The observer
 files one `REPO-FIXER` review per matching ticket and live wait, with the new tip
 and matching commits in the review. The same tip in another branch or checkout
-of the same origin shares that review. Satisfied dependency-only waits are
-skipped. For GitHub targets, the system comment assigns the landing review to
-one host before that host enqueues it. The assignment survives retries and
+of the same origin shares that review. Each assignment comment lists the
+commits it covers for that wait and branch. If a scan replays after the branch
+has moved on, covered commits are not reviewed again and only new matching
+commits file another review. A new question, or the same commits reaching
+another branch at a different tip, still gets its own review. Satisfied dependency-only waits are
+skipped. The system comment assigns the landing review to one host before that
+host enqueues it, and an assignment whose review was never filed is retried. The assignment survives retries and
 keeps other hosts from filing the review again.
 It reads GitHub's existing open-issue snapshots and retries when coverage is
 missing or stale. The local `REPO-FIXER` queue must have auto-drain enabled.

@@ -21,6 +21,11 @@ _SHA = re.compile(r"(?<![\w-])[0-9a-fA-F]{7,40}(?![\w-])")
 _FULL_SHA = re.compile(r"[0-9a-f]{40}")
 _REVIEW_QUEUE = "REPO-FIXER"
 _REMOTE_REFS = tuple(f"refs/remotes/origin/{name}" for name in ("HEAD", "main", "master", "next"))
+_COVERAGE = re.compile(
+    r"^Landing key: ([0-9a-f]{64}) \((.+)\)\n"
+    r"Landing wait: ([0-9a-f]{64}) on (\S+)\nLanding commits: ([0-9a-f ]+)", re.M,
+)
+_MAX_COVERED = 500  # Keeps the comment within the local history text limit.
 _LAST_SCAN = float("-inf")
 
 
@@ -142,15 +147,37 @@ def _matches(refs, shas, cited_refs, cited_shas):
     ))
 
 
-def _record(item, repo, branch, tip, matched, queues):
+def _digest(value):
+    return hashlib.sha256(json.dumps(value).encode()).hexdigest()
+
+
+def _covered(comments, wait, branches, host):
+    """Commits already assigned a review for this wait on every given branch.
+
+    This host's own assignment counts only once its review exists, so an
+    interrupted enqueue is retried even if the branch has advanced since.
+    """
+    filed = {item.get("dedupe_key") for item in q._load_unlocked(readonly=True)["items"]
+             if item.get("project") == _REVIEW_QUEUE}
+    seen = {branch: set() for branch in branches}
+    for comment in comments:
+        for key, owner, covered_wait, names, shas in _COVERAGE.findall(comment):
+            if covered_wait != wait or (owner == host and f"landing-recheck:{key}" not in filed):
+                continue
+            for branch in seen.keys() & set(names.split(",")):
+                seen[branch].update(shas.split())
+    return set.intersection(*seen.values())
+
+
+def _record(item, repo, branches, tip, matched, queues):
     backend = q._github_backend_for_project(item["project"])
     # GitHub targets are shared, but REPO-FIXER queues are machine-local.
     # Elect the queue that will file the review under the existing issue write lock.
     with backend._body_lock(sweep=True) if backend else nullcontext():
-        return _record_locked(item, repo, branch, tip, matched, queues, backend)
+        return _record_locked(item, repo, branches, tip, matched, queues, backend)
 
 
-def _record_locked(item, repo, branch, tip, matched, queues, backend):
+def _record_locked(item, repo, branches, tip, matched, queues, backend):
     ref = item["ref"]
     current = q.get(ref)
     if not current or not _blocked(current) or _episode(current) != _episode(item):
@@ -170,22 +197,35 @@ def _record_locked(item, repo, branch, tip, matched, queues, backend):
         return None
 
     target = (backend.repo.lower(), current["number"]) if backend else ref
-    signature = (target, _episode(current), q._repo_identity(repo) or repo, tip)
-    key = hashlib.sha256(json.dumps(signature).encode()).hexdigest()
+    waiting = (target, _episode(current), q._repo_identity(repo) or repo)
+    key = _digest((*waiting, tip))
+    wait = _digest(waiting)
+    branch = branches[0]
+    host = dependencies.local_host()
     marker = f"\nLanding key: {key}"
-    note = (f"Integration recheck for {tip} on {branch}. "
-            "The review will check shipped behavior and whether the current wait is still needed.")
-    if backend:
-        host = dependencies.local_host()
-        reservation = f"{marker} ({host})"
-        # The comment is durable before the local enqueue. If interrupted, the
-        # owning host retries the same dedupe key and peers leave it alone.
-        comments = [str(c.get("body") or "") for c in current.get("_github_comments") or []
-                    if isinstance(c, dict)]
-        if any(marker in comment for comment in comments):
-            if not any(reservation in comment for comment in comments):
-                return None
-        elif not q.comment(ref, f"{note}\n\nReview assigned to {host}.{reservation}", by="system"):
+    reservation = f"{marker} ({host})"
+    # The assignment is durable before the local enqueue. If interrupted, the
+    # owning host files it on the next scan and peers leave it alone.
+    comments = ([str(c.get("body") or "") for c in current.get("_github_comments") or []
+                 if isinstance(c, dict)] if backend else
+                [h.get("text") or "" for h in current.get("history") or []
+                 if h.get("event") == "comment"])
+    if any(marker in comment for comment in comments):
+        if backend and not any(reservation in comment for comment in comments):
+            return None
+    else:
+        # An unsaved scan replays from the old head. If the branch moved in the
+        # meantime the tip is new, but the commits may already have a review.
+        covered = _covered(comments, wait, branches, host)
+        evidence = [sha for sha in evidence if sha not in covered]
+        if not evidence:
+            return None
+        note = (f"Integration recheck for {tip} on {branch}. "
+                "The review will check shipped behavior and whether the current wait is still needed."
+                f"\n\nReview assigned to {host}.{reservation}"
+                f"\nLanding wait: {wait} on {','.join(branches)}"
+                f"\nLanding commits: {' '.join(evidence[:_MAX_COVERED])}")
+        if not q.comment(ref, note, by="system"):
             raise ValueError(f"could not reserve landing recheck on {ref}")
 
     evidence_text = ", ".join(evidence[:20])
@@ -207,12 +247,6 @@ def _record_locked(item, repo, branch, tip, matched, queues, backend):
             "identity and distinguish obsolete from answered by the owner. Verify the resulting state."
         ),
     )
-    if not backend:
-        note = f"{note} Review ticket: {job['ref']}.{marker}"
-        if not any(h.get("event") == "comment" and marker in (h.get("text") or "")
-                   for h in current.get("history") or []):
-            if not q.comment(ref, note, by="system"):
-                raise ValueError(f"could not record landing recheck on {ref}")
     return job["ref"]
 
 
@@ -250,7 +284,8 @@ def reconcile(*, store=None, force=False):
                     landed = _landed(repo, old, tip)
                     if landed is None:
                         continue
-                    _, commits = changes.setdefault((repo, tip), (branch, {}))
+                    branches, commits = changes.setdefault((repo, tip), ([], {}))
+                    branches.append(branch.removeprefix("refs/remotes/"))
                     commits.update({sha: (message, machine) for sha, message, machine in landed})
                 after[repo][branch] = tip
 
@@ -272,7 +307,7 @@ def _recheck(changes, items, queues):
     by_ref = {item["ref"]: item for item in items}
     blocked = [(item, *_citations(item, queues)) for item in items if _blocked(item)]
     jobs = []
-    for (repo, tip), (branch, landed) in changes.items():
+    for (repo, tip), (branches, landed) in changes.items():
         commits = [
             (sha, _scoped_refs(repo, message, machine, by_ref, queues),
              {sha, *(cited.lower() for cited in _SHA.findall(message))})
@@ -283,7 +318,7 @@ def _recheck(changes, items, queues):
                        if _matches(refs, shas, cited_refs, cited_shas)]
             if not matched:
                 continue
-            job = _record(item, repo, branch.removeprefix("refs/remotes/"), tip, matched, queues)
+            job = _record(item, repo, branches, tip, matched, queues)
             if job:
                 jobs.append(job)
     return jobs

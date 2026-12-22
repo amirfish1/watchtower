@@ -220,3 +220,96 @@ def test_landing_rechecks_require_provenance_for_local_refs(
         history = q.get(ref).get("history", [])
         comments = [h for h in history if "Integration recheck" in h.get("text", "")]
         assert len(comments) == int(ref in expected), ref
+
+
+def test_landing_replay_after_tip_advances_files_only_new_commits(env, tmp_path, monkeypatch):
+    q, _, _, _, project = env
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "config", "user.email", "test@example.test")
+    git(repo, "remote", "add", "origin", "git@github.com:test-owner/test-repo.git")
+    main, following = "refs/remotes/origin/main", "refs/remotes/origin/next"
+
+    def commit(message):
+        git(repo, "commit", "--allow-empty", "-qm", message, "-m", f"Agent-Machine: {q.machine_tag()}")
+        return git(repo, "rev-parse", "HEAD")
+
+    baseline = commit("baseline")
+    git(repo, "update-ref", main, baseline)
+    git(repo, "update-ref", following, baseline)
+    monkeypatch.setattr(landing_rechecks.config, "all_queues", lambda: {
+        "REPO-FIXER": {"auto_drain": True},
+        project: {"repo_path": str(repo), **(
+            {"backend": "github", "github_repo": "test-owner/test-repo"} if project == "GHI" else {}
+        )},
+    })
+    inventory = landing_rechecks.watches.inventory
+    store = tmp_path / "heads.json"
+
+    def scan(stale=False):
+        if project == "GHI":
+            from watchtower import github_backend
+            github_backend.refresh_persisted_list_cache("test-owner/test-repo")
+        with monkeypatch.context() as patch:
+            patch.setattr(landing_rechecks.watches, "inventory", lambda **kw: (
+                inventory(**kw)[0], [{"missing": False, "stale": stale}]))
+            return landing_rechecks.reconcile(store=store, force=True)
+
+    def saved():
+        return json.loads(store.read_text())[str(repo)]
+
+    repair = q.enqueue(project=project, title="Repair", note="Fixture")["ref"]
+    ref = q.enqueue(project=project, title="Release wait", note=f"Depends on {repair}")["ref"]
+    q.claim_by_ref(ref, "worker")
+    q.block(ref, "worker", "Has the repair shipped?", wait_on="owner")
+    assert scan() == []
+
+    first = commit(f"Repair ({repair})")
+    git(repo, "update-ref", following, first)
+    jobs = scan(stale=True)
+    assert len(jobs) == 1 and first in q.get(jobs[0])["note"]
+    q.close(jobs[0], resolution="Reviewed")
+    assert saved()[following] == baseline
+
+    # The branch moves on before the replay: the covered commit is not refiled.
+    git(repo, "update-ref", following, commit("Unrelated"))
+    assert scan(stale=True) == []
+    assert saved()[following] == baseline
+
+    # A new matching commit in the same replay is reviewed on its own.
+    second = commit(f"Second repair ({repair})")
+    git(repo, "update-ref", following, second)
+    with monkeypatch.context() as fault:
+        def interrupted_enqueue(**kwargs):
+            raise OSError("interrupted after reservation")
+
+        fault.setattr(q, "enqueue", interrupted_enqueue)
+        with pytest.raises(OSError, match="interrupted after reservation"):
+            scan()
+    # Its review was never filed, so the reservation alone must not cover it.
+    git(repo, "update-ref", following, commit("Also unrelated"))
+    later = scan(stale=True)
+    assert len(later) == 1 and later != jobs
+    note = q.get(later[0])["note"]
+    assert second in note and first not in note
+    git(repo, "update-ref", following, commit("Still unrelated"))
+    assert scan() == []
+    assert saved()[following] == git(repo, "rev-parse", "HEAD")
+
+    # Reaching another branch is a separate landing of the same commits.
+    git(repo, "update-ref", main, commit("Release"))
+    released = scan(stale=True)
+    assert len(released) == 1
+    note = q.get(released[0])["note"]
+    assert first in note and second in note and "origin/main" in note
+    git(repo, "update-ref", main, commit("After release"))
+    assert scan(stale=True) == []
+
+    # A new question is a new wait, so earlier reviews do not answer it.
+    q.answer(ref, "Check again")
+    q.claim_by_ref(ref, "worker")
+    q.block(ref, "worker", "Is the repair live now?", wait_on="owner")
+    assert len(scan()) == 1
+    assert len(q.list_items(project="REPO-FIXER")) == 4
