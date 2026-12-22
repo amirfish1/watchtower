@@ -1,6 +1,7 @@
 """Store-local close policy for customer requests filed through Eve."""
 from contextlib import closing
 from datetime import datetime
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -67,7 +68,9 @@ def check_close(store, before, after):
                      "If a sent message already gave that result, record it: "
                      f"wt answer {ref} 'Message <provider id> covers this ticket.' "
                      "If that chat post is tagged for other tickets, name each tag and "
-                     "quote the result from the post in double quotes.")
+                     "quote the result from the post in double quotes. "
+                     "The same line credits a reply a team member typed in this ticket's own chat: "
+                     "give that message's id and quote it in double quotes.")
 
 
 def _eve_managed(policy, tenant):
@@ -274,7 +277,8 @@ def _request_basis(data, ticket, request):
     if route is not None and _owner_claim(ticket, request):
         transport, chat = route
         created = request.get("createdAt") or ticket.get("created_at")
-        if _seen_after(data, transport, chat, _ms(created)) or _owner_replied(data, ticket, request, route):
+        if (_seen_after(data, transport, chat, _ms(created)) or _owner_replied(data, ticket, request, route)
+                or _cited_team_message(data, ticket, route)):
             return "owner-handled"
         return ""
     if route is not None and _owner_replied(data, ticket, request, route):
@@ -283,6 +287,8 @@ def _request_basis(data, ticket, request):
         return "final"
     if route is not None and route[0] != "telegram" and _reconciled(data, ticket, request, route):
         return "receipt"
+    if route is not None and _cited_team_message(data, ticket, route):
+        return "owner-handled"
     if _private_resolution(ticket):
         return "private"
     return ""
@@ -370,6 +376,55 @@ def _owner_replied(data, ticket, _request, route):
         if at is not None and at > since:
             return True
     return False
+
+
+def _cited_team_message(data, ticket, route):
+    """An answer cites a message a team member typed in this ticket's own chat (INTAKE-135).
+
+    Eve links a direct reply to a ticket by shared words and can miss one. Its chat
+    ledger still holds the message, with the role taken from the sender when it
+    arrived; Eve's own posts are never in it. The ledger does not say which ticket the
+    message answers, so the citing answer must quote it. Reactions and messages that
+    only ask something are not answers.
+    """
+    # A quote inside the message may arrive shell-escaped from `wt answer`.
+    answers = [(set(_PROVIDER.findall(text)), text.replace('\\"', '"')) for text in _answers(ticket)
+               if "covers this ticket" in text.lower()]
+    path = data / "worker-notices.sqlite"
+    if not any(ids for ids, _text in answers) or not path.exists():
+        return False
+    transport, chat = route
+    since = _since(ticket, data, transport, chat, honor_handoff=True)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_messages'").fetchone():
+            return False
+        for ids, text in answers:
+            for provider_id in ids:
+                # Same key as messageKey() in Eve's gateway/worker-notices.mjs.
+                key = hashlib.sha256(json.dumps(["chat-message", transport, provider_id],
+                                                separators=(",", ":")).encode()).hexdigest()
+                row = db.execute(
+                    "SELECT body FROM chat_messages WHERE id = ? AND tenant = ? AND transport = ?"
+                    " AND chat = ? AND role = 'team' AND at > ?",
+                    (key, ticket["client_id"], transport, chat, since),
+                ).fetchone()
+                if row and _is_answer(row[0]) and _quotes_message(row[0], text):
+                    return True
+    return False
+
+
+def _is_answer(body):
+    body = body.strip()
+    if not body or body.startswith("[Reaction:"):
+        return False
+    return not all(part.endswith("?") for part in re.split(r"(?<=[.!?])\s+|\n+", body) if part)
+
+
+def _quotes_message(body, text):
+    """The answer quotes the whole message, or a long enough part of it."""
+    whole, text_ = _plain(body), _plain(text)
+    return (any(left + whole + right in text_ for left, right in ('""', "\u201c\u201d"))
+            or _names_and_quotes(set(), body, text))
 
 
 def _owner_claim(ticket, request):

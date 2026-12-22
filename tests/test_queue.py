@@ -1293,6 +1293,77 @@ def test_eve_owner_reply_log_unlocks_owner_handled_close_only_for_matched_ticket
     assert q.close(reopened_ref)["status"] == "closed"
 
 
+def test_eve_cited_team_message_closes_owner_handled(wt, tmp_path):
+    """INTAKE-135: a direct team reply Eve did not link can be credited by message id."""
+    import hashlib
+    import sqlite3
+    import time
+
+    from watchtower.eve_delivery import close_basis
+
+    q = wt.q
+    now = int(time.time() * 1000)
+    later, body = now + 60_000, 'Sounds good. I\'ll prep a short "readiness checklist". Once we pass it, we switch.'
+    ledger = sqlite3.connect(tmp_path / "worker-notices.sqlite")
+    ledger.execute("CREATE TABLE chat_messages (id TEXT PRIMARY KEY, tenant TEXT, transport TEXT,"
+                   " chat TEXT, role TEXT, body TEXT, at INTEGER)")
+
+    def store(mid, *, tenant="sample", transport="whatsapp", chat="group", role="team", text=body, at=later):
+        key = hashlib.sha256(f'["chat-message","{transport}","{mid}"]'.encode()).hexdigest()
+        with ledger:
+            ledger.execute("INSERT INTO chat_messages VALUES (?,?,?,?,?,?,?)",
+                           (key, tenant, transport, chat, role, text, at))
+
+    def basis(answer, *extra):
+        ref, _now = _eve_fixture(q, tmp_path, title="Launch timing", history=[
+            {"event": "answer", "at": "2099-01-01T00:00:00Z", "by": {"kind": "worker"}, "text": answer}, *extra])
+        return ref, close_basis(q._db_path(), q.get(ref))
+
+    def cite(mid, quote=body):
+        return f'Message {mid} covers this ticket. Amir posted: "{quote}"'
+
+    store("3ATEAM00000000000001")
+    store("3ACLIENT000000000002", role="client")
+    store("3AOTHERCHAT000000003", chat="other-group")
+    store("3AOTHERTENANT0000004", tenant="other")
+    store("3AOLDER0000000000005", at=now - 3_600_000)
+    store("3AIMESSAGE0000000006", transport="imessage")
+    store("3AREACTION0000000007", text="[Reaction: \U0001f44d to 3A515C14CB85871AF19F]")
+    store("3AQUESTION0000000008", text="Can you tell me which day works best for you?")
+    store("3ASHORT0000000000009", text="Yes, Monday.")
+
+    for answer in (
+        cite("3ACLIENT000000000002"), cite("3AOTHERCHAT000000003"), cite("3AOTHERTENANT0000004"),
+        cite("3AOLDER0000000000005"), cite("3AIMESSAGE0000000006"), cite("3AUNKNOWN00000000010"),
+        cite("3AREACTION0000000007", "[Reaction: \U0001f44d to 3A515C14CB85871AF19F]"),
+        cite("3AQUESTION0000000008", "Can you tell me which day works best for you?"),
+        "Message 3ATEAM00000000000001 covers this ticket.",
+        cite("3ATEAM00000000000001", "We have finished the whole switch for you today."),
+        f'Amir posted 3ATEAM00000000000001: "{body}"',
+    ):
+        ref, found = basis(answer)
+        assert found == "", answer
+        with pytest.raises(ValueError, match="final customer delivery"):
+            q.close(ref)
+        assert q.get(ref)["status"] == "open"
+
+    # A human reopen after the message means it no longer answers the request.
+    assert basis(cite("3ATEAM00000000000001"),
+                 {"event": "reopen", "at": "2099-01-02T00:00:00Z", "by": {"kind": "human"}})[1] == ""
+
+    for answer in (cite("3ATEAM00000000000001"), cite("3ASHORT0000000000009", "Yes, Monday."),
+                   cite("3ATEAM00000000000001", body.replace('"', '\\"'))):
+        ref, found = basis(answer)
+        assert found == "owner-handled", answer
+        assert q.close(ref)["status"] == "closed"
+
+    # A ledger without the table refuses instead of failing other close checks.
+    with ledger:
+        ledger.execute("DROP TABLE chat_messages")
+    ledger.close()
+    assert basis(cite("3ATEAM00000000000001"))[1] == ""
+
+
 def test_eve_private_resolution_accepts_direct_owner_stop_answers(wt, tmp_path):
     q = wt.q
     from watchtower.eve_delivery import close_basis
