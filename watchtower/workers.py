@@ -4237,11 +4237,20 @@ def _legacy_claude_continuity(worker_id: str, session_id: str) -> Dict[str, Any]
         known_names |= set(config.all_queues(include_archived=True))
     except Exception:
         pass
-    try:
-        from . import queue as _queue
-        known_names |= set(_queue.queues())
-    except Exception:
-        pass
+    # Spawned ids are "<queue>-<8 hex>", and a fresh worker's first claim lands
+    # here before its launcher registers it. No other name can match more of
+    # the id, so skip queues(): it parses every ticket (WT-180).
+    spawned = re.fullmatch(r"(.+)-[0-9a-f]{8}", worker_id)
+    exact = [name for name in known_names
+             if spawned and str(name).lower() == spawned[1]]
+    if exact:
+        known_names = set(exact)
+    else:
+        try:
+            from . import queue as _queue
+            known_names |= set(_queue.queues())
+        except Exception:
+            pass
     queues = [
         str(name) for name in known_names
         if worker_id.startswith(f"{str(name).lower()}-")
@@ -5969,6 +5978,14 @@ def rebind_continued_worker(
     if not _pid_alive(int(pid or 0)):
         return False
 
+    # Resolve this before taking the lock: it can read the whole ticket store,
+    # and every worker registration on the host waits on the lock (WT-180).
+    legacy: Dict[str, Any] = {}
+    if engine == "claude" and not any(
+        row.get("worker_id") == worker_id for row in _load()["workers"]
+    ):
+        legacy = _legacy_claude_continuity(worker_id, session_id)
+
     with _WorkersFileLock():
         data = _load()
         worker = next(
@@ -6002,7 +6019,7 @@ def rebind_continued_worker(
                     "rebound_at": wt_meta.get("rebound_at") or "",
                 }
             else:
-                identity = _legacy_claude_continuity(worker_id, session_id)
+                identity = legacy
             if (
                 identity.get("engine") != engine
                 or identity.get("session_id") != session_id

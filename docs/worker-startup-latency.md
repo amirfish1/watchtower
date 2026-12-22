@@ -535,3 +535,28 @@ lines for windows of 1, 2, 5, 10 and 25 days. Bytes read fell from 330 MB to
 deadline and the new one took 2.92s. The replay models a stalled disk; the
 historical log does not record which phase was waiting. A timeout still
 files a ticket, because a check that hangs must stay visible.
+
+## WT-180: a new Claude worker's first claim read every ticket
+
+CCC-995 took 34s on December 22 with the host at load 43 on 16 CPUs: 2s to
+launch, about 4s to reach the claim command, 21.5s in `claim_rebind` and 6.1s
+in `claim_select`. The launcher's own registration finished in the same second
+as the rebind.
+
+The launcher registers a worker after its six-second launch observation, so a
+Claude worker usually claims before its record exists. The rebind then
+treated it as a pre-ledger worker and called `queue.queues()`, which parses
+every ticket on every queue, only to learn the queue names. It did so holding
+the `workers.json` lock, so registrations waited too. In the last 60 MB of the
+activity log, 522 first claims after a Claude launch spent a median 3.9s there
+(p90 7.5s, max 26.7s). The other 1,568 claims had a median of 0.003s.
+
+A spawned id is `<queue>-<8 hex>`. When a configured queue matches that name
+exactly, the lookup now stops at the config. Queues known only from their
+tickets still use the full read, and it now runs before the lock is taken.
+
+Three alternating replays read the live store at load 44, with a temporary
+worker registry and a registration started 0.3s after the rebind. The rebind
+fell from 6.7-8.7s to 0.06-0.12s and the registration from 6.4-8.5s to at most
+0.014s. The replay omits the launch, the model's first response and
+`claim_select`, which still slow down with host load.

@@ -1933,6 +1933,61 @@ def test_claim_rebinds_legacy_pruned_claude_worker_from_its_log(
     assert claimed["claimed_session_id"] == session_id
 
 
+def _unregistered_claude_log(wt, worker_id, session_id):
+    log_path = wt.tmp / "logs" / f"{worker_id}.log"
+    log_path.parent.mkdir(exist_ok=True)
+    log_path.write_text(json.dumps({"session_id": session_id}) + "\n")
+    return log_path
+
+
+def test_first_claim_before_registration_never_reads_every_ticket(wt, monkeypatch):
+    """WT-180: a fresh Claude worker claims before its launcher registers it.
+    Naming its queue must not parse the whole ticket store."""
+    session_id = "55555555-5555-5555-5555-555555555555"
+    worker_id = "q-sub-0a1b2c3d"
+    log_path = _unregistered_claude_log(wt, worker_id, session_id)
+    wt.config.set_auto_drain("Q", True)
+    wt.config.set_auto_drain("Q-SUB", True)
+
+    # Count calls: the lookup swallows queue errors, so raising proves nothing.
+    calls = []
+    monkeypatch.setattr(wt.q, "queues", lambda: calls.append(1) or {})
+
+    assert wt.workers.rebind_continued_worker(
+        worker_id, session_id, os.getpid(), engine="claude") is True
+    assert calls == []
+
+    wt.workers.record_worker(os.getpid(), "Q-SUB", "claude", worker_id,
+                             str(wt.tmp), str(log_path), fifo="/tmp/f", model="m")
+    rows = [w for w in wt.workers._load()["workers"] if w["worker_id"] == worker_id]
+    assert len(rows) == 1
+    assert (rows[0]["queue"], rows[0]["fifo"], rows[0]["model"]) == ("Q-SUB", "/tmp/f", "m")
+
+
+def test_unconfigured_queue_lookup_leaves_worker_registration_unblocked(wt, monkeypatch):
+    """WT-180: the ticket-store fallback runs without the workers.json lock,
+    and still prefers the longest queue name (OPS-563)."""
+    import fcntl
+    session_id = "66666666-6666-6666-6666-666666666666"
+    worker_id = "q-late-0a1b2c3d"
+    _unregistered_claude_log(wt, worker_id, session_id)
+    wt.config.set_auto_drain("Q", True)
+    reads = []
+
+    def slow_read():
+        with open(wt.workers.WORKERS_FILE.with_suffix(".lock"), "w") as probe:
+            fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        reads.append(1)
+        return {"Q-LATE": {}}
+
+    monkeypatch.setattr(wt.q, "queues", slow_read)
+    assert wt.workers.rebind_continued_worker(
+        worker_id, session_id, os.getpid(), engine="claude") is True
+    assert reads == [1]
+    row = next(w for w in wt.workers._load()["workers"] if w["worker_id"] == worker_id)
+    assert row["queue"] == "Q-LATE"
+
+
 def test_claim_allows_hosted_codex_thread_after_worker_pid_exits(
     wt, monkeypatch, capsys
 ):
