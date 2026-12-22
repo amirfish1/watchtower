@@ -196,7 +196,10 @@ Applies to every ticket, quick or deep.
 Use `wt await-release`, not a timed defer, when the code is merged and only
 release/adoption remains. Fetch the release branch first. The commit (or its
 identical cherry-picked patch) must be on that branch; a feature branch is
-still an integration wait. A release wait has distinct status `awaiting_release`,
+still an integration wait. Prefer the ticket's own commit over a merge commit.
+A parked merge is matched to a hotfix's cherry-picks only when every commit on
+the ticket's side was picked and no merge there has hand edits; that side is
+found by the ticket ref in commit subjects (WT-183). A release wait has distinct status `awaiting_release`,
 no timer, no worker slot, and no periodic reclaims. GitHub issues carry an
 explicit release_wait gate. Every active host must run WT-87 or later;
 the former year-9999 compatibility timer is retired.

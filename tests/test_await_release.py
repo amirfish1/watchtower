@@ -643,3 +643,102 @@ def test_await_release_posts_summary_and_verification_comment(tmp_path, monkeypa
     assert len(posted) == 1 and f"Verified: {verified}" in posted[0]
     entry = [h for h in q.get(ref)["history"] if h.get("event") == "await_release"][-1]
     assert entry.get("entry_key") and entry["release_wait"]["summary"] == summary
+
+
+def _merged_fix(path, ref, *, merge_fix_into_next=False, conflict=False):
+    """The BECKY-5300 history: two fix commits behind a merge that is on
+    origin/next, while main has neither. Returns (merge, [fix commits])."""
+    from pathlib import Path
+    from tests.test_release_wait import _git
+
+    def commit(name, text, message):
+        (Path(path) / name).write_text(text)
+        _git(path, "add", name)
+        _git(path, "commit", "-q", "-m", message)
+        return _git(path, "rev-parse", "HEAD")
+
+    _git(path, "checkout", "-q", "-B", "main", "origin/next")
+    _git(path, "checkout", "-q", "-b", "fix/merged")
+    fixes = [commit("one.txt", "one\n", f"fix: one ({ref})"),
+             commit("two.txt", "two\n", f"fix: two ({ref})")]
+    _git(path, "checkout", "-q", "-B", "next", "main")
+    commit("one.txt" if conflict else "peer.txt", "peer\n", "feat: unrelated work on next")
+    ours, theirs = ("next", "fix/merged") if merge_fix_into_next else ("fix/merged", "next")
+    _git(path, "checkout", "-q", ours)
+    if conflict:
+        import subprocess
+        assert subprocess.run(["git", "-C", path, "merge", "-q", theirs], capture_output=True).returncode
+        (Path(path) / "one.txt").write_text("one and peer\n")
+        _git(path, "add", "one.txt")
+        _git(path, "commit", "-q", "-m", "merge with a hand-made resolution")
+    else:
+        _git(path, "merge", "-q", "--no-ff", "-m", "merge", theirs)
+    merge = _git(path, "rev-parse", "HEAD")
+    _git(path, "update-ref", "refs/remotes/origin/next", merge)
+    _git(path, "checkout", "-q", "main")
+    return merge, fixes
+
+
+@pytest.mark.parametrize("merge_fix_into_next", [False, True])
+def test_merge_wait_is_released_only_when_every_fix_commit_was_picked(env, repo, merge_fix_into_next):
+    """WT-183: a hotfix picks the ticket's commits; the parked merge never ships."""
+    from tests.test_release_wait import _git
+    q, _cli, _a, _ov, name, r = env
+    ref = _ticket(q, name)
+    merge, fixes = _merged_fix(repo["path"], ref, merge_fix_into_next=merge_fix_into_next)
+    r.park(ref, "w1", repo=repo["path"], commit=merge, branch="origin/next", target="ccc:dashboard",
+           reason="merged fix", summary="Fixed", verified="focused test passed")
+    _git(repo["path"], "cherry-pick", fixes[0])
+    partial = _git(repo["path"], "rev-parse", "HEAD")
+    assert r.observe("ccc:dashboard", partial, evidence="partial hotfix") == []
+    assert q.get(ref)["status"] == "awaiting_release"
+    _git(repo["path"], "cherry-pick", fixes[1])
+    build = _git(repo["path"], "rev-parse", "HEAD")
+    assert r.observe("ccc:dashboard", build, evidence="full hotfix") == [dict(ref=ref, status="open")]
+
+
+def test_merge_with_conflict_edits_is_not_equivalent_to_its_picks(repo):
+    from tests.test_release_wait import _git
+    from watchtower import release_wait
+    merge, fixes = _merged_fix(repo["path"], "WT-9", conflict=True)
+    _git(repo["path"], "cherry-pick", *fixes)
+    assert release_wait.on_branch(repo["path"], merge, "main", "WT-9")["state"] == "missing"
+
+
+def test_merge_whose_side_is_unclear_needs_both_sides(repo):
+    from tests.test_release_wait import _git
+    from watchtower import release_wait
+    merge, fixes = _merged_fix(repo["path"], "WT-90")       # WT-9 is another ticket
+    _git(repo["path"], "cherry-pick", *fixes)
+    at = lambda ref: release_wait.on_branch(repo["path"], merge, "main", ref)["state"]  # noqa: E731
+    assert at("WT-90") == "equivalent"
+    assert at("WT-9") == at("") == "missing"
+    _git(repo["path"], "cherry-pick", f"{merge}^2")
+    assert at("WT-9") == at("") == "equivalent"
+
+
+def test_merge_counts_ticket_commits_pushed_before_it(repo):
+    """The first fix reached next before the merge, so it is on both sides."""
+    from pathlib import Path
+    from tests.test_release_wait import _git
+    from watchtower import release_wait
+    path = repo["path"]
+    _git(path, "checkout", "-q", "-B", "main", "origin/next")
+    _git(path, "checkout", "-q", "-B", "next")
+    shas = {}
+    for branch, name, message in (("next", "early.txt", "fix: early (WT-9)"),
+                                  ("next", "peer.txt", "feat: peer"),
+                                  ("fix/late", "late.txt", "fix: late (WT-9)")):
+        if branch == "fix/late":
+            _git(path, "checkout", "-q", "-b", branch, shas["early.txt"])
+        (Path(path) / name).write_text(name)
+        _git(path, "add", name)
+        _git(path, "commit", "-q", "-m", message)
+        shas[name] = _git(path, "rev-parse", "HEAD")
+    _git(path, "merge", "-q", "--no-ff", "-m", "merge", "next")
+    merge = _git(path, "rev-parse", "HEAD")
+    _git(path, "checkout", "-q", "main")
+    _git(path, "cherry-pick", shas["late.txt"])
+    assert release_wait.on_branch(path, merge, "main", "WT-9")["state"] == "missing"
+    _git(path, "cherry-pick", shas["early.txt"])
+    assert release_wait.on_branch(path, merge, "main", "WT-9")["state"] == "equivalent"

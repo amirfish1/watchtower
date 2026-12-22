@@ -120,8 +120,8 @@ def park(ref, worker, *, repo, commit, branch, target, reason, summary="", verif
         raise ValueError("--reason is required")
     target = _canonical_target(validate_target(target))
     validate_wait(item, dict(reason=reason, target=target, commit=commit))
-    proof = release_wait.check("release", repo, commit, branch)
-    full = release_wait.on_branch(repo, commit, branch)["sha"]
+    proof = release_wait.check("release", repo, commit, branch, ref=item["ref"])
+    full = release_wait.on_branch(repo, commit, branch, item["ref"])["sha"]
     # WT-154: a parked fix must say what changed and how it was checked, the
     # same way wt close needs a resolution. "not reproduced, not
     # browser-checked" is an honest --verified; an empty one is not.
@@ -180,9 +180,9 @@ def observe(target, build, *, evidence, items=None):
         if not refreshed[repo]:
             continue
         # Both release branch reachability and actual running build are checked.
-        if release_wait.on_branch(wait["repo"], wait["commit"], wait["branch"])["state"] not in ("contained", "equivalent"):
+        if release_wait.on_branch(wait["repo"], wait["commit"], wait["branch"], item["ref"])["state"] not in ("contained", "equivalent"):
             continue
-        found = release_wait.on_branch(wait["repo"], wait["commit"], build)
+        found = release_wait.on_branch(wait["repo"], wait["commit"], build, item["ref"])
         if found["state"] not in ("contained", "equivalent"):
             continue
         event = dict(target=target, build=build, evidence=evidence, observed_at=q._now_iso(),
@@ -339,7 +339,7 @@ def owner_rows(items, *, now=None):
         wait = item.get("release_wait") or {}
         try:
             age = (now - datetime.fromisoformat(wait["entered_at"].replace("Z", "+00:00"))).total_seconds()
-            branch = release_wait.on_branch(wait["repo"], wait["commit"], wait["branch"])["state"]
+            branch = release_wait.on_branch(wait["repo"], wait["commit"], wait["branch"], item["ref"])["state"]
         except (KeyError, ValueError):
             age, branch = 0, "unknown"
         rows.append(dict(ref=item["ref"], target=_canonical_target(wait.get("target", "")),
@@ -386,7 +386,7 @@ def migrate(*, project=None, apply=False, repo_override="", target_override=""):
         try:
             if not target:
                 raise ValueError("release target cannot be inferred safely; use await-release with an explicit target")
-            release_wait.check("release", repo, commit, branch)
+            release_wait.check("release", repo, commit, branch, ref=item["ref"])
             report["candidates"].append(row)
             if apply:
                 park(item["ref"], "watchtower-release-migration", repo=repo, commit=commit,
