@@ -1069,6 +1069,10 @@ def test_runner_timeouts_log_batch_and_host_samples_without_changing_alerts(env,
         return original_log(verb, detail, queue)
 
     monkeypatch.setattr(q, "_log", log)
+    first = watches.run(now=1174, items=[q.get(ref)], workers=2, limit=None)
+    assert not any(row.get("failure_ref") for row in first)
+    assert {event["check"] for event in events} == set(names[:2])
+    events.clear()
     results = watches.run(now=1234, items=[q.get(ref)], workers=2, limit=None)
 
     assert {row["status"] for row in results} == {"pass", "error"}
@@ -1082,6 +1086,61 @@ def test_runner_timeouts_log_batch_and_host_samples_without_changing_alerts(env,
         assert event["workers"] == 2 and event["logical_cpus"] == 10
         assert event["started"]["at"] <= event["ended"]["at"]
         assert event["started"]["load_1m"] == event["ended"]["load_1m"] == 24.12
+
+
+TIMED_OUT = dict(status="error", real_data=False, evidence="check exceeded 30 seconds")
+
+
+@pytest.fixture
+def hourly(env, tmp_path, monkeypatch):
+    """Run an hourly check at a given second with a given result."""
+    q, cli, _a, _ov, name = env
+    watches.register("hourly", command="fixture", cwd=str(tmp_path), where="test host",
+                     schedule="hourly", every=3600, queue="WATCH-FAIL")
+    ref = _ticket(q, name)
+    assert cli.main(["close", ref, "--worker", "w1", "--summary", "watching", "--no-code",
+                     "--watch", "hourly"]) == 0
+    items = [q.get(ref)]
+
+    def run(at, result):
+        monkeypatch.setattr(watches, "_execute", lambda spec: dict(result))
+        return watches.run(now=1_000_000 + at, items=items, limit=None)
+
+    return q, run
+
+
+def test_one_timeout_is_retried_soon_and_files_nothing_if_healthy(hourly):
+    q, run = hourly
+    healthy = dict(status="pass", real_data=True, evidence="fine")
+    run(0, healthy)
+    first, = run(3600, TIMED_OUT)
+    assert first["status"] == "error" and first["evidence"] == TIMED_OUT["evidence"]
+    assert run(3600 + 299, healthy) == []
+    assert run(3600 + 300, healthy)[0]["status"] == "pass"
+    # Healthy again: normal cadence, and the next lone timeout is a first one.
+    assert run(3600 + 600, TIMED_OUT) == []
+    assert "failure_ref" not in run(7500, TIMED_OUT)[0]
+    assert q.list_items(project="WATCH-FAIL") == []
+
+
+def test_a_check_that_keeps_timing_out_files_one_ticket(hourly):
+    q, run = hourly
+    run(0, TIMED_OUT)
+    ref = run(300, TIMED_OUT)[0]["failure_ref"]
+    assert run(600, TIMED_OUT) == []  # filed: back to the normal cadence
+    assert run(3900, TIMED_OUT)[0]["failure_ref"] == ref
+    assert [item["ref"] for item in q.list_items(project="WATCH-FAIL")] == [ref]
+
+
+def test_a_failure_files_at_once_even_after_a_timeout(hourly):
+    q, run = hourly
+    failed = dict(status="fail", real_data=True, evidence="record 7 is wrong")
+    ref = run(0, failed)[0]["failure_ref"]
+    # A lone timeout on an already red check neither re-alerts nor clears it.
+    assert q.close(ref, resolution="handled")["status"] == "closed"
+    assert "failure_ref" not in run(3600, TIMED_OUT)[0]
+    assert run(3900, failed)[0]["failure_ref"] == ref
+    assert len(q.list_items(project="WATCH-FAIL")) == 1
 
 
 def test_runner_timeout_does_not_wait_for_detached_output_writers(monkeypatch, tmp_path):

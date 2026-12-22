@@ -374,6 +374,13 @@ def owner_rows(items, project="", *, source_warnings=None):
 
 
 _TIMEOUT_EVIDENCE = "check exceeded 30 seconds"
+# One timeout may only mean the host was overloaded, so it files nothing until
+# the check times out again. A slow cadence must not delay that second look.
+TIMEOUT_RETRY_S = 300
+
+
+def _timed_out(result):
+    return result.get("status") == "error" and result.get("evidence") == _TIMEOUT_EVIDENCE
 
 
 def _execute(spec):
@@ -723,10 +730,12 @@ def _due_groups(data, by_ref, name, now, limit):
         if not group:
             continue
         spec = group[0][1]["spec"]
-        last_at = max(b.get("last", {}).get("at", 0) for _, b, _ in peers)
-        if not name and last_at and now - last_at < spec["every"]:
+        last = max((b.get("last", {}) for _, b, _ in peers), key=lambda row: row.get("at", 0))
+        last_at = last.get("at", 0)
+        every = min(spec["every"], TIMEOUT_RETRY_S) if last.get("retry_timeout") else spec["every"]
+        if not name and last_at and now - last_at < every:
             continue
-        lateness = float("inf") if not last_at else (now - last_at) / spec["every"]
+        lateness = float("inf") if not last_at else (now - last_at) / every
         due.append((lateness, -last_at, (peers, group, spec)))
     due.sort(key=lambda row: row[:2], reverse=True)
     return [row[2] for row in due[:limit]]
@@ -748,7 +757,7 @@ def _execute_all(due, workers, batch_at):
         start_sample = _runner_sample()
         started = time.monotonic()
         result = dict(_execute(spec), took=round(time.monotonic() - started, 1))
-        if result["status"] == "error" and result["evidence"] == _TIMEOUT_EVIDENCE:
+        if _timed_out(result):
             _log("WATCH_TIMEOUT", json.dumps(dict(
                 batch_at=batch_at, batch_due=len(due), workers=workers, logical_cpus=os.cpu_count(),
                 check=spec["name"], took=result["took"], started=start_sample, ended=_runner_sample(),
@@ -777,7 +786,10 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
     cleared_failure_ref = representative.get("cleared_failure_ref")
     failure = None
     hosted_ci = bool(_hosted_ci_run(result["evidence"]) or _BYM_CI_COMMAND.search(spec["command"]))
-    if result["status"] in ("fail", "error"):
+    previous_run = max((b.get("last", {}) for _, b, _ in peers), key=lambda row: row.get("at", 0))
+    if _timed_out(result) and not _timed_out(previous_run):
+        result["retry_timeout"] = True  # Recorded; the next run decides (WT-181).
+    elif result["status"] in ("fail", "error"):
         previous = (by_ref.get(failure_ref) or q.get(failure_ref)) if failure_ref else None
         evidence = result["evidence"]
         startup_failures = (_startup_failures(evidence)
