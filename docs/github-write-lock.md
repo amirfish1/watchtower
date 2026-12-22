@@ -76,9 +76,36 @@ On macOS each transaction also runs `caffeinate -i -w <pid>` from before label
 creation until after its deletion (WT-160), so idle sleep cannot strand the
 label (OPS-1398, OPS-1977). The helper exits on its own if the writer dies,
 never inherits the recovery fence, and a missing binary does not block the
-write. It cannot prevent lid-close or forced sleep on battery; that case still
-waits for the owner to wake. `scripts/watch-mac-lock-awake.py` checks the Mac's
-installed checkout with `pmset -g assertions`.
+write. It cannot prevent lid-close or forced sleep on battery.
+`scripts/watch-mac-lock-awake.py` checks the Mac's installed checkout with
+`pmset -g assertions`.
+
+A sleeping Mac also wakes for seconds at a time in DarkWake, and on battery it is
+then forced back down whatever assertions exist. A daemon that started a write in
+that window stranded the label (OPS-1974, OPS-2138..2153). So before taking the
+lock a Mac reads the kernel's wake type from `ioreg` (`IOPMrootDomain`, WT-179):
+
+- `System Capabilities` with the CPU bit (1) but no graphics bit (2) is DarkWake.
+  A full wake keeps graphics even while the display is off.
+- Lid closed while `AppleClamshellCausesSleep` is yes means sleep is imminent.
+
+Either one defers the write: it logs `GH_LOCK_DEFERRED`, waits up to 30s of awake
+time (the clock stops during sleep, so a suspended writer usually just continues
+after the lid opens), then fails with "write deferred: this Mac is not fully awake"
+and no issue written. Later writes in that process fail at once until the next
+full wake, so a sweep does not wait per ticket. The state is read again after
+acquisition; if it changed, the label is deleted before anything is written. A
+write nested in another repository's transaction is not deferred, because
+finishing is what frees the outer label. An unreadable state never blocks a
+write, and cleanup of ended locks still runs in DarkWake.
+
+The rule is the same for the daemon and for commands: a person using the Mac
+means a full wake, so foreground commands are unaffected. Commands sent over SSH
+to a Mac in DarkWake are deferred.
+
+Remaining gap: a lid closed on battery in the middle of a transaction can still
+strand the label until the Mac wakes. The no-steal rule covers it.
+`scripts/watch-mac-lock-darkwake.py` reports a Mac-held lock that stays stranded.
 
 Never manually delete the reserved label **by name**, expire it, clear a
 foreign/unproven holder, or fall back to a local-only lock. A failed or ambiguous

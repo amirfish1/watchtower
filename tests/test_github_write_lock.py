@@ -515,3 +515,107 @@ def test_release_sweep_yields_to_queued_writer(tmp_path, monkeypatch):
         pending.result(timeout=10)
         future.result(timeout=10)
     assert order == ["worker", "sweep"]
+
+
+def _ioreg(capabilities, *, closed="No", causes_sleep="Yes"):
+    return ('+-o IOPMrootDomain  <class IOPMrootDomain, id 0x100000281>\n    {\n'
+            f'      "System Capabilities" = {capabilities}\n'
+            f'      "AppleClamshellCausesSleep" = {causes_sleep}\n'
+            f'      "AppleClamshellState" = {closed}\n    }}\n')
+
+
+@pytest.fixture
+def mac_power(tmp_path, monkeypatch):
+    """A fake ioreg; call the fixture to change what the kernel reports."""
+    from watchtower import github_write_lock as lock
+    output = tmp_path / "ioreg.txt"
+    fake = tmp_path / "ioreg"
+    fake.write_text(f"#!/bin/sh\nexec cat {shlex.quote(str(output))}\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(lock, "IOREG", str(fake))
+    monkeypatch.setattr(lock, "CAFFEINATE", str(tmp_path / "missing"))
+    monkeypatch.setattr(lock.sys, "platform", "darwin")
+    monkeypatch.setattr(lock, "_DEFERRAL_EXPIRED", False)
+
+    def report(*args, **kwargs):
+        output.write_text(_ioreg(*args, **kwargs))
+    report(15)
+    return report
+
+
+@pytest.mark.parametrize("args, kwargs, risky", [
+    ((15,), {}, False),                                    # full wake
+    ((9,), {}, True),                                      # DarkWake: CPU + network
+    ((25,), {}, True),                                     # DarkWake with another bit set
+    ((15,), {"closed": "Yes"}, True),                      # lid just closed on battery
+    ((15,), {"closed": "Yes", "causes_sleep": "No"}, False),  # clamshell desktop mode
+    (("garbage",), {}, False),                             # unknown never blocks a write
+])
+def test_sleep_risk_reads_the_kernel_wake_type(mac_power, monkeypatch, args, kwargs, risky):
+    from watchtower import github_write_lock as lock
+    mac_power(*args, **kwargs)
+    assert bool(lock._sleep_risk()) is risky
+    monkeypatch.setattr(lock.sys, "platform", "linux")
+    assert lock._sleep_risk() == ""
+
+
+def test_darkwake_never_creates_the_label_and_sweeps_wait_once(tmp_path, monkeypatch, mac_power):
+    """WT-179: a Mac about to be forced back to sleep must not take the lock."""
+    state, q, ref, backend = _setup(tmp_path, monkeypatch)
+    from watchtower import github_write_lock as lock, queue
+    logged, naps, created = [], [], []
+    monkeypatch.setattr(queue, "_log", lambda verb, detail, *a: logged.append(verb))
+    monkeypatch.setattr(lock, "WAIT_SECONDS", 0.05)
+    real_sleep = time.sleep
+    monkeypatch.setattr(lock.time, "sleep", lambda s: (naps.append(s) if s == 1 else None, real_sleep(0.03)))
+    real_create = lock._create
+    monkeypatch.setattr(lock, "_create", lambda *a: (created.append(1), real_create(*a))[1])
+    mac_power(9)
+    with pytest.raises(lock.HostNotAwake, match="not fully awake.*no issue was written"):
+        backend.claim_by_ref(ref, "dark")
+    waited = len(naps)
+    assert waited and logged == ["GH_LOCK_DEFERRED"]
+    with pytest.raises(lock.HostNotAwake):
+        backend.claim_by_ref(ref, "dark")
+    assert len(naps) == waited and not created
+    assert not backend.get(ref).get("claimed_by")
+    mac_power(15)
+    assert backend.claim_by_ref(ref, "awake")["claimed_by"] == "awake"
+    assert lock._DEFERRAL_EXPIRED is False
+    assert json.loads(state.read_text())["mutex_labels"] == {}
+
+
+def test_deferred_write_continues_after_full_wake(tmp_path, monkeypatch, mac_power):
+    state, q, ref, backend = _setup(tmp_path, monkeypatch)
+    from watchtower import github_write_lock as lock
+    mac_power(9)
+    monkeypatch.setattr(lock.time, "sleep", lambda s: mac_power(15))
+    assert backend.claim_by_ref(ref, "resumed")["claimed_by"] == "resumed"
+
+
+def test_darkwake_during_acquisition_releases_before_writing(tmp_path, monkeypatch, mac_power):
+    state, q, ref, backend = _setup(tmp_path, monkeypatch)
+    from watchtower import github_write_lock as lock
+    real_acquire = lock._acquire
+
+    def acquire(*args):
+        node = real_acquire(*args)
+        assert lock.LABEL in json.loads(state.read_text())["mutex_labels"]
+        mac_power(9)
+        return node
+
+    monkeypatch.setattr(lock, "_acquire", acquire)
+    with pytest.raises(lock.HostNotAwake):
+        backend.claim_by_ref(ref, "late")
+    assert json.loads(state.read_text())["mutex_labels"] == {}
+    assert not backend.get(ref).get("claimed_by")
+
+
+def test_nested_write_finishes_its_outer_transaction_in_darkwake(tmp_path, monkeypatch, mac_power):
+    state, q, ref, backend = _setup(tmp_path, monkeypatch)
+    from watchtower import github_write_lock as lock
+    with lock._transaction():
+        mac_power(9)
+        with lock.hold(backend):
+            assert lock.LABEL in json.loads(state.read_text())["mutex_labels"]
+    assert json.loads(state.read_text())["mutex_labels"] == {}

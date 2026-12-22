@@ -409,6 +409,67 @@ def _acquire(backend, description, repository_id=None):
 
 
 CAFFEINATE = "/usr/bin/caffeinate"
+IOREG = "/usr/sbin/ioreg"
+_POWER = re.compile(r'"(System Capabilities|AppleClamshellState|AppleClamshellCausesSleep)" = (\w+)')
+# Set once a full deferral wait ran out, so a daemon sweep over many tickets
+# does not wait WAIT_SECONDS for each one. Cleared by the next full wake.
+_DEFERRAL_EXPIRED = False
+
+
+class HostNotAwake(gb.GitHubBackendError):
+    """This Mac may be suspended at any moment, so no transaction began."""
+
+
+def _sleep_risk():
+    """Why macOS may suspend this process within seconds, or "" (WT-179).
+
+    ``System Capabilities`` is the kernel's own record of the wake type
+    (IOPM.h: CPU=1, graphics=2). DarkWake runs the CPU without graphics and
+    ends in forced sleep that no idle assertion prevents; a full wake with the
+    display merely off keeps the graphics bit. A closed lid that "causes
+    sleep" is a full wake about to be forced down. An unreadable state is not
+    evidence of either, and never blocks a write.
+    """
+    if sys.platform != "darwin":
+        return ""
+    try:
+        proc = subprocess.run([IOREG, "-rn", "IOPMrootDomain", "-d1"], capture_output=True,
+                              text=True, errors="replace", timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    state = dict(_POWER.findall(proc.stdout))
+    raw = state.get("System Capabilities", "")
+    if raw.isdigit() and int(raw) & 3 == 1:
+        return f"DarkWake (System Capabilities = {raw}, no graphics)"
+    if state.get("AppleClamshellState") == state.get("AppleClamshellCausesSleep") == "Yes":
+        return "lid closed, sleep imminent"
+    return ""
+
+
+def _not_awake(repo, risk):
+    return HostNotAwake(
+        f"{repo} write deferred: this Mac is not fully awake ({risk}); no issue was written. "
+        "Retry after it wakes. This is expected, not an infrastructure fault.")
+
+
+def _await_full_wake(repo):
+    """Defer a new transaction until macOS is fully awake, for a bounded time.
+
+    The monotonic clock stops while macOS sleeps, so a writer suspended here
+    normally continues by itself when the user opens the Mac.
+    """
+    global _DEFERRAL_EXPIRED
+    risk = _sleep_risk()
+    if risk and not _DEFERRAL_EXPIRED:
+        from . import queue
+        queue._log("GH_LOCK_DEFERRED", f"{repo} {risk}")
+        deadline = time.monotonic() + WAIT_SECONDS
+        while risk and time.monotonic() < deadline:
+            time.sleep(1)
+            risk = _sleep_risk()
+    _DEFERRAL_EXPIRED = bool(risk)
+    if risk:
+        raise _not_awake(repo, risk)
 
 
 @contextlib.contextmanager
@@ -418,8 +479,9 @@ def _stay_awake():
     No lease expires, so a Mac that idles to sleep while holding the label
     blocks every other host's writes until it wakes (OPS-1398, OPS-1977).
     ``caffeinate -i -w PID`` prevents idle sleep and also exits by itself if
-    this process dies. It cannot stop lid-close or forced sleep on battery;
-    the no-steal rule still covers that case. Failure to start is not fatal:
+    this process dies. It cannot stop lid-close or forced sleep on battery:
+    _await_full_wake() keeps transactions from starting then, and the no-steal
+    rule still covers a Mac forced down in the middle of one. Failure to start is not fatal:
     the assertion only shortens how long an existing lock can stay stranded.
     """
     proc = None
@@ -453,6 +515,12 @@ def hold(backend):
     from .queue import fcntl
     if fcntl is None:
         raise gb.GitHubBackendError("GitHub write locking requires POSIX descriptor locks")
+    # A write nested in another repository's transaction must not stall or fail
+    # it halfway: finishing quickly is what frees the outer label.
+    nested = getattr(_LOCAL, "depth", 0)
+    if not nested:
+        # Outside _transaction(), so a deferred writer never delays re-exec.
+        _await_full_wake(backend.repo)
     description = _description()
     nonce = description.rsplit(" ", 1)[1]
     path = _fence_path(nonce)
@@ -474,6 +542,11 @@ def hold(backend):
                 _LOCAL.graphql = True
                 node_id = _acquire(backend, description, _graphql_repo(backend)["id"])
             try:
+                # Acquisition can wait on a foreign holder, or be suspended,
+                # long after the first check. Nothing is written yet.
+                risk = "" if nested else _sleep_risk()
+                if risk:
+                    raise _not_awake(backend.repo, risk)
                 yield
             finally:
                 _delete(backend, node_id)
