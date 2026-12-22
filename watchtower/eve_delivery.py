@@ -14,6 +14,8 @@ _LEFT_OUT = re.compile(r"([A-Za-z][A-Za-z ]{0,40}?) was left out", re.I)
 _PROVIDER = re.compile(r"\b(?:[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}|[A-Z0-9]{16,})\b")
 _QTAG = re.compile(r"\[Q\d+:[a-z0-9-]+\]", re.I)
 _QUOTED = re.compile(r'["“]([^"“”]{30,})["”]')
+# A straight-quoted result may itself contain curly quotes, e.g. a button name.
+_STRAIGHT_QUOTED = re.compile(r'"([^"]{30,})"')
 
 
 def _rows(path):
@@ -109,6 +111,8 @@ def _basis(policy, ticket):
                     if r.get("tenantId") == tenant and (r.get("ticketRef") or "").split(":")[0] == ref]
     if not requests and _scheduled_receipt(data, ticket):
         return "receipt"
+    if not requests and _worker_filed_receipt(data, ticket):
+        return "receipt"
     if requests and all(r.get("fromTeam") is True for r in requests):
         return "staff"
     if len(requests) != 1:
@@ -195,6 +199,71 @@ def _approved_followup(data, ticket, ref, number, chat, day):
                 and _credits(dict(row, message=public), ticket["ref"], [answer])):
             return True
     return False
+
+
+def _worker_filed_receipt(data, ticket):
+    """A client ticket a worker filed itself, answered by a combined final reply (WT-177).
+
+    It has no intake row to supply a route, so the tenant must have exactly one
+    linked chat, and the latest answer must cite one approved final reply there,
+    name every tag the post carries and quote the result. Each other tag must be
+    a genuine client request from that chat.
+    """
+    tenant, ref = ticket["client_id"], ticket["ref"]
+    # Eve writes an intake row for everything it files, so a missing one is lost
+    # data, not a worker's ticket. Scheduled follow-ups have their own rules.
+    if (ticket.get("submitter") in (None, "", "site-agent-pilot")
+            or str(ticket.get("dedupe_key") or "").startswith("site-request:")
+            or (ticket.get("text") or "").startswith("Send ONE follow-up ")
+            or _owner_claim(ticket, ticket)):
+        return False
+    routes = []
+    for channel in ("imessage", "whatsapp", "telegram"):
+        links = data / (channel + "-links.json")
+        if links.exists():
+            routes.extend((channel, chat) for chat, owner in json.loads(links.read_text()).items()
+                          if owner == tenant)
+    if len(routes) != 1 or routes[0][0] != "whatsapp":
+        return False
+    chat = routes[0][1]
+    answers = [e for e in ticket.get("history") or [] if e.get("event") == "answer"]
+    if not answers or _kind(answers[-1]) not in ("worker", "human"):
+        return False
+    text = answers[-1].get("text") or ""
+    cited = set(_PROVIDER.findall(text))
+    if len(cited) != 1 or not text.startswith(f"Message {min(cited)} covers this ticket."):
+        return False
+    path = data / "whatsapp-outbox.jsonl"
+    if not path.exists():
+        return False
+    posts = [row for row in _rows(path)
+             if cited & {str(mid) for key in ("messageIds", "sentIds") for mid in row.get(key) or []}]
+    if len(posts) != 1:
+        return False
+    row = posts[0]
+    if (row.get("tenantId") != tenant or row.get("chatId") != chat
+            or any(row.get(key) is not True for key in ("live", "delivery", "approvedOnCard", "finalReply"))
+            or any(row.get(key) for key in ("handoff", "expectsAnswer", "delayNotice", "held"))
+            or row.get("messageIds") != list(cited) or not row.get("receiptId")):
+        return False
+    at = _ms(row["at"])
+    if (at <= _since(ticket, data, "whatsapp", chat, honor_handoff=True)
+            or not answers[-1].get("at") or _ms(answers[-1]["at"]) < at):
+        return False
+    tags = _tags(row)
+    if not tags or not _names_and_quotes(tags, row.get("publicText") or "", text):
+        return False
+    requests = list(_rows(data / "requests.jsonl"))
+    # _basis looked only at this tenant; a row anywhere else is a conflict.
+    if any((r.get("ticketRef") or "").split(":")[0] == ref for r in requests):
+        return False
+    for tag in tags - {ref}:
+        found = [r for r in requests if (r.get("ticketRef") or "").split(":")[0] == tag]
+        if (len(found) != 1 or found[0].get("tenantId") != tenant or found[0].get("fromTeam")
+                or (found[0].get("transport"), found[0].get("chatId")) != ("whatsapp", chat)
+                or not found[0].get("createdAt") or _ms(found[0]["createdAt"]) > at):
+            return False
+    return True
 
 
 def _request_basis(data, ticket, request):
@@ -482,13 +551,22 @@ def _credits(row, ref, answers):
     miss the request the post answers. Crediting such a post takes an answer that names
     the tags it does carry and quotes the result, so the ticket history shows why.
     """
-    tags = {tag for tag in (row.get("ticketRef"), *(row.get("ticketRefs") or [])) if tag}
+    tags = _tags(row)
     if ref in tags:
         return True
-    message = _plain(row.get("message") or "")
-    return any(all(re.search(r"(?<![\w-])" + re.escape(tag) + r"(?![\w-])", text) for tag in tags)
-               and any(_plain(quote) in message for quote in _QUOTED.findall(text))
-               for text in answers)
+    return any(_names_and_quotes(tags, row.get("message") or "", text) for text in answers)
+
+
+def _tags(row):
+    return {tag for tag in (row.get("ticketRef"), *(row.get("ticketRefs") or [])) if tag}
+
+
+def _names_and_quotes(tags, message, text):
+    """One answer names every tag and quotes the post verbatim."""
+    message = _plain(message)
+    return (all(re.search(r"(?<![\w-])" + re.escape(tag) + r"(?![\w-])", text) for tag in tags)
+            and any(_plain(quote) in message
+                    for pattern in (_QUOTED, _STRAIGHT_QUOTED) for quote in pattern.findall(text)))
 
 
 def _result_matches(data, *, chat, since, ids, final):
