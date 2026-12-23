@@ -121,6 +121,21 @@ def test_fresh_claim_gets_reply_when_closed_ticket_has_no_session(wt_env, monkey
     assert claimed["text"] == f"Prior work\n\nClient follow-up after closure:\n{TEXT}"
 
 
+def test_oversized_session_hands_the_reply_over_in_one_write(wt_env, closed, monkeypatch):
+    """OPS-2298: a killed command must not leave the reply on an idle claim."""
+    from watchtower import workers
+
+    q, cli = wt_env.queue, wt_env.cli
+    monkeypatch.setenv("WATCHTOWER_ANSWER_REQUEUE_BYTES", "1000")
+    monkeypatch.setattr(workers, "_claude_transcript_bytes", lambda sid: 1000 if sid == SESSION else 0)
+    # Everything after the reopen write is lost, as when the caller times out.
+    monkeypatch.setattr(cli, "_deliver_to_blocked_session", lambda *a: pytest.fail("delivered"))
+    assert cli.main(args_for(q, closed)) == 0
+    item = q.get(closed["ref"])
+    assert (item["status"], item["claimed_by"]) == ("open", None)
+    assert TEXT in q.claim_by_ref(closed["ref"], "next")["text"]
+
+
 def test_unreachable_session_releases_the_claim_with_the_reply(wt_env, closed, monkeypatch):
     from watchtower import liveness
 

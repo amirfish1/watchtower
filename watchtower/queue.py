@@ -8385,6 +8385,12 @@ def reopen_client(ref: str, text: str, worker: str, *, client_id: str,
                             client_close=(client_id, close_revision))
 
 
+def _past_resume_budget(session_id: str) -> bool:
+    from . import answers, workers
+    limit = answers.requeue_bytes()
+    return limit > 0 and workers._claude_transcript_bytes(session_id) >= limit
+
+
 def reopen_and_claim(
     ident: Any,
     session_id: str,
@@ -8426,7 +8432,8 @@ def reopen_and_claim(
     function only closes the window for the local file-backed store).
 
     With ``client_close``, only consume the matching local closure. Resolve the
-    session in the lock and retain the reply for a fresh claim if it is absent.
+    session in the lock and retain the reply for a fresh claim if it is absent
+    or its transcript is past the resume budget.
     """
     from . import config
     if client_close is not None:
@@ -8488,6 +8495,11 @@ def reopen_and_claim(
                 raise ValueError(f"{it.get('ref')} waits on {bref} ({state})")
             _group_child_change_unlocked(data["items"], it, "reopen", force)
             _group_claim_check_unlocked(data["items"] + dependencies, it)
+            # A session past the resume budget gets no delivery. Hand the reply to a
+            # fresh claim in this same write: a later release can be interrupted and
+            # strand the client's reply on an idle claim (OPS-2298).
+            fresh_claim = client_close is not None and (
+                not real_sid or _past_resume_budget(real_sid))
             now = _now_iso()
             # Reopen half: same field resets as update_status's "open" branch
             # (parity with reopen()/GitHub's reopen), except status lands on
@@ -8512,7 +8524,7 @@ def reopen_and_claim(
             _append_history(
                 it, "reopen", by=reopen_actor, at=now, reason=_clip(reason, 4000), text=reply,
             )
-            if client_close is not None and not real_sid:
+            if fresh_claim:
                 it.update(status="open", claimed_by=None, claimed_machine=None,
                           claimed_at=None, claimed_session_id=None, updated_at=now)
                 _drop_claim_proc_unlocked(it)
