@@ -19,6 +19,14 @@ _REF = re.compile(
 )
 _SHA = re.compile(r"(?<![\w-])[0-9a-fA-F]{7,40}(?![\w-])")
 _FULL_SHA = re.compile(r"[0-9a-f]{40}")
+# Lines the desk and `wt block` add to say which past decisions were checked.
+# Refs there are rules, not work the ticket waits on. "DUP:" marks another open
+# ticket for the same wait, so that one still counts.
+_RULE_LINE = re.compile(
+    r"^[ \t]*(?:After reviewing (?=[^\n]*:)|Owner decision required:|Reason for escalation:)[^\n]*",
+    re.M | re.I,
+)
+_DUPLICATE = re.compile(rf"\bDUP:(?:{_REF.pattern})")
 _REVIEW_QUEUE = "REPO-FIXER"
 _REMOTE_REFS = tuple(f"refs/remotes/origin/{name}" for name in ("HEAD", "main", "master", "next"))
 _COVERAGE = re.compile(
@@ -104,7 +112,9 @@ def _citations(item, queues):
     wait = q.current_wait(item) or {}
     prose = "\n".join(str(item.get(key) or "") for key in
                        ("title", "note", "text", "block_question", "progress"))
-    refs = set(_REF.findall(prose))
+    # GitHub items repeat the question in their text, so filter every field.
+    refs = set(_REF.findall(
+        _RULE_LINE.sub(lambda line: " ".join(_DUPLICATE.findall(line[0])), prose)))
     refs.update(item.get("blocked_by") or [])
     refs.update(filter(None, (item.get("ref"), wait.get("ref"), wait.get("root"))))
     refs = {dependencies.local_key(q.canonical_ref(ref)) for ref in refs}

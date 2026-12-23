@@ -313,3 +313,53 @@ def test_landing_replay_after_tip_advances_files_only_new_commits(env, tmp_path,
     q.block(ref, "worker", "Is the repair live now?", wait_on="owner")
     assert len(scan()) == 1
     assert len(q.list_items(project="REPO-FIXER")) == 4
+
+
+def test_landing_ignores_refs_cited_only_as_reviewed_rules(env, tmp_path, monkeypatch):
+    q, _, _, _, project = env
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "config", "user.email", "test@example.test")
+    git(repo, "remote", "add", "origin", "git@github.com:test-owner/test-repo.git")
+    git(repo, "commit", "--allow-empty", "-qm", "baseline")
+    branch = "refs/remotes/origin/main"
+    git(repo, "update-ref", branch, "HEAD")
+    monkeypatch.setattr(landing_rechecks.config, "all_queues", lambda: {
+        "REPO-FIXER": {"auto_drain": True},
+        project: {"repo_path": str(repo), **(
+            {"backend": "github", "github_repo": "test-owner/test-repo"} if project == "GHI" else {}
+        )},
+    })
+    store = tmp_path / "heads.json"
+    assert landing_rechecks.reconcile(store=store, force=True) == []
+
+    rule = q.enqueue(project=project, title="Codified rule", note="Fixture")["ref"]
+    review = (f"After reviewing OPS-1, {rule}: Checked {rule} and it does not cover this.\n"
+              f"Owner decision required: {rule} leaves pricing to the owner.\n"
+              f"Reason for escalation: Checked {rule}, which is about defaults.")
+
+    def blocked(title, question):
+        ref = q.enqueue(project=project, title=title, note="Fixture")["ref"]
+        q.claim_by_ref(ref, "worker")
+        q.block(ref, "worker", question, wait_on="owner")
+        return ref
+
+    rule_only = blocked("Rule only", f"May I ship this?\n{review}")
+    expected = {
+        blocked("Question", f"May I ship this once {rule} lands?\n{review}"),
+        blocked("Unlabelled prose", f"May I ship this?\nAfter reviewing {rule} I still need a yes"),
+        blocked("Duplicate wait", f"May I ship this?\nAfter reviewing OPS-1, DUP:{rule}: Same wait, other studio."),
+        q.enqueue(project=project, title="Dependency", note=review, blocked_by=[rule])["ref"],
+    }
+
+    git(repo, "commit", "--allow-empty", "-qm", f"Update the rule ({rule})",
+        "-m", f"Agent-Machine: {q.machine_tag()}")
+    git(repo, "update-ref", branch, "HEAD")
+    if project == "GHI":
+        from watchtower import github_backend
+        github_backend.refresh_persisted_list_cache("test-owner/test-repo")
+    jobs = landing_rechecks.reconcile(store=store, force=True)
+    assert {q.get(job)["title"].split()[1] for job in jobs} == expected
+    assert rule_only not in expected

@@ -119,7 +119,10 @@ must identify an existing ticket in that repository on this ledger. Use
 `hostname/QUEUE-123` to name the ledger explicitly, or a bare ref with an
 `Agent-Machine` trailer that names this host. The worker label `watchtower`
 is shared across hosts. A wait can still cite the commit SHA directly, and
-a dependency can be rechecked from its own repository. Each observed branch
+a dependency can be rechecked from its own repository. Ticket refs on the
+`After reviewing ...:`, `Owner decision required:` and `Reason for escalation:`
+lines are past decisions the worker checked, so they do not count as
+citations; a `DUP:` ref there still does (WT-187). Each observed branch
 advance groups its newly reachable commits into one landing. The observer
 files one `REPO-FIXER` review per matching ticket and live wait, with the new tip
 and matching commits in the review. The same tip in another branch or checkout
