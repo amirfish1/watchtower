@@ -9394,7 +9394,10 @@ def _reconcile_staffing_locked(dry_run, only_queue, result, reconcile_id, staffi
                 from . import spawn_pacing
                 admitted, deferred = spawn_pacing.admit(
                     q_name, to_spawn, manual=manual_run,
-                    unstaffed=staffed == 0)
+                    unstaffed=staffed == 0,
+                    client=staffed == 0 and _q.count_claimable(
+                        project=q_name, item_types=config.claim_types(q_name) or None,
+                        worker_model=config.queue_model_id(q_name), client_only=True) > 0)
                 if deferred:
                     _q._log(
                         "SPAWN_DEFERRED",

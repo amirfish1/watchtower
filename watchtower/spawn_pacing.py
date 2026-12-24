@@ -9,6 +9,10 @@ or above ``LOAD_PER_CORE``. Under sustained load, one spawn is still allowed
 every ``FLOOR_S`` so staffing can't starve. A deferred spawn is not dropped:
 the reconciler recomputes the deficit and asks again on its next pass.
 
+A client's request on a queue with no worker goes first, and under load it
+may start one worker per ``WINDOW_S`` without waiting for the floor: CI and
+internal upkeep held one client at zero workers for 21 minutes (OPS-2308).
+
 Explicit human launches (``wt spawn``) do not come through here. A manual
 run (``wt run``) still gets one spawn per pass, as before.
 
@@ -57,7 +61,7 @@ def load_per_core() -> Optional[float]:
 
 
 def admit(queue: str, requested: int, *, manual: bool = False,
-          unstaffed: bool = False,
+          unstaffed: bool = False, client: bool = False,
           now: Optional[float] = None) -> Tuple[int, Dict[str, object]]:
     """Reserve up to ``requested`` cold-start slots; return (allowed, why).
 
@@ -69,6 +73,7 @@ def admit(queue: str, requested: int, *, manual: bool = False,
     all (``unstaffed``) goes ahead of waiters that are only scaling up, so
     one busy queue can't hold an empty queue at zero workers through
     several windows (GUT sat at 0 while BECKY scaled 3 -> 6, 2026-12-18).
+    ``client`` marks an unstaffed queue holding a client's claimable request.
     """
     if requested <= 0 or not enabled():
         return max(0, requested), {}
@@ -97,30 +102,34 @@ def admit(queue: str, requested: int, *, manual: bool = False,
             window_s=int(window_s), window_max=window_max)
         if load is not None and load >= threshold:
             capacity = 1 if not last or now - last >= floor_s else 0
-            why["reason"] = (f"host load {load:.2f}/core >= {threshold:g}"
-                             + ("; starvation floor admits one" if capacity else ""))
+            note = "; starvation floor admits one" if capacity else ""
+            if client and not capacity and recent < window_max and not any(
+                    s.get("client") and now - float(s["at"]) < window_s for s in starts):
+                capacity, note = 1, "; a waiting client request admits one"
+            why["reason"] = f"host load {load:.2f}/core >= {threshold:g}" + note
         else:
             capacity = max(0, window_max - recent)
             why["reason"] = f"{recent} cold starts in the last {int(window_s)}s (max {window_max})"
         since = float((waiting.get(queue) or {}).get("since", now))
 
         def _rank(v: Dict[str, object], at: float) -> Tuple[int, float]:
-            return (0 if v.get("unstaffed") else 1, at)
+            return (0 if v.get("client") else 1 if v.get("unstaffed") else 2, at)
 
-        mine = _rank({"unstaffed": unstaffed}, since)
+        mine = _rank({"unstaffed": unstaffed, "client": client}, since)
         ahead = sorted(k for k, v in waiting.items()
                        if k != queue and _rank(v, float(v["since"])) < mine)
         allowed = min(requested, max(0, capacity - len(ahead)))
         if ahead and allowed < min(requested, capacity):
             why["reason"] += (f"; {len(ahead)} queue(s) ahead"
-                              " (no workers yet, or waiting longer) go first")
+                              " (client request, no workers yet, or waiting longer) go first")
             why["waiting_ahead"] = ahead[:10]
         if manual:
             allowed = max(allowed, 1)
         allowed = min(allowed, requested)
-        starts += [dict(at=now, queue=queue)] * allowed
+        starts += [dict(at=now, queue=queue, client=bool(client))] * allowed
         if allowed < requested:
-            waiting[queue] = dict(since=since, asked=now, unstaffed=bool(unstaffed))
+            waiting[queue] = dict(since=since, asked=now, unstaffed=bool(unstaffed),
+                                  client=bool(client))
         else:
             waiting.pop(queue, None)
         tmp = path.with_suffix(".tmp")

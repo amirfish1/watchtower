@@ -5472,6 +5472,7 @@ class GitHubIssuesBackend:
         *,
         lane: Optional[str] = None,
         item_types: Optional[List[str]] = None,
+        client_only: bool = False,
     ) -> int:
         """How many tickets auto-drain would currently pick from — the
         reconciler's single source of truth for spawn-worthy depth on a
@@ -5484,11 +5485,10 @@ class GitHubIssuesBackend:
         ``fresh=False``: this only decides spawn-worthiness, never hands out
         a ticket, so it reads the persisted list cache instead of blocking
         the reconciler on a live `gh` call (see ``_claim_candidates``)."""
-        return len(
-            self._claim_candidates(
-                lane=lane, item_types=item_types, auto_only=True, fresh=False
-            )
+        candidates = self._claim_candidates(
+            lane=lane, item_types=item_types, auto_only=True, fresh=False
         )
+        return sum(1 for it in candidates if it.get("client_id") or not client_only)
 
     def count_manual_eligible(
         self,

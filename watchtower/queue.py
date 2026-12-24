@@ -3576,6 +3576,7 @@ def count_claimable(
     lane: Optional[str] = None,
     item_types: Optional[List[str]] = None,
     worker_model: Optional[str] = None,
+    client_only: bool = False,
 ) -> int:
     """How many tickets claim_next() would currently pick from for ``project``,
     in default (non-shaping) mode. Used by the reconciler to decide whether a
@@ -3583,27 +3584,31 @@ def count_claimable(
     claim_next's exact candidate filter instead of a hand-rolled copy means it
     can never think a ticket is spawn-worthy when a worker couldn't actually
     claim it (the WT SPAWN/REAP churn bug: needs-spec tickets counted as
-    claimable depth even though claim_next excludes them by default)."""
+    claimable depth even though claim_next excludes them by default).
+    ``client_only`` counts just the tickets a client asked for (``client_id``)."""
     from . import config
     if config.is_tracker(project):
         return 0
     backend = _github_backend_for_project(project)
     if backend is not None:
+        if client_only:
+            return backend.count_claimable(lane=lane, item_types=item_types, client_only=True)
         return backend.count_claimable(lane=lane, item_types=item_types)
     proj = _norm_project(project) if project else None
     candidates = _indexed_local_candidates(
         proj, lane=lane, item_types=item_types, worker_model=worker_model,
     )
     if candidates is not None:
-        return len(candidates)
+        return sum(1 for it in candidates if it.get("client_id") or not client_only)
     dependencies = _dependency_snapshot(project=proj, fresh=False)
     with _FileLock(_lock_path()):
         data = _load_unlocked(readonly=True)
-        return len(_claim_candidates(
+        candidates = _claim_candidates(
             data["items"], all_items=data["items"] + dependencies,
             project=proj, lane=lane, item_types=item_types,
             worker_model=worker_model,
-        ))
+        )
+        return sum(1 for it in candidates if it.get("client_id") or not client_only)
 
 
 def count_manual_eligible(

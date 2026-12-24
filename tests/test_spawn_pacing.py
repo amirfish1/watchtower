@@ -109,6 +109,40 @@ def test_staffing_wave_waits_while_host_is_saturated(wt_env, pacing, monkeypatch
     assert "host load 2.70/core >= 1.5" in log
 
 
+def test_client_request_starts_under_load_one_per_window(pacing):
+    """OPS-2308: a client's request waited 21 minutes behind internal queues."""
+    pacing.load[0] = 3.15
+    assert spawn_pacing.admit("BYMOPS", 1)[0] == 1  # takes the floor slot
+    pacing.clock[0] += 38
+    assert spawn_pacing.admit("OPS", 3, unstaffed=True)[0] == 0
+    # The client goes ahead of the longer-waiting internal queue.
+    allowed, why = spawn_pacing.admit("LCPP", 2, unstaffed=True, client=True)
+    assert allowed == 1 and "waiting client request" in why["reason"]
+    assert spawn_pacing.admit("GUT", 1, unstaffed=True, client=True)[0] == 0
+    pacing.clock[0] += 121
+    assert spawn_pacing.admit("OPS", 3, unstaffed=True)[0] == 0
+    assert spawn_pacing.admit("GUT", 1, unstaffed=True, client=True)[0] == 1
+
+
+def test_reconciler_staffs_the_client_queue_while_saturated(wt_env, pacing, monkeypatch):
+    _queues(wt_env, ["AINT", "BINT"])
+    wt_env.config.set_auto_drain("ZCLIENT", True)
+    wt_env.config.set_repo_path("ZCLIENT", str(wt_env.tmp))
+    wt_env.config.set_grace_s("ZCLIENT", 0)
+    blocker = wt_env.queue.enqueue(project="TRACK", note="fix first")
+    wt_env.queue.enqueue(project="ZCLIENT", note="internal note")
+    wt_env.queue.enqueue(project="ZCLIENT", note="client ask", client_id="c1",
+                         blocked_by=[blocker["ref"]])
+    launches = _reconcile_spawns(wt_env, monkeypatch)
+    assert spawn_pacing.admit("OTHER", 1)[0] == 1  # the floor slot is gone
+    pacing.load[0] = 3.15
+    wt_env.workers.reconcile_once()
+    assert launches == []  # a client request that cannot be claimed yet does not count
+    wt_env.queue.close(blocker["ref"], resolution="fixed")
+    wt_env.workers.reconcile_once()
+    assert launches == ["ZCLIENT"]
+
+
 def test_dry_run_is_not_paced(wt_env, pacing):
     _queues(wt_env, [f"D{i}" for i in range(5)])
     pacing.load[0] = 9.0

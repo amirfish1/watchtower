@@ -1938,7 +1938,9 @@ def _apply(item: Dict[str, Any], a: Dict[str, Any], by_ref: Dict[str, Dict[str, 
         return "queue already staffed this sweep"
     if action == "spawn":
         from . import spawn_pacing
-        admitted, deferred = spawn_pacing.admit(a["queue"], 1)
+        admitted, deferred = spawn_pacing.admit(
+            a["queue"], 1, unstaffed=bool(item.get("client_id")),
+            client=bool(item.get("client_id")))
         if not admitted:
             q._log("SPAWN_DEFERRED", f"backstop spawn for {ref}: {deferred['reason']}; "
                    "the next sweep retries", queue=a["queue"])
