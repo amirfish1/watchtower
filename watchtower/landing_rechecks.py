@@ -29,6 +29,8 @@ _RULE_LINE = re.compile(
 _DUPLICATE = re.compile(rf"\bDUP:(?:{_REF.pattern})")
 _REVIEW_QUEUE = "REPO-FIXER"
 _REMOTE_REFS = tuple(f"refs/remotes/origin/{name}" for name in ("HEAD", "main", "master", "next"))
+# A commit already here is live, so reaching another branch ships nothing new.
+_LIVE_REFS = ("refs/remotes/origin/main", "refs/remotes/origin/master")
 _COVERAGE = re.compile(
     r"^Landing key: ([0-9a-f]{64}) \((.+)\)\n"
     r"Landing wait: ([0-9a-f]{64}) on (\S+)\nLanding commits: ([0-9a-f ]+)", re.M,
@@ -76,6 +78,17 @@ def _landed(repo, old, tip):
         return None
     fields = output.removesuffix("\0").split("\0") if output else []
     return list(zip(fields[::3], fields[1::3], fields[2::3]))
+
+
+def _already_live(repo, old, tip, live_heads):
+    """Newly reachable commits that a live branch already had, as in a merge-back."""
+    if not live_heads:
+        return set()
+    output = _git(repo, "rev-list", tip, "--not", old, *live_heads)
+    if output is None:
+        return set()  # An extra review is safer than a missed one.
+    every = _git(repo, "rev-list", tip, "--not", old)
+    return set((every or "").split()) - set(output.split())
 
 
 def _scoped_refs(repo, message, machine, items, queues):
@@ -128,13 +141,16 @@ def _citations(item, queues):
             )
             if ref_host not in {dependencies.local_host(), q.machine_tag()}:
                 refs.discard(wait_ref)
-    # Include a verified commit supplied at block time, even if the question
-    # cites no SHA in prose.
     shas = {sha.lower() for sha in _SHA.findall(prose)}
+    # The current question, or a verified commit supplied at block time, names
+    # what the ticket waits on. Other prose may only name the version it was
+    # reproduced on.
+    question = str(item.get("block_question") or "") if item.get("needs_input") else ""
+    wait_shas = {sha.lower() for sha in _SHA.findall(question)}
     commit = item.get("block_commit") or ""
     if _SHA.fullmatch(commit):
-        shas.add(commit.lower())
-    return refs, shas
+        wait_shas.add(commit.lower())
+    return refs, shas | wait_shas, wait_shas
 
 
 def _episode(item):
@@ -150,7 +166,11 @@ def _blocked(item):
             and bool(_episode(item)) and not config.ticket_is_archived(item))
 
 
-def _matches(refs, shas, cited_refs, cited_shas):
+def _matches(commit, cited):
+    _, refs, shas, already_live = commit
+    cited_refs, cited_shas, wait_shas = cited
+    if already_live:
+        cited_shas = wait_shas
     return bool(refs & cited_refs or any(
         sha == prefix or (len(sha) == 40 and sha.startswith(prefix))
         for sha in shas for prefix in cited_shas
@@ -197,12 +217,11 @@ def _record_locked(item, repo, branches, tip, matched, queues, backend):
         blockers = dependencies.resolve([], edges, fresh=True)
         if q.blocker_verdict(current, blockers)[0] == "ok":
             return None
-    cited_refs, cited_shas = _citations(current, queues)
+    cited = _citations(current, queues)
     if current.get("repo_path") != item.get("repo_path"):
         # A concurrent edit may have invalidated the provenance of its own ref.
-        cited_refs.discard(ref)
-    evidence = [sha for sha, refs, shas in matched
-                if _matches(refs, shas, cited_refs, cited_shas)]
+        cited[0].discard(ref)
+    evidence = [commit[0] for commit in matched if _matches(commit, cited)]
     if not evidence:
         return None
 
@@ -294,9 +313,12 @@ def reconcile(*, store=None, force=False):
                     landed = _landed(repo, old, tip)
                     if landed is None:
                         continue
+                    live = set() if branch in _LIVE_REFS else _already_live(
+                        repo, old, tip, [old_heads[ref] for ref in _LIVE_REFS if old_heads.get(ref)])
                     branches, commits = changes.setdefault((repo, tip), ([], {}))
                     branches.append(branch.removeprefix("refs/remotes/"))
-                    commits.update({sha: (message, machine) for sha, message, machine in landed})
+                    commits.update({sha: (message, machine, sha in live)
+                                    for sha, message, machine in landed})
                 after[repo][branch] = tip
 
         jobs = []
@@ -315,17 +337,16 @@ def reconcile(*, store=None, force=False):
 
 def _recheck(changes, items, queues):
     by_ref = {item["ref"]: item for item in items}
-    blocked = [(item, *_citations(item, queues)) for item in items if _blocked(item)]
+    blocked = [(item, _citations(item, queues)) for item in items if _blocked(item)]
     jobs = []
     for (repo, tip), (branches, landed) in changes.items():
         commits = [
             (sha, _scoped_refs(repo, message, machine, by_ref, queues),
-             {sha, *(cited.lower() for cited in _SHA.findall(message))})
-            for sha, (message, machine) in landed.items() if _FULL_SHA.fullmatch(sha)
+             {sha, *(cited.lower() for cited in _SHA.findall(message))}, already_live)
+            for sha, (message, machine, already_live) in landed.items() if _FULL_SHA.fullmatch(sha)
         ]
-        for item, cited_refs, cited_shas in blocked:
-            matched = [(sha, refs, shas) for sha, refs, shas in commits
-                       if _matches(refs, shas, cited_refs, cited_shas)]
+        for item, cited in blocked:
+            matched = [commit for commit in commits if _matches(commit, cited)]
             if not matched:
                 continue
             job = _record(item, repo, branches, tip, matched, queues)

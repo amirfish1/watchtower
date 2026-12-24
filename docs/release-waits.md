@@ -122,7 +122,12 @@ is shared across hosts. A wait can still cite the commit SHA directly, and
 a dependency can be rechecked from its own repository. Ticket refs on the
 `After reviewing ...:`, `Owner decision required:` and `Reason for escalation:`
 lines are past decisions the worker checked, so they do not count as
-citations; a `DUP:` ref there still does (WT-187). Each observed branch
+citations; a `DUP:` ref there still does (WT-187). When a commit that was
+already on `origin/main` or `origin/master` reaches another branch, as in a
+hotfix merge-back, nothing new shipped. A SHA in the ticket's prose, often the
+version a bug was reproduced on, then files no review unless the current
+question or the verified block commit names it. Ticket refs still match, and
+so does a commit moving from `next` to `main` (WT-188). Each observed branch
 advance groups its newly reachable commits into one landing. The observer
 files one `REPO-FIXER` review per matching ticket and live wait, with the new tip
 and matching commits in the review. The same tip in another branch or checkout

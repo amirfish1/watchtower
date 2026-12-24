@@ -363,3 +363,82 @@ def test_landing_ignores_refs_cited_only_as_reviewed_rules(env, tmp_path, monkey
     jobs = landing_rechecks.reconcile(store=store, force=True)
     assert {q.get(job)["title"].split()[1] for job in jobs} == expected
     assert rule_only not in expected
+
+
+def test_landing_merge_back_of_a_live_commit_needs_a_wait_on_it(env, tmp_path, monkeypatch):
+    q, _, _, _, project = env
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "config", "user.email", "test@example.test")
+    git(repo, "remote", "add", "origin", "git@github.com:test-owner/test-repo.git")
+    main, following = "refs/remotes/origin/main", "refs/remotes/origin/next"
+
+    def commit(message):
+        git(repo, "commit", "--allow-empty", "-qm", message, "-m", f"Agent-Machine: {q.machine_tag()}")
+        return git(repo, "rev-parse", "HEAD")
+
+    monkeypatch.setattr(landing_rechecks.config, "all_queues", lambda: {
+        "REPO-FIXER": {"auto_drain": True},
+        project: {"repo_path": str(repo), **(
+            {"backend": "github", "github_repo": "test-owner/test-repo"} if project == "GHI" else {}
+        )},
+    })
+    store = tmp_path / "heads.json"
+
+    def scan():
+        if project == "GHI":
+            from watchtower import github_backend
+            github_backend.refresh_persisted_list_cache("test-owner/test-repo")
+        jobs = landing_rechecks.reconcile(store=store, force=True)
+        return {q.get(job)["title"].split()[1] for job in jobs}
+
+    repair = q.enqueue(project=project, title="Repair", note="Fixture")["ref"]
+    prerequisite = q.enqueue(project=project, title="Prerequisite", note="Fixture")["ref"]
+    git(repo, "update-ref", following, commit("baseline"))
+    git(repo, "branch", "next")
+    live = commit(f"Release ({repair})")
+    git(repo, "update-ref", main, live)
+    git(repo, "switch", "-q", "next")
+    pending = commit("Pending on next")
+    git(repo, "update-ref", following, pending)
+    assert scan() == set()
+
+    def waiting(title, note, question=""):
+        ref = q.enqueue(project=project, title=title, note=note,
+                        blocked_by=[] if question else [prerequisite])["ref"]
+        if question:
+            q.claim_by_ref(ref, "worker")
+            q.block(ref, "worker", question, wait_on="owner")
+        return ref
+
+    waiting("Dependency", f"Reproduced on the live version ({live[:8]})")
+    waiting("Other question", f"Cause (origin/main {live[:9]})", "Which wording do you want?")
+    named = waiting("Named wait", "Fixture", f"Has {live[:9]} reached next?")
+    by_ref = waiting("Ticket ref", f"Needs {repair}, seen on {live[:9]}")
+    release = waiting("Release", f"Fixed by {pending[:9]}, not live yet")
+
+    # The hotfix reaches main and is merged back in the same scan, which also
+    # brings the older release commit to next.
+    git(repo, "switch", "-q", "main")
+    hotfix = commit("Hotfix")
+    hotfix_wait = waiting("Hotfix", f"Fixed by {hotfix[:9]}")
+    git(repo, "update-ref", main, hotfix)
+    git(repo, "switch", "-q", "next")
+    git(repo, "merge", "--no-ff", "-qm", "Merge hotfix back to next", "main")
+    git(repo, "update-ref", following, "HEAD")
+    assert scan() == {named, by_ref, hotfix_wait}
+
+    # Promotion from next to main ships the commit, so prose is enough.
+    git(repo, "switch", "-q", "main")
+    git(repo, "merge", "--no-ff", "-qm", "Release next", "next")
+    git(repo, "update-ref", main, "HEAD")
+    assert scan() == {release}
+
+    # So is a commit no watched branch had before.
+    git(repo, "switch", "-q", "next")
+    new = commit("New work")
+    new_wait = waiting("New commit", f"Fixed by {new[:9]}")
+    git(repo, "update-ref", following, new)
+    assert scan() == {new_wait}
