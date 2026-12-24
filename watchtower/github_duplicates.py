@@ -177,6 +177,54 @@ def sweep(items: List[Dict[str, Any]], only_ref: str = "") -> List[str]:
     return acted
 
 
+def local_original(ref: str) -> Optional[Dict[str, Any]]:
+    """Fresh GitHub original in the shape the local duplicate sync reads.
+
+    Raises when this host cannot read its pipeline: it must not decide."""
+    original = _backend(ref).get(ref)
+    if original is None:
+        return None
+    if why := _unreadable(original):
+        raise ValueError(f"cannot link duplicates here: {why}")
+    if original.get("history_resolved") is False:
+        raise ValueError(f"{ref}'s archived history is unavailable; retry")
+    return dict(original, gates=_gates(original), gate_pending=bool(original.get("review_hold")))
+
+
+def sweep_local(items: List[Dict[str, Any]], only_ref: str = "") -> List[str]:
+    """Stage-tick pass: local followers of GitHub originals (WT-191).
+
+    Compares the cheap list first, so an unchanged pair costs no request."""
+    from . import queue as q
+    by_ref = {str(i.get("ref") or ""): i for i in items}
+    acted = []
+    for f in items:
+        ref, target = str(f.get("ref") or ""), str(f.get("duplicate_of") or "")
+        original = by_ref.get(target)
+        if (not target or f.get("github_repo") or not (original or {}).get("github_repo")
+                or (only_ref and only_ref not in (ref, target))
+                or (f.get("status") == "closed") == (original.get("status") == "closed")):
+            continue
+        try:
+            remote = local_original(target)
+            if remote is None:
+                continue
+            with q._FileLock(q._lock_path()):
+                data = q._load_unlocked()
+                it = next((i for i in data["items"] if i.get("ref") == ref), None)
+                if it is None or it.get("duplicate_of") != target:
+                    continue
+                before = (it.get("status"), it.get("duplicate_result"))
+                q._sync_duplicates_unlocked(data, {target: remote})
+                if before == (it.get("status"), it.get("duplicate_result")):
+                    continue
+                q._save_unlocked(data)
+            acted.append(ref)
+        except Exception as exc:  # noqa: BLE001 - the next tick retries this pair
+            q._log("DUPLICATE", f"{ref}: sync with {target} failed: {exc}", queue=str(f.get("project") or ""))
+    return acted
+
+
 def link(ident: Any, original_ref: str, worker: str = "") -> Optional[Dict[str, Any]]:
     """``wt close <ref> --duplicate-of <orig>`` / ``wt duplicate`` on GitHub.
     Same refusals as the local link, plus: both pipelines must be readable on

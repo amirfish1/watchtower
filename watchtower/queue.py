@@ -6066,11 +6066,14 @@ def sync_duplicates(only_ref: str = "") -> List[str]:
         return changed
 
 
-def _sync_duplicates_unlocked(data: Dict[str, Any]) -> None:
+def _sync_duplicates_unlocked(data: Dict[str, Any],
+                              remote: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
     """Duplicate followers share their original's completion, in the same write.
 
     An explicit relationship is required; shared commits or summary text never
     imply equivalence. Force-closing an original without its gates is not proof.
+    A GitHub original is not readable under this lock: github_duplicates
+    supplies a fresh read of it as ``remote`` (WT-191).
     """
     by_ref = _refs_index(data.get("items", []))
     for it in data.get("items", []):
@@ -6078,8 +6081,17 @@ def _sync_duplicates_unlocked(data: Dict[str, Any]) -> None:
         if not ref:
             continue
         original = by_ref.get(ref)
+        if original is None:
+            original = (remote or {}).get(ref)
+            if original is None and _github_backend_for_project(_project_from_ident(ref)) is not None:
+                continue
         required = sorted(set(effective_gates(it)) | set(effective_gates(original or {})))
-        complete = bool(original and _duplicate_proven(original, required))
+        if original and original.get("github_repo"):
+            from . import github_duplicates
+            complete = (original.get("status") == "closed" and not original.get("gate_pending")
+                        and github_duplicates.proven(original, required))
+        else:
+            complete = bool(original and _duplicate_proven(original, required))
         snapshot = {"ref": ref, "status": (original or {}).get("status", "missing"),
                     "verify_cycle": (original or {}).get("verify_cycle", 0),
                     "closed_at": (original or {}).get("closed_at"),
@@ -6171,7 +6183,8 @@ def link_duplicate(ident: Any, original_ref: str, worker: str = "", *,
                    exact_key: str = "") -> Optional[Dict[str, Any]]:
     """Explicitly declare the same incident; wait for its original, never spawn.
 
-    Both tickets must be in the same queue, outside plan groups. Refuse
+    Both tickets must be in the same queue, outside plan groups; a local ticket
+    may also follow one on a GitHub-backed queue (WT-191). Refuse
     chains/cycles and weaker original gates. Clearing the link reopens the
     follower for independent work. GitHub refs: github_duplicates (OPS-208).
     """
@@ -6180,6 +6193,14 @@ def link_duplicate(ident: Any, original_ref: str, worker: str = "", *,
             raise ValueError("automatic exact dedup requires a local queue")
         from . import github_duplicates
         return github_duplicates.link(ident, original_ref, worker)
+    remote = None
+    if original_ref and _github_backend_for_project(_project_from_ident(original_ref)) is not None:
+        if exact_key:
+            raise ValueError("automatic exact dedup requires a local queue")
+        from . import github_duplicates
+        remote = github_duplicates.local_original(original_ref)   # network read, before the lock
+        if remote is not None:
+            original_ref = str(remote["ref"])
     with _FileLock(_lock_path()):
         data = _load_unlocked()
         it = next((i for i in data["items"] if _matches(i, ident)), None)
@@ -6199,13 +6220,13 @@ def link_duplicate(ident: Any, original_ref: str, worker: str = "", *,
             it["gate_feedback"] = ""
             _append_history(it, "duplicate_clear", by=_by("human"), at=_now_iso())
         else:
-            original = next((i for i in data["items"] if i.get("ref") == original_ref), None)
+            original = remote or next((i for i in data["items"] if i.get("ref") == original_ref), None)
             if original is None or original is it:
                 raise ValueError("duplicate original must exist and be a different ticket")
             if exact_key and (exact_duplicate_key(it) != exact_key
                               or exact_duplicate_key(original) != exact_key):
                 raise ValueError("tickets changed since the exact-duplicate scan; nothing linked")
-            if original.get("project") != it.get("project"):
+            if remote is None and original.get("project") != it.get("project"):
                 raise ValueError("duplicate original must be in the same queue")
             if original.get("duplicate_of") or any(i.get("duplicate_of") == it.get("ref") for i in data["items"]):
                 raise ValueError("duplicate chains and cycles are not allowed")
@@ -6214,7 +6235,8 @@ def link_duplicate(ident: Any, original_ref: str, worker: str = "", *,
             if not set(effective_gates(it)).issubset(effective_gates(original)):
                 raise ValueError("duplicate original must cover every gate required by the follower")
             if (original.get("status") == "closed" and not original.get("gate_pending")
-                    and not _duplicate_proven(original, effective_gates(original))):
+                    and not (github_duplicates.proven if remote else _duplicate_proven)(
+                        original, effective_gates(original))):
                 raise ValueError(f"duplicate original {original_ref} is closed without passing "
                                  "all required gates; keep this ticket independent or reopen "
                                  "the original and complete its gates before linking")
@@ -6233,6 +6255,8 @@ def link_duplicate(ident: Any, original_ref: str, worker: str = "", *,
         it["claimed_by"] = ""
         it["claimed_session_id"] = ""
         it["updated_at"] = _now_iso()
+        if remote is not None:
+            _sync_duplicates_unlocked(data, {original_ref: remote})
         _save_unlocked(data)
         return it
 

@@ -1075,7 +1075,7 @@ def reconcile_stages(only_ref: str = "") -> List[Tuple[str, str]]:
     items = [it for it in (q.list_items(readonly=True) or []) if not config.is_tracker(it.get("project", ""))]
     try:
         from . import github_duplicates
-        for ref in github_duplicates.sweep(items, only_ref):
+        for ref in github_duplicates.sweep(items, only_ref) + github_duplicates.sweep_local(items, only_ref):
             budget.acted.append((ref, "duplicate:synced"))
     except Exception as exc:  # noqa: BLE001 - one follower never stops the pass
         _log("DUPLICATE", f"duplicate sweep error: {exc}")

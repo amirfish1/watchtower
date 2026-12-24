@@ -28,3 +28,26 @@ WT-96 reproduced CCC-229/284/287/292 waiting on closed CCC-142. The primary had
 three command gates and no passing results, with its close explicitly noting
 failed performance acceptance. Releasing these waits preserves all three gates
 rather than falsely marking the reports fixed.
+
+## Local followers of GitHub originals (WT-191)
+
+A ticket on a file-backed queue may follow one on a GitHub-backed queue, for
+example `wt close OPS-1 --duplicate-of BYMOPS-2 --no-code`. The GitHub ticket
+is read before the local store lock is taken. The stage tick completes, reopens
+or releases the follower when the two states differ. Two local queues still
+cannot be linked, nor can a GitHub ticket follow a local one.
+
+BookYourMat's release guard files a BYMOPS ticket for a red `next` run (body
+line `bymops-key: next-ci:<sha>`). The hosted CI watches recognise it by run id
+or commit:
+
+- Guard ticket exists: the watch comments there once per run attempt and files
+  nothing on OPS. A closed guard ticket does not cover a later re-run attempt.
+- Guard files second, OPS alert idle: the alert follows the guard's ticket.
+- Guard files second, OPS alert already has a worker: the guard's ticket waits
+  for it (`blocked_by`), then gets its closing summary as a comment.
+- Both already have workers: each ticket gets one comment naming the other.
+- GitHub unreadable: the alert is filed on OPS and paired on a later tick.
+
+`WATCH_CI_PAIR` lines in the activity log record each step. A link that was
+cleared or released is not restored.

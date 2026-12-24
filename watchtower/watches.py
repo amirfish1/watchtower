@@ -92,6 +92,8 @@ def inventory(*, open_only=False, include_closed_local=False):
                 # retains the original claim metadata and in-progress label.
                 if open_only:
                     item["text"] = body
+                if covered := _next_ci_report(body):
+                    item["next_ci"] = covered
                 items[ref] = github_pipeline.overlay(item)
     return list(items.values()), coverage
 
@@ -595,6 +597,134 @@ def _hosted_ci_key(evidence):
     return _CI_RUN_PREFIX + hashlib.sha256(json.dumps(run).encode()).hexdigest()
 
 
+# BookYourMat's release guard files its own GitHub issue for a red next run.
+# Its body starts with this key and names the run (scripts/ship-next-to-main.sh).
+_NEXT_CI_KEY = re.compile(r"^bymops-key: next-ci:([0-9a-f]{40})[ \t]*\r?$", re.MULTILINE)
+
+
+def _next_ci_report(body):
+    key = _NEXT_CI_KEY.search(body)
+    if not key:
+        return None
+    run = _ACTIONS_RUN.search(body)
+    return dict(sha=key[1], run=run[2] if run else "")
+
+
+def _next_ci_cover(items, evidence):
+    """The guard's ticket for this run or commit, open ones first (WT-191).
+
+    A closed ticket cannot speak for a later re-run of the same workflow run.
+    """
+    run = _hosted_ci_run(evidence)
+    if not run:
+        return None
+    covers = [i for i in items if (report := i.get("next_ci"))
+              and str(i.get("github_repo") or "").lower() == run[0]
+              and (report["run"] == run[1] or report["sha"] == evidence.get("sha"))
+              and (i.get("status") != "closed" or run[2] == 1)]
+    return min(covers, default=None, key=lambda i: (
+        i.get("status") == "closed", i["next_ci"]["run"] != run[1], -i["number"]))
+
+
+def _record_ci_observation(q, cover, evidence, names):
+    """Put this run attempt's result on the guard's ticket, once."""
+    marker = f"WatchTower's CI watch also saw {evidence['url']} attempt {evidence['attempt']} fail."
+    failure = q.get(cover["ref"])
+    if failure is None:
+        raise ValueError(f"{cover['ref']} disappeared")
+    if any(event.get("event") == "comment" and str(event.get("text") or "").startswith(marker)
+           for event in failure.get("history", [])):
+        return failure
+    checks = evidence.get("checks" if "conclusion" in evidence else "test_jobs") or {}
+    failed = ", ".join(sorted(f"{job}={state}" for job, state in checks.items()
+                              if state not in ("success", "neutral", "skipped"))) or "not reported"
+    return q.comment(cover["ref"], f"{marker} No separate OPS ticket was filed.\n"
+                     f"Failed jobs: {failed}\nCheck: {names}", by="system") or failure
+
+
+def _alert_ci_evidence(item):
+    """Run identity of an alert filed under a validated run key, even if clipped."""
+    if item.get("source") != "wt-watch" or not str(item.get("dedupe_key") or "").startswith(_CI_RUN_PREFIX):
+        return None
+    filed = item.get("note", "").partition("\nEvidence: ")[2]
+    url = _ACTIONS_RUN.search(filed)
+    attempt = re.search(r"'attempt': ([1-9][0-9]*)", filed)
+    sha = re.search(r"'sha': '([0-9a-f]{40})'", filed)
+    if not url or not attempt:
+        return None
+    return dict(url=url[0], attempt=int(attempt[1]), sha=sha[1] if sha else "")
+
+
+def _pair_ci_tickets(q, items):
+    """Join an OPS alert and a guard ticket filed for the same run (WT-191).
+
+    The guard can file second, so filing-time checks alone leave a pair. An
+    alert nobody works follows the guard's ticket. When the alert already has
+    a worker, the guard's ticket waits for it instead. Each step is recorded,
+    so a pair is touched only when its state changes.
+    """
+    from .dependencies import local_host
+    covers = [i for i in items if i.get("next_ci")]
+    if not covers:
+        return
+    live = any(i.get("status") != "closed" for i in covers)
+    done = _load().get("ci_pairs", {})
+    seen = {}
+    for alert in items:
+        if alert.get("duplicate_of") or (alert.get("status") == "closed" and not live):
+            continue
+        evidence = _alert_ci_evidence(alert)
+        cover = _next_ci_cover(covers, evidence) if evidence else None
+        if not cover or (alert["status"] == cover["status"] == "closed"):
+            continue
+        ref, target = alert["ref"], cover["ref"]
+        if any(event.get("event") in ("duplicate_clear", "duplicate_release")
+               for event in alert.get("history", [])):
+            continue  # Someone, or an unproven close, made this alert independent.
+        idle = (alert["status"] == "open" and not alert.get("needs_input") and not alert.get("parked"))
+        if idle:
+            step = f"follow:{cover['status']}"
+        elif cover["status"] == "open" and alert["status"] != "closed":
+            step = "wait"
+        elif cover["status"] != "closed":
+            step = "note:closed" if alert["status"] == "closed" else "note"
+        else:
+            continue
+        pair = f"{ref}|{target}"
+        seen[pair] = step
+        if done.get(pair) == step:
+            continue
+        try:
+            if idle:
+                q.link_duplicate(ref, target, worker=WATCH_LINK_WORKER)
+            else:
+                text = f"{ref} covers the same CI run: {evidence['url']} attempt {evidence['attempt']}. "
+                if step == "wait":
+                    edge = f"{local_host()}/{ref}"
+                    edges = list((q.get(target) or {}).get("blocked_by") or [])
+                    if edge not in edges:
+                        q.update(target, blocked_by=[*edges, edge])
+                    text += "It already has a worker, so this ticket waits for its result."
+                elif step == "note":
+                    text += "Both have a worker; agree on one investigation before changing code."
+                    q.comment(ref, f"{target} covers the same CI run and also has a worker; "
+                              "agree on one investigation before changing code.", by="system")
+                else:
+                    summary = str(((q.get(ref) or {}).get("resolution") or {}).get("summary") or "no summary")
+                    text += f"It is closed. Check its result before investigating again:\n{q._clip(summary, 2000)}"
+                q.comment(target, text, by="system")
+            q._log("WATCH_CI_PAIR", f"{ref} and {target}: {step}")
+        except Exception as exc:  # noqa: BLE001 - one pair must not stop the checks
+            q._log("WATCH_CI_PAIR", f"{ref} and {target}: {step} failed: {str(exc)[:200]}")
+            if not isinstance(exc, ValueError):
+                seen.pop(pair)  # An outage is retried; a refusal waits for a state change.
+    if seen != done:
+        with _lock():
+            current = _load()
+            current["ci_pairs"] = seen
+            _save(current)
+
+
 def _filed_ci_evidence(item):
     if item.get("source") != "wt-watch":
         return None
@@ -743,6 +873,8 @@ def run(name="", *, now=None, items=None, limit=1, workers=1):
         clock = (lambda: now) if now is not None else time.time
         chunk = limit if limit is not None else max(1, 2 * workers)
         legacy_ci_keys = None
+        if not name:
+            _pair_ci_tickets(q, items)
         while True:
             batch_at = clock()
             due = _due_groups(_load(), by_ref, name, batch_at, chunk)
@@ -753,7 +885,12 @@ def run(name="", *, now=None, items=None, limit=1, workers=1):
                 if incident and legacy_ci_keys is None:
                     legacy_ci_keys = _legacy_ci_keys(items)
                 incident_key = legacy_ci_keys.get((spec["queue"], incident), incident) if incident else ""
-                _record(peers, group, spec, dict(result, at=batch_at), by_ref, results, q, related, incident_key)
+                # An alert already filed for this run stays its investigation.
+                cover = (_next_ci_cover(items, result["evidence"]) if incident and not any(
+                    i.get("dedupe_key") == incident_key and i.get("project") == spec["queue"]
+                    and not i.get("duplicate_of") for i in items) else None)
+                _record(peers, group, spec, dict(result, at=batch_at), by_ref, results, q, related,
+                        incident_key, cover)
             if limit is not None or name or len(due) < chunk:
                 break
     return results
@@ -822,7 +959,7 @@ def _execute_all(due, workers, batch_at):
             yield futures[future], future.result()
 
 
-def _record(peers, group, spec, result, by_ref, results, q, related, incident_key):
+def _record(peers, group, spec, result, by_ref, results, q, related, incident_key, cover=None):
     _, representative, _ = max(peers, key=lambda row: (
         row[1].get("episode", 0), row[1].get("last", {}).get("at", 0)))
     episode = representative.get("episode", 0)
@@ -833,6 +970,7 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
     first_real_pass = representative.get("first_real_pass", "")
     cleared_failure_ref = representative.get("cleared_failure_ref")
     failure = None
+    repeated = False
     hosted_ci = bool(_hosted_ci_run(result["evidence"]) or _BYM_CI_COMMAND.search(spec["command"]))
     previous_run = max((b.get("last", {}) for _, b, _ in peers), key=lambda row: row.get("at", 0))
     timeout_since = _retry_timeout_since(result, previous_run)
@@ -883,13 +1021,22 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
             # Keep passing samples in the full registry receipt. They can
             # otherwise push failed launches past the ticket note's cap.
             evidence = json.dumps(dict(slow_or_unclaimed=list(startup_failures.values())), sort_keys=True)
-        failure = q.enqueue(project=spec["queue"], source="wt-watch",
-                            dedupe_key=dedupe_key, dedupe_while_active=predecessor,
-                            title=f"Watch {spec['name']} failed ({spec['origin']})",
-                            note=f"Originals: {origins}\nCheck: {names}\n"
-                                 f"Command: {spec['command']}\nWhere: {spec['where']}\n{evidence_quality}"
-                                 f"Evidence: {evidence}{footer}")
-        if incident_key:
+        if cover:
+            seen = _hosted_ci_run(representative.get("last", {}).get("evidence"))
+            repeated = failure_ref == cover["ref"] and seen == _hosted_ci_run(evidence)
+            try:
+                failure = cover if repeated else _record_ci_observation(q, cover, evidence, names)
+            except Exception as exc:  # noqa: BLE001 - file here rather than lose the failure
+                q._log("WATCH_CI_PAIR", f"{cover['ref']}: observation failed, filing: {str(exc)[:200]}")
+                cover = None
+        if not cover:
+            failure = q.enqueue(project=spec["queue"], source="wt-watch",
+                                dedupe_key=dedupe_key, dedupe_while_active=predecessor,
+                                title=f"Watch {spec['name']} failed ({spec['origin']})",
+                                note=f"Originals: {origins}\nCheck: {names}\n"
+                                     f"Command: {spec['command']}\nWhere: {spec['where']}\n{evidence_quality}"
+                                     f"Evidence: {evidence}{footer}")
+        if incident_key and not cover:
             failure = _record_ci_contributors(q, failure, group)
         if cleared:
             if failure["ref"] == cleared["ref"]:
@@ -925,7 +1072,7 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
             if original.get("status") == "closed":
                 results.append(dict(origin=original["ref"], check=bound["spec"]["name"], **result))
         _save(current)
-    if failure:
+    if failure and not repeated:
         observations = []
         for _, bound, original in group:
             if original["ref"] == failure["ref"]:
