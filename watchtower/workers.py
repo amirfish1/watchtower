@@ -1794,8 +1794,9 @@ def nudge_silent_claim(item: Dict[str, Any], silent: Dict[str, Any],
     delivery (nonce + ledger row, purpose ``nudge``, meta kind
     ``silent_claim``); a lost nudge is resent once by the nudge handler.
     The ledger row is the record ``liveness._silent_claim`` reads back."""
-    from . import liveness
+    from . import fyi, liveness
     ref = str(item.get("ref") or "")
+    text += fyi.notice(item, trigger_recorded=False)
     sid = str(silent.get("session_id") or "")
     w = {"worker_id": str(silent.get("worker_id") or ""), "session_id": sid,
          "fifo": str(silent.get("fifo") or ""),

@@ -5322,6 +5322,7 @@ class GitHubIssuesBackend:
         text: str,
         by: str = "human",
         session_id: str = "",
+        fyi: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Append a plain activity comment to a GitHub-backed ticket.
 
@@ -5343,6 +5344,7 @@ class GitHubIssuesBackend:
             kind=actor_kind,
             worker=str(session_id or ""),
             entry_key=entry_key,
+            fyi=fyi,
         )
         _referenced_text(meta["history"][-1], comment_text, ref)
         self._edit_body(item, body, meta)

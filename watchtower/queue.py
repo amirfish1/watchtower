@@ -10859,20 +10859,24 @@ def gate_nack(
     return None
 
 
-def comment(ident: Any, text: str, by: str = "human", session_id: str = "") -> Optional[Dict[str, Any]]:
-    """Append a plain ticket activity comment without changing ticket state."""
-    return comment_many(ident, [text], by=by, session_id=session_id)
+def comment(ident: Any, text: str, by: str = "human", session_id: str = "",
+            fyi: bool = False) -> Optional[Dict[str, Any]]:
+    """Append a plain ticket activity comment without changing ticket state.
+
+    ``fyi`` marks it as needing nothing from the holder (see ``fyi.py``)."""
+    return comment_many(ident, [text], by=by, session_id=session_id, fyi=fyi)
 
 
 def comment_many(ident: Any, texts: List[str], by: str = "human",
-                 session_id: str = "") -> Optional[Dict[str, Any]]:
+                 session_id: str = "", fyi: bool = False) -> Optional[Dict[str, Any]]:
     """Append separate activity comments in one local store transaction."""
     if not texts:
         return None
     backend = _github_backend_for_project(_project_from_ident(ident))
     if backend is not None:
         for text in texts:
-            item = backend.comment(ident, text, by=by, session_id=session_id)
+            item = backend.comment(ident, text, by=by, session_id=session_id,
+                                   **({"fyi": True} if fyi else {}))
             if not item:
                 return None
             _log(
@@ -10895,6 +10899,7 @@ def comment_many(ident: Any, texts: List[str], by: str = "human",
                         by=_by(actor_kind, str(session_id or "")),
                         at=now,
                         text=_clip(text, 24000),
+                        fyi=fyi or None,
                     )
                 _save_unlocked(data)
                 _log_many([

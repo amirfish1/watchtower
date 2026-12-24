@@ -438,6 +438,21 @@ can be installed, close with an honest unresolved item under the owner's WT-87
 policy, preserving any genuine remaining action and its tracking ref. Never
 waive customer-send, money, privacy, model-spend or other approval gates.
 
+### Comments that need nothing from the holder (WT-195)
+
+A comment on a claimed ticket starts a turn in the holder's session, which
+re-reads its whole context. If the holder has nothing to do, save it instead:
+
+```bash
+wt comment REF "the wait still stands; evidence ..." --worker ID --fyi
+```
+
+The text stays on the ticket, and the next message that wakes the holder for it
+(an answer, an ordinary comment or a silent-claim nudge) includes it. Leave
+`--fyi` off when the holder must act, or when you are unsure. A worker holding a
+landing recheck must say which it is: `--fyi` or `--wake`. Without either,
+`wt comment` on the rechecked ticket exits 2 and saves nothing.
+
 ### "Waiting for release" must be true
 
 A commit pushed to a feature branch is not integrated, and a release never

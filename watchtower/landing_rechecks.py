@@ -30,6 +30,7 @@ _DUPLICATE = re.compile(rf"\bDUP:(?:{_REF.pattern})")
 # Says which ticket this one came out of, not what it waits on.
 _PARENT = re.compile(rf"\b(follow[- ]?up (?:from|to) (?:closed )?){_REF.pattern}", re.I)
 _REVIEW_QUEUE = "REPO-FIXER"
+SOURCE = "landing-recheck"
 _REMOTE_REFS = tuple(f"refs/remotes/origin/{name}" for name in ("HEAD", "main", "master", "next"))
 # A commit already here is live, so reaching another branch ships nothing new.
 _LIVE_REFS = ("refs/remotes/origin/main", "refs/remotes/origin/master")
@@ -267,7 +268,7 @@ def _record_locked(item, repo, branches, tip, matched, queues, backend):
     if len(evidence) > 20:
         evidence_text += f" (+{len(evidence) - 20} more)"
     job = q.enqueue(
-        project=_REVIEW_QUEUE, source="landing-recheck", placement=q.machine_placement(),
+        project=_REVIEW_QUEUE, source=SOURCE, placement=q.machine_placement(),
         dedupe_key=f"landing-recheck:{key}",
         title=f"Recheck {ref} after {tip[:12]} landed",
         note=(
@@ -276,8 +277,10 @@ def _record_locked(item, repo, branches, tip, matched, queues, backend):
             f"Re-read {ref} and its current wait before acting. A ticket citation or Git reachability "
             "is a lead. Fetch the integration branch, verify the actual change and any required live "
             "acceptance, and check whether the exact wait has become moot. Record the evidence on "
-            f"{ref} and close or unblock it through the normal guarded command if all acceptance and "
-            "approval requirements are satisfied. Preserve any still-required human decision, "
+            f"{ref} with `wt comment {ref} \"...\" --worker <your-id>` plus `--fyi` when the wait stands and "
+            "its holder has nothing to do (saved without waking that session), or `--wake` when the "
+            "holder must act or you are unsure. Then close or unblock it through the normal guarded "
+            "command if all acceptance and approval requirements are satisfied. Preserve any still-required human decision, "
             "separate action, active claim, or review gate. If a Q tag is present, preserve its "
             "identity and distinguish obsolete from answered by the owner. Verify the resulting state."
         ),

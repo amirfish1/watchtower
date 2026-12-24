@@ -59,7 +59,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import __version__
 from . import sender_envelope as envelope
-from . import answers, deep, health, queue as q, resume_verify, stages, workers
+from . import answers, deep, fyi, health, queue as q, resume_verify, stages, workers
 from .refs import canonical_ref, display_ref
 
 
@@ -239,6 +239,8 @@ def _event_summary(event: dict) -> str:
         return f"waiting on {event.get('wait_on') or '?'}{(' (' + who + ')') if who else ''}".rstrip()
     if name == "defer":
         return f"deferred until {event.get('until') or '?'}: {event.get('reason') or ''}".rstrip()
+    if name == "comment" and event.get("fyi"):
+        return f"comment (for information): {event.get('text') or ''}".rstrip()
     if name in ("answer", "comment", "progress"):
         return f"{name}: {event.get('text') or ''}".rstrip()
     if name == "reopen":
@@ -3971,6 +3973,7 @@ def _deliver_to_blocked_session(item: dict, answer_text: str, prompt: str,
     if not sid:
         return 0
     prompt += answers.rules_notice(item)
+    prompt += fyi.notice(item)
     prompt += answers.ownership_check(str(item.get("ref") or ""),
                                       str(item.get("claimed_by") or ""))  # WT-23
     # Context-budget escalation for the answer-resume path. Resuming the
@@ -4484,7 +4487,17 @@ def _unsessioned_target_warning(target: str) -> str:
 def cmd_comment(args: argparse.Namespace) -> int:
     from . import takeover
 
-    item = q.comment(args.ref, args.text, by=args.by, session_id=args.worker)
+    wake = getattr(args, "wake", None)  # None: not said, so wake
+    if (wake is None and args.by != "system"
+            and fyi.recheck_needs_choice(q.canonical_ref(args.ref), *_caller_identity(args))):
+        print(f"error: say whether this landing recheck needs the holder of "
+              f"{_display_ref(args.ref)}. Nothing was saved. Run it again with --fyi "
+              "(the wait stands, save it without waking them) or --wake (they must act, "
+              "or you are unsure).", file=sys.stderr)
+        return 2
+    informational = wake is False
+    item = q.comment(args.ref, args.text, by=args.by, session_id=args.worker,
+                     **({"fyi": True} if informational else {}))
     if not item:
         print(f"(no item {_display_ref(args.ref)})", file=sys.stderr)
         return 1
@@ -4503,12 +4516,15 @@ def cmd_comment(args: argparse.Namespace) -> int:
         # Recorded on the ticket, but not echoed back at its own author.
         target = ""
         delivery = " — you are the claimant; not injected back at you"
+    elif live and informational:
+        target = ""
+        delivery = " — saved for the claimant's next wake; not injected"
     if item.get("status") == "in_progress" and target:
         from . import messages
 
         prompt = (
             f"[WATCHTOWER] A new comment was added to your claimed ticket "
-            f"{_display_ref(item)}:\n\n{args.text}"
+            f"{_display_ref(item)}:\n\n{args.text}{fyi.notice(item)}"
         )
         try:
             sent = messages.deliver_message(
@@ -8920,6 +8936,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="comment text (alternative to the positional argument)")
     s.add_argument("--worker", default="")
     s.add_argument("--by", default="human", choices=["human", "worker", "system"])
+    wake = s.add_mutually_exclusive_group()
+    wake.add_argument("--fyi", dest="wake", action="store_false", default=None,
+                      help="the ticket's holder has nothing to do: save the comment without "
+                           "waking their session; their next wake for this ticket shows it")
+    wake.add_argument("--wake", dest="wake", action="store_true", default=None,
+                      help="the holder must act: wake their session now (the default, except "
+                           "that a landing recheck has to pick one)")
     _add_redundant_queue_flag(s)
     s.set_defaults(func=cmd_comment, command="comment")
 

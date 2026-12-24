@@ -25,7 +25,7 @@ import os
 import time
 from typing import Any, Dict, List, Optional
 
-from . import queue as q
+from . import fyi, queue as q
 
 ROUTE_LEASE_S = 60.0
 MAX_DELIVERY_ATTEMPTS = 3
@@ -171,7 +171,7 @@ def rules_notice(item: Dict[str, Any]) -> str:
 
 
 def answer_prompt(item: Dict[str, Any], pa: Dict[str, Any]) -> str:
-    return _answer_prompt(item, pa) + rules_notice(item) + ownership_check(
+    return _answer_prompt(item, pa) + rules_notice(item) + fyi.notice(item) + ownership_check(
         str(item["ref"]), str(pa.get("prior_worker_id") or ""))
 
 
