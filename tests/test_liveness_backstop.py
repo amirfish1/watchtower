@@ -1506,11 +1506,26 @@ def test_answered_nudge_is_not_escalated(lv, monkeypatch):
 def test_recently_active_or_unclocked_claims_are_left_alone(lv, monkeypatch):
     base = time.time()
     ref, clock, sent = _silent_claim(lv, monkeypatch, base, silent_s=1200)
-    assert _at(lv, ref, base)["action"] == ""      # under the 60 min threshold
+    assert _at(lv, ref, base)["action"] == ""      # under the nudge threshold
     clock["t"] = 0.0                                # no readable session clock
     a = _at(lv, ref, base + 3 * 3600)
     assert a["action"] == "" and "silent" not in a["evidence"]
     assert lv.liveness.sweep(now=base + 3 * 3600) == [] and sent == []
+
+
+def test_silent_nudge_lands_inside_the_prompt_cache_hour(lv, monkeypatch):
+    """WT-194: nudge before the one-hour cache expires, sweep delay included,
+    without releasing a worker that read the nudge any sooner."""
+    base = time.time()
+    ref, clock, sent = _silent_claim(lv, monkeypatch, base, silent_s=49 * 60)
+    assert _at(lv, ref, base)["action"] == ""
+    nudged = base + 90
+    assert [x["action"] for x in lv.liveness.sweep(now=nudged)] == ["nudge_claim"]
+    assert f"sid={SID}" in _log(lv)
+    clock["t"] = time.time()                 # the nudge itself lands in the transcript
+    a = _at(lv, ref, clock["t"] + 55 * 60)
+    assert a["action"] == "" and "unanswered" in a["evidence"]
+    assert _at(lv, ref, clock["t"] + 61 * 60)["action"] == "release_silent_worker"
 
 
 def test_silent_ambient_claim_is_reported_not_steered(lv, monkeypatch):
@@ -1563,6 +1578,49 @@ def test_silent_claims_watch_never_passes_on_unread_github_claims(lv, monkeypatc
     result = script.check(log)
     assert (result["status"], result["real_data"]) == ("pending", False)
     assert "o/r:open" in result["evidence"]
+
+
+def _nudge_cache_script(monkeypatch, tmp_path, reads):
+    """The WT-194 watch over one nudged session per (cache_read, write) pair."""
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().parent.parent / "scripts" / "watch-silent-nudge-cache.py"
+    spec = importlib.util.spec_from_file_location("watch_silent_nudge_cache", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    project = tmp_path / "projects" / "p"
+    project.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    # a nudge from before the change carries no sid and is not judged
+    log = ["2026-12-24 15:23:24 UTC  LQ  SILENT_CLAIM_NUDGE LQ-9 w9 silent 60m state=pending transport=uds"]
+
+    def call(at, read, write):
+        return {"type": "assistant", "timestamp": at, "message": {"usage": {
+            "cache_read_input_tokens": read, "cache_creation_input_tokens": write}}}
+
+    for n, (read, write) in enumerate(reads):
+        log.append(f"2026-12-25 10:00:00 UTC  LQ  SILENT_CLAIM_NUDGE LQ-{n} w{n} silent 51m "
+                   f"state=pending transport=uds sid=s{n}")
+        rows = [call("2026-12-25T09:09:00.000Z", 1, 200000),
+                {"type": "user", "timestamp": "2026-12-25T09:59:59.900Z", "message": {
+                    "content": f"WatchTower: you hold LQ-{n}:x but your session has written nothing for 51 minutes"}},
+                call("2026-12-25T10:00:20.000Z", read, write), call("2026-12-25T10:01:00.000Z", 200000, 10)]
+        (project / f"s{n}.jsonl").write_text("\n".join(json.dumps(r) for r in rows))
+    activity = tmp_path / "activity.log"
+    activity.write_text("\n".join(log) + "\n")
+    return module.check(activity)
+
+
+HIT, MISS = (190000, 3000), (8764, 196440)
+
+
+@pytest.mark.parametrize("reads,status", [
+    ([], "pending"), ([HIT, HIT], "pending"), ([HIT, HIT, HIT], "pass"),
+    ([HIT, HIT, HIT, MISS], "pass"), ([MISS, MISS, HIT], "fail")])
+def test_silent_nudge_cache_watch(monkeypatch, tmp_path, reads, status):
+    result = _nudge_cache_script(monkeypatch, tmp_path, reads)
+    assert result["status"] == status, result
+    assert result["real_data"] is (status != "pending")
 
 
 def test_github_handback_needs_live_work_by_original_builder(lv, monkeypatch):

@@ -1381,13 +1381,20 @@ def _answer_floor(item: Dict[str, Any], row: Row, ctx: "ResolverContext",
 # whose turn ended (or wedged) keeps its registry row and its claim forever.
 # A claim whose session transcript / worker log has been quiet for
 # silent_claim_s is nudged once per silence (purpose "nudge", ledger meta kind
-# silent_claim). If the nudge gets no session write within silent_response_s,
+# silent_claim). If the nudge gets no session write within silent_response_s
+# and the session has been silent for at least SILENT_RELEASE_S,
 # the WatchTower worker is released (stop sentinel): the released-worker
 # reaper ends it at RELEASED_TTL_S, the dead-owner reopen hands the ticket
 # back, and staffing spawns a fresh worker that inherits the worktree.
 
-SILENT_CLAIM_S = 3600.0
+# Claude's prompt cache lives one hour after the session's last call. A nudge
+# sent at 60 min always missed it (23 of 23 in Dec 18-24); sweeps landed up to
+# 5 min late, so 50 min keeps the wake-up inside the hour (WT-194).
+SILENT_CLAIM_S = 3000.0
 SILENT_RESPONSE_S = 1800.0
+# Releasing keeps the full hour of silence, so nudging sooner does not take
+# claims away sooner from a worker that read the nudge.
+SILENT_RELEASE_S = 3600.0
 # The nudge itself lands in the transcript; only later writes are a reply.
 SILENT_REPLY_GRACE_S = 120.0
 _SILENT_ACTIONS = ("nudge_claim", "release_silent_worker")
@@ -1521,7 +1528,7 @@ def _silent_claim(item: Dict[str, Any], ctx: "ResolverContext",
     since = now - nudged_at
     out["evidence"] = (f"silent {mins}m; silent-claim nudge {int(since // 60)}m ago "
                        f"({nudge.get('state') or '?'}) unanswered")
-    if since < silent_response_s():
+    if since < silent_response_s() or silent < SILENT_RELEASE_S:
         return out
     out.update(action="release_silent_worker",
                reason=f"silent-claim nudge unanswered for {int(since // 60)}m")
@@ -1551,7 +1558,7 @@ def _nudge_silent_claim(item: Dict[str, Any], silent: Dict[str, Any]) -> str:
     state = str(res.get("state") or "")
     q._log("SILENT_CLAIM_NUDGE", f"{ref} {wid or sid[:8]} silent "
            f"{int(float(silent.get('silent_s') or 0) // 60)}m state={state} "
-           f"transport={res.get('transport') or '-'}", queue=str(item.get("project") or ""))
+           f"transport={res.get('transport') or '-'} sid={sid}", queue=str(item.get("project") or ""))
     if state == "deferred":
         return "deferred (turn open)"
     return "done" if res.get("ok") or state == "queued" else f"nudge {state}: {res.get('error')}"
