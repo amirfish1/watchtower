@@ -442,3 +442,56 @@ def test_landing_merge_back_of_a_live_commit_needs_a_wait_on_it(env, tmp_path, m
     new_wait = waiting("New commit", f"Fixed by {new[:9]}")
     git(repo, "update-ref", following, new)
     assert scan() == {new_wait}
+
+
+def test_landing_recheck_comment_is_not_a_citation(env, tmp_path, monkeypatch):
+    q, _, _, _, project = env
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "config", "user.email", "test@example.test")
+    git(repo, "remote", "add", "origin", "git@github.com:test-owner/test-repo.git")
+    main, following = "refs/remotes/origin/main", "refs/remotes/origin/next"
+
+    def commit(message):
+        git(repo, "commit", "--allow-empty", "-qm", message)
+        return git(repo, "rev-parse", "HEAD")
+
+    monkeypatch.setattr(landing_rechecks.config, "all_queues", lambda: {
+        "REPO-FIXER": {"auto_drain": True},
+        project: {"repo_path": str(repo), **(
+            {"backend": "github", "github_repo": "test-owner/test-repo"} if project == "GHI" else {}
+        )},
+    })
+    store = tmp_path / "heads.json"
+
+    def scan():
+        if project == "GHI":
+            from watchtower import github_backend
+            github_backend.refresh_persisted_list_cache("test-owner/test-repo")
+        return landing_rechecks.reconcile(store=store, force=True)
+
+    baseline = commit("baseline")
+    git(repo, "update-ref", main, baseline)
+    git(repo, "update-ref", following, baseline)
+    assert scan() == []
+
+    fix, tip = commit("Fix"), commit("Unrelated tip")
+    ref = q.enqueue(project=project, title="Release", note=f"Fixed by {fix[:9]}")["ref"]
+    q.claim_by_ref(ref, "worker")
+    q.block(ref, "worker", "May I close this?", wait_on="owner")
+    git(repo, "update-ref", following, tip)
+    assert len(scan()) == 1
+    current = q.get(ref)
+    comments = current.get("_github_comments") or current["history"]
+    assert any(tip in str(entry) for entry in comments)
+    if project == "GHI":
+        assert tip in current["text"]  # get() shows comments; the scan must not match them.
+
+    # The ticket's own SHA still counts on main. The tip, which only the
+    # recheck comment names, does not.
+    git(repo, "update-ref", main, fix)
+    assert len(scan()) == 1
+    git(repo, "update-ref", main, tip)
+    assert scan() == []

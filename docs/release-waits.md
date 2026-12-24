@@ -127,7 +127,9 @@ already on `origin/main` or `origin/master` reaches another branch, as in a
 hotfix merge-back, nothing new shipped. A SHA in the ticket's prose, often the
 version a bug was reproduced on, then files no review unless the current
 question or the verified block commit names it. Ticket refs still match, and
-so does a commit moving from `next` to `main` (WT-188). Each observed branch
+so does a commit moving from `next` to `main` (WT-188). GitHub issue comments,
+including the observer's own assignment, are not searched for citations
+(WT-189). Each observed branch
 advance groups its newly reachable commits into one landing. The observer
 files one `REPO-FIXER` review per matching ticket and live wait, with the new tip
 and matching commits in the review. The same tip in another branch or checkout
