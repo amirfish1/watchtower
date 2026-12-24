@@ -192,3 +192,17 @@ def test_duplicate_of_a_github_ticket_keeps_the_existing_refusals(ci):
     with pytest.raises(ValueError, match="same queue"):
         q.link_duplicate(alert, other)
     assert not q.get(alert).get("duplicate_of")
+
+
+def test_live_check_reports_split_and_joined_runs(ci):
+    from scripts.ci_pair_check import at, receipt
+    since = at("2026-12-24T06:10:00Z")
+    guard = dict(ref="GHI-9", number=9, status="open", github_repo="test-owner/test-repo",
+                 created_at="2026-12-24T07:00:00Z", next_ci=dict(sha=SHA, run=RUN))
+    alert = dict(ref="ALERTS-1", source="wt-watch", dedupe_key="watch-ci:run:x", status="open",
+                 created_at="2026-12-24T08:00:00Z", note=f"Check: c\nEvidence: {EVIDENCE}")
+    assert receipt([guard], {}, since)["status"] == "pending"
+    assert receipt([guard, alert], {}, since)["evidence"]["filed_twice"] == ["ALERTS-1/GHI-9"]
+    assert receipt([guard, dict(alert, duplicate_of="GHI-9")], {}, since)["status"] == "pending"
+    bound = {"k": dict(failure_ref="GHI-9", last=dict(at=since + 1))}
+    assert receipt([guard], bound, since)["status"] == "pass"
