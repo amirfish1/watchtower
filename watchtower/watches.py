@@ -383,8 +383,25 @@ TIMEOUT_RETRY_S = 300
 OVERLOAD_RETRY_MAX_S = 2 * 3600
 
 
+# A check that bounds its own subprocess dies with this uncaught exception. It
+# is the same signal as the runner's limit, only sooner (OPS-2302).
+_OWN_TIMEOUT_EVIDENCE = "check hit its own subprocess timeout: "
+_OWN_TIMEOUT = re.compile(r"TimeoutExpired: Command .* timed out after \S+ seconds", re.S)
+
+
 def _timed_out(result):
-    return result.get("status") == "error" and result.get("evidence") == _TIMEOUT_EVIDENCE
+    evidence = str(result.get("evidence"))
+    return result.get("status") == "error" and (
+        evidence == _TIMEOUT_EVIDENCE or evidence.startswith(_OWN_TIMEOUT_EVIDENCE))
+
+
+def _own_timeout(returncode, err):
+    """The exception that ended a Python check, if it was a subprocess timeout."""
+    if returncode != 1 or "Traceback (most recent call last):" not in err:
+        return ""
+    _, newline, last = err.rpartition("\nsubprocess.TimeoutExpired: ")
+    last = "TimeoutExpired: " + last.strip()
+    return last if newline and _OWN_TIMEOUT.fullmatch(last) else ""
 
 
 def _overloaded(*samples):
@@ -439,6 +456,10 @@ def _execute(spec):
         if result.get("status") not in ("pass", "fail", "pending") or not result.get("evidence"):
             raise ValueError("missing status/evidence")
     except (ValueError, IndexError, AttributeError):
+        own_timeout = _own_timeout(proc.returncode, err)
+        if own_timeout:
+            return dict(status="error", real_data=False,
+                        evidence=_OWN_TIMEOUT_EVIDENCE + own_timeout[-1500:])
         return dict(status="error", real_data=False,
                     evidence=f"invalid check receipt (exit {proc.returncode}): {(err or out)[-1500:]}")
     if proc.returncode and result["status"] == "pass":

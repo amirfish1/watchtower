@@ -121,6 +121,58 @@ def spawn_pacing(since, path=None, now=None, window=120, limit=4):
                 evidence=evidence if deferred else "no staffing wave yet: " + evidence)
 
 
+def launch_auth(queue, since, engine="claude", path=None, now=None):
+    """The newest ``engine`` worker on ``queue`` claimed a ticket, not failed login.
+
+    The activity log is never rotated, so a full read can outlast the check's
+    time limit on a busy disk (OPS-2302). Read back only as far as the newest
+    answer: a wider window is opened only while the last one leaves it open.
+    """
+    from datetime import datetime, timezone
+    from . import queue as q
+    from .startup_check import _window_lines, instant
+    now = time.time() if now is None else now
+    since = instant(since)
+    path = Path(path) if path else q._resolve_activity_log_path()
+    row = re.compile(rf"(\S+ \S+) UTC\s+{re.escape(queue)}\s+(SPAWN_START|CLAIM|LAUNCH_FAIL)\s+(.*)")
+
+    def stamp(at):
+        return datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+    for days in (2, 8, 32, None):
+        first = since if days is None else max(since, now - days * 86400)
+        engines, claim, failure, unknown = {}, None, None, ""
+        for line in _window_lines(path, stamp(first), stamp(now)):
+            m = row.match(line)
+            if not m:
+                continue
+            at, event, text = m.groups()
+            if event == "SPAWN_START":
+                spawn = re.match(r"worker_id=(\S+) pid=\d+ engine=(\S+)", text)
+                if spawn:  # Claims print the first 16 characters of the id.
+                    engines[spawn[1][:16]] = spawn[2]
+            elif event == "CLAIM":
+                got = re.match(r"(\S+) by (\S+)", text)
+                worker_engine = got and engines.get(got[2][:16])
+                if worker_engine == engine:
+                    claim = (at, got[1], got[2])
+                elif got and worker_engine is None:
+                    unknown = at  # Spawned before this window opened.
+            elif f"[{engine}]" in text and "authentication failure" in text:
+                failure = (at, text.split()[0])
+        newest = max(claim[0] if claim else "", failure[0] if failure else "")
+        if first <= since or (newest and unknown < newest):
+            break
+    if failure and (not claim or failure[0] >= claim[0]):
+        return dict(status="fail", real_data=True,
+                    evidence=f"{failure[0]} UTC: {queue} {engine} worker {failure[1]} failed authentication.")
+    if claim:
+        return dict(status="pass", real_data=True,
+                    evidence=f"{claim[0]} UTC: {engine} worker {claim[2]} claimed {claim[1]}.")
+    return dict(status="pending", real_data=False,
+                evidence=f"Waiting for a natural {queue} {engine} worker to claim a ticket.")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="kind", required=True)
@@ -135,12 +187,18 @@ def main(argv=None):
     sub.add_parser("ticket-timers")
     p = sub.add_parser("spawn-pacing")
     p.add_argument("--since", required=True)
+    p = sub.add_parser("launch-auth")
+    p.add_argument("--queue", required=True)
+    p.add_argument("--since", required=True)
+    p.add_argument("--engine", default="claude")
     args = parser.parse_args(argv)
     try:
         if args.kind == "ticket-timers":
             result = ticket_timers()
         elif args.kind == "spawn-pacing":
             result = spawn_pacing(args.since)
+        elif args.kind == "launch-auth":
+            result = launch_auth(args.queue, args.since, args.engine)
         elif args.kind == "related-feedback":
             result = related_feedback(args.since)
         else:
