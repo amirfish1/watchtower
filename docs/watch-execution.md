@@ -28,6 +28,14 @@ confirm the recurrence with `wt related --confirm`. Historical automatic hosted
 CI links based on watch observations remain in the ticket history and are
 excluded from confirmed related work and the fragile-job view.
 
+Hosted next CI checks (`bym_hosted_next_test_watch.py [--full-ci] --commit SHA`)
+share one execution once their commit has passed (WT-192). Every later next run
+contains that commit, so they all report on the same newest run. The shared check
+uses the commit that passed first and the shortest cadence in the group, and its
+receipt goes to every binding, so existing and new registrations need no change.
+Until its first pass a check runs on its own. Full and partial reports are shared
+separately; `--run-id`, `--startup` and `--sync-dispatch-only` are never shared.
+
 `wt owner-view` marks a never-run check OVERDUE after two registered intervals
 (legacy registrations fall back to attachment time). Failed/error receipts are
 visible even after a prior real pass. Missing entrypoint or working directory

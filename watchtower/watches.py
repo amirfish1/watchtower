@@ -563,9 +563,27 @@ _ACTIONS_RUN = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/actions/runs/(
 _CI_INCIDENT_PREFIX = "watch-ci:"
 _CI_RUN_PREFIX = _CI_INCIDENT_PREFIX + "run:"
 _BYM_CI_COMMAND = re.compile(r"\bbym_hosted_next_test_watch\.py\b")
+# Only the exact report on the newest next run: no --run-id, --startup or shell syntax.
+_NEXT_CI_COMMAND = re.compile(
+    r"(?:env(?: -u \w+)* )?python3(?: -I)? (/[\w./+-]*/bym_hosted_next_test_watch\.py)"
+    r"((?: --full-ci)?(?: --commit [0-9a-f]{40})(?: --full-ci)?)", re.ASCII)
 _STARTUP_COMMAND = re.compile(r"(?:^|\s)-m\s+watchtower\.startup_check(?:\s|$)")
 WATCH_LINK_WORKER = "watchtower-watch"
 _WATCH_FAILURE_PREFIX = "Registered check "
+
+
+def _next_ci_key(spec):
+    """The question a hosted next CI check asks once its commit has passed.
+
+    Every later next run contains that commit, so all such checks report the
+    same newest run whatever commit they name (WT-192: 145 of them ran 650
+    times an hour). Before its first pass a check still runs on its own,
+    because the newest run may not contain its commit yet.
+    """
+    command = _NEXT_CI_COMMAND.fullmatch(spec["command"])
+    if not command:
+        return None
+    return "next-ci", command[1], "--full-ci" in command[2], spec["queue"]
 
 
 def _hosted_ci_run(evidence):
@@ -915,28 +933,48 @@ def run(name="", *, now=None, items=None, limit=1, workers=1):
 def _due_groups(data, by_ref, name, now, limit):
     """Due execution groups, most overdue relative to their interval first."""
     wanted = _execution_key(data["checks"][name]) if name else None
-    groups = {}
+    commands = {}
     for key, bound in data["bindings"].items():
         spec = bound["spec"]
         original = by_ref.get(spec["origin"], bound.get("origin_item") or
                               dict(ref=spec["origin"], status="closed"))
-        if not name or spec["name"] == name or _execution_key(spec) == wanted:
-            groups.setdefault(_execution_key(spec), []).append((key, bound, original))
+        commands.setdefault(_execution_key(spec), []).append((key, bound, original))
+    groups = {}
+    selected = set()
+    for command, rows in commands.items():
+        passed = any(bound.get("first_real_pass") for _, bound, _ in rows)
+        group = (_next_ci_key(rows[0][1]["spec"]) if passed else None) or command
+        groups.setdefault(group, []).extend(rows)
+        if command == wanted or any(bound["spec"]["name"] == name for _, bound, _ in rows):
+            selected.add(group)
+    if name:
+        groups = {group: rows for group, rows in groups.items() if group in selected}
     due = []
     for peers in groups.values():
         group = [row for row in peers if row[2].get("status") == "closed"]
         if not group:
             continue
         spec = group[0][1]["spec"]
+        if _is_shared(group):
+            # The commit that passed first is the least likely to leave next.
+            # A manual run executes the check it names.
+            spec = min((b for _, b, _ in group), key=lambda b: (
+                b["spec"]["name"] != name, b.get("first_real_pass") or "~"))["spec"]
+        cadence = min(bound["spec"]["every"] for _, bound, _ in group)
         last = max((b.get("last", {}) for _, b, _ in peers), key=lambda row: row.get("at", 0))
         last_at = last.get("at", 0)
-        every = min(spec["every"], TIMEOUT_RETRY_S) if last.get("retry_timeout") else spec["every"]
+        every = min(cadence, TIMEOUT_RETRY_S) if last.get("retry_timeout") else cadence
         if not name and last_at and now - last_at < every:
             continue
         lateness = float("inf") if not last_at else (now - last_at) / every
         due.append((lateness, -last_at, (peers, group, spec)))
     due.sort(key=lambda row: row[:2], reverse=True)
     return [row[2] for row in due[:limit]]
+
+
+def _is_shared(group):
+    """Whether one execution answers for differently registered commands."""
+    return len({_execution_key(bound["spec"]) for _, bound, _ in group}) > 1
 
 
 def _runner_sample():
@@ -1027,6 +1065,12 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
             predecessor = cleared["ref"] if cleared else ""
         origins = ", ".join(original["ref"] for _, _, original in group)
         names = ", ".join(dict.fromkeys(b["spec"]["name"] for _, b, _ in group))
+        contributors = group
+        if _is_shared(group):
+            # Hundreds of names would push the evidence past the note's cap.
+            origins = f"{spec['origin']} and {len({o['ref'] for _, _, o in group}) - 1} other closed tickets"
+            names = f"{spec['name']}, shared by every hosted next CI check whose commit has passed"
+            contributors = [row for row in group if row[1]["spec"]["name"] == spec["name"]]
         evidence_quality = ""
         if incident_key:
             evidence_quality = "Check all failed jobs in this run attempt, even if this report covers only some.\n"
@@ -1053,7 +1097,7 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
                                      f"Command: {spec['command']}\nWhere: {spec['where']}\n{evidence_quality}"
                                      f"Evidence: {evidence}{footer}")
         if incident_key and not cover:
-            failure = _record_ci_contributors(q, failure, group)
+            failure = _record_ci_contributors(q, failure, contributors)
         if cleared:
             if failure["ref"] == cleared["ref"]:
                 # Resume that alert's episode, or the next red run would not
@@ -1081,7 +1125,8 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
             target = current["bindings"].get(key)
             if not target or target["spec"]["revision"] != bound["spec"]["revision"]:
                 continue
-            target.update(episode=episode, failure_ref=failure_ref, first_real_pass=first_real_pass,
+            target.update(episode=episode, failure_ref=failure_ref,
+                          first_real_pass=target.get("first_real_pass") or first_real_pass,
                           pending_after_failure=pending_after_failure, last=result)
             if cleared_failure_ref is not None:
                 target["cleared_failure_ref"] = cleared_failure_ref
