@@ -8278,7 +8278,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="FIFO: claim oldest ticket regardless of priority")
     s.add_argument("--type", action="append", default=None,
                    choices=["bug", "feature"],
-                   help="only claim this type (repeatable: --type bug --type feature)")
+                   help="only claim this type (repeatable: --type bug --type feature); "
+                        "a ticket with a run request is claimable whatever its type")
     s.add_argument("--readiness", action="append", default=None,
                    choices=["ready", "needs-shaping", "needs-spec"],
                    help="only claim items with this readiness (repeatable)")
@@ -9224,7 +9225,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("onoff", choices=["on", "off"], help="on = auto-spawn workers; off = backlog mode")
     s.add_argument("queue", metavar="QUEUE", help="queue name (e.g. CCC, WT)")
     s.add_argument("--type", action="append", default=None, choices=["bug", "feature"],
-                   help="restrict auto-drain workers to these ticket types (repeatable); omit to clear")
+                   help="restrict auto-drain workers to these ticket types (repeatable); omit to clear. "
+                        "A run request (`wt run`, release live check) still runs whatever its type")
     s.add_argument("--no-autostart", action="store_true", dest="no_autostart",
                    help="do not start a detached watcher (also WT_NO_AUTOSTART=1)")
     s.add_argument("--host", default=None,
@@ -9324,7 +9326,8 @@ def build_parser() -> argparse.ArgumentParser:
                        "string clears the pin."
                    ))
     s.add_argument("--type", action="append", default=None, choices=["bug", "feature"],
-                   help="restrict auto-drain to these ticket types (requires --auto-drain on)")
+                   help="restrict auto-drain to these ticket types (requires --auto-drain on). "
+                        "A run request (`wt run`, release live check) still runs whatever its type")
     s.add_argument("--grace-s", default=None, type=int, dest="grace_s",
                    help=(
                        "seconds a new ticket is left alone before auto-drain may "

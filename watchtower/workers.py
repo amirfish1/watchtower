@@ -8841,7 +8841,7 @@ def _reconcile_staffing_locked(dry_run, only_queue, result, reconcile_id, staffi
 
         for it in items:
             readiness = str(it.get("readiness") or "")
-            if types and _q.effective_type(it) not in types:
+            if not _q.type_allows(it, types):
                 _bump("wrong type")
             elif readiness in _q.UNCLAIMABLE_READINESS:
                 readiness_seen.add(readiness)

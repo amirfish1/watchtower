@@ -86,6 +86,40 @@ def test_live_check_reopen_of_built_unready_ticket_is_claimable(env, repo, readi
     assert q.claim_next("w2", project=name)["ref"] == ref
 
 
+@pytest.mark.parametrize("path", ["observer", "sweep_fallback"])
+def test_live_check_reopen_beats_the_queue_type_restriction(env, repo, path):
+    """WT-193: a bugs-only queue still runs a built feature's live check."""
+    q, _cli, _a, _ov, name, r = env
+    from watchtower import config, health, workers
+    config.set_auto_drain(name, True)
+    config.set_grace_s(name, 0)
+    config.set_claim_types(name, ["bug"])
+    ref = park(env, repo)
+    q.update(ref, item_type="feature")
+    plain = _ticket(q, name)
+    q.update(plain, item_type="feature")
+    if q.get(plain)["status"] == "in_progress":
+        q.update_status(plain, "open")
+    if path == "observer":
+        r.observe("ccc:dashboard", repo["merged"], evidence="process boot")
+    else:
+        r.reopen_for_worker(q.get(ref), "release sweep did not run")
+    assert q.get(ref)["type"] == "feature" and q.get(plain)["status"] == "open"
+    assert q.count_claimable(project=name, item_types=["bug"]) == 1
+    assert q.count_manual_eligible(project=name, item_types=["bug"]) == 1
+    row = health.queue_status(name, q.list_items(project=name), claim_types=["bug"])
+    assert row["claimable_depth"] == 1
+    planned = workers.reconcile_once(dry_run=True)["spawned"]
+    assert [s["queue"] for s in planned] == [name]
+    assert q.claim_next("w2", project=name, item_types=["bug"])["ref"] == ref
+    # The ordinary feature nobody asked to run stays in the backlog.
+    assert q.claim_next("w3", project=name, item_types=["bug"]) is None
+    assert q.count_claimable(project=name, item_types=["bug"]) == 0
+    # An explicit run request on it is honored too.
+    q.mark_runnable(plain)
+    assert q.claim_next("w3", project=name, item_types=["bug"])["ref"] == plain
+
+
 def test_legacy_bym_waits_follow_app_deployments_with_original_acceptance(env, repo, monkeypatch):
     q, _cli, _a, _ov, name, r = env
     old_target = "github:amirfish1/BYM-Finie:Production"

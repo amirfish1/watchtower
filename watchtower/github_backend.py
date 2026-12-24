@@ -4389,11 +4389,7 @@ class GitHubIssuesBackend:
                 it for it in candidates
                 if it.get("readiness", "") not in UNCLAIMABLE_READINESS
             ]
-        if item_types:
-            candidates = [
-                it for it in candidates
-                if _effective_type(it.get("type")) in item_types
-            ]
+        candidates = [it for it in candidates if _q.type_allows(it, item_types)]
         if oldest:
             candidates.sort(key=lambda it: int(it.get("number", 0)))
         else:

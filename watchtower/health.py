@@ -248,6 +248,7 @@ def queue_status(
     ``stuck`` on *claimable* depth, not raw depth: a bug-only queue whose open
     tickets are all features has open work but ZERO claimable work, so the
     drainer sitting idle is correct — ``state="backlog"``, never ``stuck``.
+    A run-requested ticket counts whatever its type (``q.type_allows``).
 
     Readiness gates the same way: tickets marked ``needs-shaping``/``needs-spec``
     are excluded from ``claimable_depth`` because ``claim_next`` won't hand them
@@ -299,11 +300,8 @@ def queue_status(
             or config.model_meets_floor(worker_model, it.get("model_floor") or "")
         )
     ]
-    if claim_types:
-        claimable_open = [
-            it for it in claimable_open
-            if q.effective_type(it) in claim_types  # untyped == bug, matches claim filter
-        ]
+    # The claim filter's own rule: untyped == bug, and a run request beats it.
+    claimable_open = [it for it in claimable_open if q.type_allows(it, claim_types)]
     claimable_depth = len(claimable_open)
     oldest_created = min(
         (it.get("created_at") for it in open_items if it.get("created_at")),

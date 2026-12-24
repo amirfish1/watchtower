@@ -35,6 +35,13 @@ wait record fence an event against newer claims, closes and replacement waits.
 GitHub writes also re-read the event before reopening/closing; GitHub has no
 server-side compare-and-swap, so its existing cross-host write limitation remains.
 
+That run request also beats the queue's `claim_types` restriction, so a
+bugs-only queue still staffs and claims a built feature's live check. The same
+holds for every explicit run request (`wt run`, ▶): `claim_types` limits what
+workers pick up on their own, not a ticket someone asked to run. Features
+without a run request stay in the backlog. Undo one request with
+`wt run REF --cancel` (WT-193).
+
 GitHub stores an explicit `release_wait` gate, without a synthetic expiry.
 All active hosts must run WT-87 or later; older readers are unsupported.
 A release event or a manual reopen removes the explicit gate.

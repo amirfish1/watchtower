@@ -95,7 +95,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 try:  # stdlib, but missing on Pythons built without libsqlite3-dev present
     # at build time (a common pyenv/asdf-on-fresh-Linux gotcha) -- fail with
@@ -2908,7 +2908,8 @@ def mark_runnable(ident: Any) -> Optional[Dict[str, Any]]:
     """Request a run for this ticket — the ▶ / ``wt run`` path.
 
     Sets ``run_requested``, the eligibility input that beats auto_drain being
-    off, the no-auto-drain opt-out, and the grace period (2026-07-26 design).
+    off, the no-auto-drain opt-out, the grace period (2026-07-26 design), and
+    the queue's claim_types restriction (WT-193).
     The GitHub backend stores it as a label; here it is a boolean on the item,
     so both backends leave the same observable state behind. A closed
     file-backed ticket is reopened first — asking to run a closed ticket can
@@ -3406,6 +3407,17 @@ def _validate_dependency_fields(
     }
 
 
+def type_allows(it: Dict[str, Any], item_types: Optional[Iterable[str]]) -> bool:
+    """Does a ``claim_types`` / ``--type`` restriction let a worker take ``it``?
+
+    The restriction limits what workers pick up on their own. An explicit run
+    request (▶, ``wt run``, or the reopen for a release live check, which sets
+    ``run_requested``) names one ticket, so it beats the restriction the same
+    way it beats auto_drain being off (WT-193)."""
+    return (not item_types or bool(it.get("run_requested"))
+            or effective_type(it) in item_types)
+
+
 def _claim_candidates(
     items: List[Dict[str, Any]],
     *,
@@ -3485,8 +3497,7 @@ def _claim_candidates(
         candidates = [it for it in candidates if it.get("readiness", "") in readiness_filters]
     elif not shaping:
         candidates = [it for it in candidates if it.get("readiness", "") not in UNCLAIMABLE_READINESS]
-    if item_types:
-        candidates = [it for it in candidates if effective_type(it) in item_types]
+    candidates = [it for it in candidates if type_allows(it, item_types)]
     _own = ((lambda it: 0 if _affinity_reserved(it, _now_ts) else 1)
             if claimer is not None else (lambda it: 1))
     if oldest:
@@ -3623,7 +3634,8 @@ def count_manual_eligible(
     reconciler must still staff on a queue with auto_drain off, because
     auto_drain=off means "no *automatic* work", not "ignore what I pressed".
     Same candidate filter as claim_next, so a run request on a ticket no worker
-    could claim (wrong claim_type, needs-shaping) still spawns nothing."""
+    could claim (needs-shaping, open dependency) still spawns nothing. The
+    queue's claim_types does not hold a run request back (see type_allows)."""
     from . import config
     if config.is_tracker(project):
         return 0
@@ -3765,7 +3777,8 @@ def claim_next(
     Default sort: express lane → priority (p0 first) → bugs before features →
     oldest within tier. Pass ``oldest=True`` for pure FIFO regardless of priority.
 
-    ``item_types``: if non-empty, only claim items whose type is in the list.
+    ``item_types``: if non-empty, only claim items whose type is in the list,
+    plus any ticket with an explicit run request (see type_allows).
     ``requested_only``: only claim tickets a human marked ``run_requested``
       (▶ / `wt ready`); everything else stays open (OPS-1492).
     ``worker_model``: canonical model id of the claiming worker; tickets with a
