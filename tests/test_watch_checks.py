@@ -1,7 +1,8 @@
 import json
 import os
+import time
 
-from watchtower.watch_checks import production_logs
+from watchtower.watch_checks import launch_auth, production_logs
 
 
 def test_real_alert_success_failure_and_absence_are_distinct(tmp_path):
@@ -137,3 +138,41 @@ def test_raw_inventory_distinguishes_reopened_issues_from_current_claims(wt_env,
     assert by_number[2]['duplicate_of'] == 'GHI-9'
     assert by_number[3]['claimed_by'] == 'new-worker'
     assert by_number[4]['claimed_by'] == 'old-worker'
+
+
+DAY = 86400
+NOW = 1_800_000_000
+
+
+def _activity(tmp_path, *events):
+    """Write (days ago, text) events, oldest first, among unrelated bulk."""
+    path = tmp_path / "activity.log"
+    with path.open("w") as f:
+        for age, text in events:
+            at = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(NOW - age * DAY))
+            f.write(f"{at} UTC  OTHER           ELIGIBILITY {'x' * 3000}\n{at} UTC  Q               {text}\n")
+    return path
+
+
+def _spawn(worker, engine="claude"):
+    return f"SPAWN_START worker_id={worker} pid=7 engine={engine} model=m"
+
+
+def test_launch_auth_reports_the_newest_answer_at_any_age(tmp_path):
+    def check(*events):
+        return launch_auth("Q", "2026-01-01T00:00:00Z", path=_activity(tmp_path, *events), now=NOW)
+
+    failed = "LAUNCH_FAIL q-22222222 (pid 7) [claude] — zombie worker: engine authentication failure"
+    claimed = [(50, _spawn("q-11111111")), (50, "CLAIM    Q-1 by q-11111111 — t")]
+    for shift in (0, 5, 20, 49.9):  # inside each window, narrow to full
+        recent = [(age - shift, text) for age, text in claimed]
+        assert check(*recent)["status"] == "pass"
+        assert check((60, failed), *recent)["status"] == "pass"
+        assert check(*recent, (0, failed))["status"] == "fail"
+    # Another engine's claim says nothing about this login.
+    assert check((40, failed), (1, _spawn("q-33333333", "codex")),
+                 (1, "CLAIM    Q-2 by q-33333333 — t"))["status"] == "fail"
+    # A worker spawned before the narrow window still counts as this engine.
+    assert check((10, _spawn("q-11111111")), (1.5, failed),
+                 (1, "CLAIM    Q-3 by q-11111111 — t"))["status"] == "pass"
+    assert check((1, _spawn("q-11111111")))["status"] == "pending"

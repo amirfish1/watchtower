@@ -1179,6 +1179,19 @@ def test_a_failure_files_at_once_even_after_a_timeout(hourly):
     assert len(q.list_items(project="WATCH-FAIL")) == 1
 
 
+def test_a_checks_own_subprocess_timeout_is_a_timeout_not_a_broken_check(tmp_path):
+    def run(code):
+        return watches._execute(dict(command=f"{sys.executable} -c '{code}'", cwd=str(tmp_path)))
+
+    slow = run('import subprocess; subprocess.run(["sleep", "9"], timeout=0.1)')
+    assert slow["status"] == "error" and watches._timed_out(slow)
+    assert "sleep" in slow["evidence"]
+    # A check that broke for another reason still files at once.
+    for code in ('raise SystemExit("cannot read the log")', 'raise RuntimeError("TimeoutExpired")'):
+        broken = run(code)
+        assert broken["status"] == "error" and not watches._timed_out(broken)
+
+
 def test_runner_timeout_does_not_wait_for_detached_output_writers(monkeypatch, tmp_path):
     class Process:
         pid = 42
