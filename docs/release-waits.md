@@ -122,7 +122,10 @@ is shared across hosts. A wait can still cite the commit SHA directly, and
 a dependency can be rechecked from its own repository. Ticket refs on the
 `After reviewing ...:`, `Owner decision required:` and `Reason for escalation:`
 lines are past decisions the worker checked, so they do not count as
-citations; a `DUP:` ref there still does (WT-187). When a commit that was
+citations; a `DUP:` ref there still does (WT-187). On a wait for the owner,
+the ref in a `Follow-up from REF` or `Follow-up to REF` phrase in the ticket
+body only names the parent, so it does not count either. The same ref in
+`blocked_by`, the question or elsewhere in the body does (WT-190). When a commit that was
 already on `origin/main` or `origin/master` reaches another branch, as in a
 hotfix merge-back, nothing new shipped. A SHA in the ticket's prose, often the
 version a bug was reproduced on, then files no review unless the current

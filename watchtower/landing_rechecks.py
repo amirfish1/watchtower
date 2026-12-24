@@ -27,6 +27,8 @@ _RULE_LINE = re.compile(
     re.M | re.I,
 )
 _DUPLICATE = re.compile(rf"\bDUP:(?:{_REF.pattern})")
+# Says which ticket this one came out of, not what it waits on.
+_PARENT = re.compile(rf"\b(follow[- ]?up (?:from|to) (?:closed )?){_REF.pattern}", re.I)
 _REVIEW_QUEUE = "REPO-FIXER"
 _REMOTE_REFS = tuple(f"refs/remotes/origin/{name}" for name in ("HEAD", "main", "master", "next"))
 # A commit already here is live, so reaching another branch ships nothing new.
@@ -123,11 +125,15 @@ def _scoped_refs(repo, message, machine, items, queues):
 
 def _citations(item, queues):
     wait = q.current_wait(item) or {}
-    prose = "\n".join(str(item.get(key) or "") for key in
-                       ("title", "note", "text", "block_question", "progress"))
+    body = "\n".join(str(item.get(key) or "") for key in ("title", "note", "text", "progress"))
+    asked = str(item.get("block_question") or "")
+    prose = f"{body}\n{asked}"
+    # An owner's answer does not depend on the parent's commits. The question
+    # itself can still name the parent.
+    named = f"{_PARENT.sub(r'\1', body)}\n{asked}" if wait.get("on") == "owner" else prose
     # GitHub items repeat the question in their text, so filter every field.
     refs = set(_REF.findall(
-        _RULE_LINE.sub(lambda line: " ".join(_DUPLICATE.findall(line[0])), prose)))
+        _RULE_LINE.sub(lambda line: " ".join(_DUPLICATE.findall(line[0])), named)))
     refs.update(item.get("blocked_by") or [])
     refs.update(filter(None, (item.get("ref"), wait.get("ref"), wait.get("root"))))
     refs = {dependencies.local_key(q.canonical_ref(ref)) for ref in refs}

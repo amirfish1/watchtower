@@ -365,6 +365,60 @@ def test_landing_ignores_refs_cited_only_as_reviewed_rules(env, tmp_path, monkey
     assert rule_only not in expected
 
 
+def test_landing_ignores_the_parent_of_an_owner_blocked_follow_up(env, tmp_path, monkeypatch):
+    q, _, _, _, project = env
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "config", "user.email", "test@example.test")
+    git(repo, "remote", "add", "origin", "git@github.com:test-owner/test-repo.git")
+    git(repo, "commit", "--allow-empty", "-qm", "baseline")
+    branch = "refs/remotes/origin/next"
+    git(repo, "update-ref", branch, "HEAD")
+    monkeypatch.setattr(landing_rechecks.config, "all_queues", lambda: {
+        "REPO-FIXER": {"auto_drain": True},
+        project: {"repo_path": str(repo), **(
+            {"backend": "github", "github_repo": "test-owner/test-repo"} if project == "GHI" else {}
+        )},
+    })
+    store = tmp_path / "heads.json"
+    assert landing_rechecks.reconcile(store=store, force=True) == []
+
+    parent = q.enqueue(project=project, title="Parent", note="Fixture")["ref"]
+
+    def blocked(title, note, question="Should owners get this alert?", **wait):
+        ref = q.enqueue(project=project, title=title, note=note)["ref"]
+        q.claim_by_ref(ref, "worker")
+        q.block(ref, "worker", question, progress=f"The label is on next ({parent}).",
+                **(wait or {"wait_on": "owner"}))
+        return ref
+
+    origin = f"Follow-up from {parent} (refused texts). Add an alert."
+    ignored = {
+        blocked("From", origin),
+        blocked("To", f"Follow-up to closed {parent}. Add an alert."),
+    }
+    expected = {
+        blocked("Question", origin, f"May I ship this once {parent} lands?"),
+        blocked("Question phrase", origin, f"Is the follow-up from {parent} still needed?"),
+        blocked("Other prose", f"{origin} Start after {parent} ships."),
+        blocked("Vendor", origin, wait_on="external", wait_actor="Dana Reed"),
+        q.enqueue(project=project, title="Dependency", note=origin, blocked_by=[parent])["ref"],
+    }
+
+    git(repo, "commit", "--allow-empty", "-qm", f"Test the parent (Refs {parent})",
+        "-m", f"Agent-Machine: {q.machine_tag()}")
+    git(repo, "update-ref", branch, "HEAD")
+    if project == "GHI":
+        from watchtower import github_backend
+        github_backend.refresh_persisted_list_cache("test-owner/test-repo")
+    jobs = landing_rechecks.reconcile(store=store, force=True)
+    rechecked = {q.get(job)["title"].split()[1] for job in jobs}
+    assert rechecked == expected
+    assert not rechecked & ignored
+
+
 def test_landing_merge_back_of_a_live_commit_needs_a_wait_on_it(env, tmp_path, monkeypatch):
     q, _, _, _, project = env
     repo = tmp_path / "repo"
