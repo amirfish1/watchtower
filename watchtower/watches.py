@@ -839,6 +839,8 @@ def _record_ci_contributors(q, failure, group):
 
 # Checks run in parallel subprocesses; queue and registry writes stay serial.
 SCHEDULER_WORKERS = 4
+# How stale a drain's view of ticket statuses may get (one read takes ~2 s).
+INVENTORY_REFRESH_S = 60
 
 
 def run(name="", *, now=None, items=None, limit=1, workers=1):
@@ -852,9 +854,15 @@ def run(name="", *, now=None, items=None, limit=1, workers=1):
     batch of ~150 checks on a loaded host took ~10 min, during which no
     60-second check could run (OPS-1958). Only the check subprocesses run on
     ``workers`` threads; receipts and failure tickets are recorded in this thread.
+
+    On a loaded host a drain may never empty, so it re-reads ticket statuses
+    every ``INVENTORY_REFRESH_S``: a ticket closed mid-drain otherwise kept its
+    checks waiting for the drain to end, 45 min in OPS-2310.
     """
     from . import queue as q, related
-    items = inventory()[0] if items is None else items
+    refresh = items is None
+    read_at = time.monotonic()
+    items = inventory()[0] if refresh else items
     data = sync(items)
     if name and name not in data["checks"]:
         raise ValueError(f"watch {name!r} is not registered")
@@ -876,6 +884,14 @@ def run(name="", *, now=None, items=None, limit=1, workers=1):
         if not name:
             _pair_ci_tickets(q, items)
         while True:
+            if refresh and time.monotonic() - read_at >= INVENTORY_REFRESH_S:
+                read_at = time.monotonic()
+                items = inventory()[0]
+                sync(items)
+                by_ref = {i["ref"]: i for i in items}
+                legacy_ci_keys = None
+                if not name:
+                    _pair_ci_tickets(q, items)
             batch_at = clock()
             due = _due_groups(_load(), by_ref, name, batch_at, chunk)
             for (peers, group, spec), result in _execute_all(due, workers, batch_at):

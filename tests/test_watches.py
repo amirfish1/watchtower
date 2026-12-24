@@ -1044,6 +1044,46 @@ def test_drain_runs_most_overdue_first_in_chunks_and_still_runs_every_due_check(
     assert set(ran) == set(names)
 
 
+def test_a_ticket_closed_during_a_long_drain_gets_its_check_run_in_that_drain(env, tmp_path, monkeypatch):
+    """Regression for OPS-2310: a drain that never emptied kept its first view of ticket statuses."""
+    q, cli, _a, _ov, name = env
+    refs = {}
+
+    def close(check_name):
+        assert cli.main(["close", refs[check_name], "--worker", "w1", "--summary", "watching",
+                         "--no-code", "--watch", check_name]) == 0
+
+    for check_name in ("busy", "closed-mid-drain"):
+        watches.register(check_name, command=check_name, cwd=str(tmp_path), where="test host",
+                         schedule="test", every=60, queue="WATCH-FAIL")
+        refs[check_name] = _ticket(q, name)
+        if check_name == "busy":
+            close("busy")
+    clock = iter(range(2_000_000_000, 2_100_000_000, 100))  # "busy" is due again at every look
+    monkeypatch.setattr(watches, "time", SimpleNamespace(
+        time=lambda: next(clock), monotonic=lambda: next(clock)))
+    monkeypatch.setattr(watches, "inventory", lambda: ([q.get(ref) for ref in refs.values()], []))
+    monkeypatch.setattr(watches, "_pair_ci_tickets", lambda q, items: None)
+    ran = []
+
+    class StopDrain(Exception):
+        pass
+
+    def execute(due, workers, batch_at):
+        for row in due:
+            ran.append(row[2]["name"])
+            yield row, dict(status="pending", real_data=False, evidence="nothing yet")
+        if len(ran) == 2:
+            close("closed-mid-drain")
+        if "closed-mid-drain" in ran or len(ran) >= 10:
+            raise StopDrain
+
+    monkeypatch.setattr(watches, "_execute_all", execute)
+    with pytest.raises(StopDrain):
+        watches.run(limit=None, workers=0)  # one check per chunk
+    assert "closed-mid-drain" in ran
+
+
 def test_runner_timeouts_log_batch_and_host_samples_without_changing_alerts(env, tmp_path, monkeypatch):
     q, cli, _a, _ov, name = env
     names = ["timed-out-one", "timed-out-two", "healthy"]
