@@ -87,6 +87,11 @@ if limit and (not os.environ.get("FAKE_GH_COMMENTS_LIMIT_ONLY") or "/comments?" 
     save(); print(f"gh: {error} (HTTP 403)", file=sys.stderr); sys.exit(1)
 if path == "user":
     save(); print(json.dumps({"login": "me-login"})); sys.exit(0)
+if os.environ.get("FAKE_GH_RENAMED"):  # o/r is now o/new
+    if method != "GET" and path.startswith("repos/o/r/"):
+        save(); print('{"message": "Temporary Redirect"}'); print("gh: HTTP 307", file=sys.stderr); sys.exit(1)
+    if path in ("repos/o/r", "repos/o/new"):
+        save(); print(json.dumps({"full_name": "o/new"})); sys.exit(0)
 parts = path.split("?")[0].split("/")  # repos/o/r/issues[/N[/sub[/x]]]
 repo = "/".join(parts[1:3])
 def issue(n):
@@ -152,6 +157,7 @@ def rest_gh(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("FAKE_GH_STATE", str(state))
     github_backend._REST_ME_LOGIN.clear()
+    monkeypatch.setattr(github_backend, "_RENAMED_REPOS", {})
     backend = github_backend.GitHubIssuesBackend.__new__(github_backend.GitHubIssuesBackend)
     backend.repo = "o/r"
     backend.repo_path = None
@@ -197,6 +203,34 @@ def test_create_view_comment_edit_close_round_trip(rest_gh):
     assert all(c[0] == "api" for c in cmds), "every call went over REST"
     # Bodies travel on stdin, never argv (WT-40).
     assert not any("new body" in " ".join(c) or "hello" in " ".join(c) for c in cmds)
+
+
+def test_writes_follow_a_renamed_repo(rest_gh, monkeypatch):
+    b, state = rest_gh
+    monkeypatch.setenv("FAKE_GH_RENAMED", "1")
+    b._run(["issue", "create", "--repo", "o/r", "--title", "T", "--label", "a"], body="hello")
+    b._run(["issue", "comment", "1", "--repo", "o/r"], body="first")
+    b._run(["issue", "edit", "1", "--repo", "o/r", "--add-label", "watchtower:play",
+            "--remove-label", "a"])
+    b._run(["issue", "close", "1", "--repo", "o/r"])
+
+    saved = _state(state)
+    [issue] = saved["issues"]
+    assert issue["body"] == "hello" and issue["state"] == "closed"
+    assert [c["body"] for c in issue["comments"]] == ["first"]
+    assert [l["name"] for l in issue["labels"]] == ["watchtower:play"]
+    # The new name is looked up once, then used directly.
+    assert sum("repos/o/r" in c for c in saved["commands"]) == 1
+    assert sum(any(a.startswith("repos/o/r/") for a in c) for c in saved["commands"]) == 1
+
+
+def test_a_redirect_without_a_new_name_is_reported_once(rest_gh, monkeypatch):
+    b, state = rest_gh
+    monkeypatch.setenv("FAKE_GH_RENAMED", "1")
+    monkeypatch.setattr(b, "_renamed_path", lambda path: "")
+    with pytest.raises(github_backend.GitHubBackendError, match="HTTP 307"):
+        b._run(["issue", "close", "1", "--repo", "o/r"])
+    assert len(_state(state)["commands"]) == 1
 
 
 def test_rest_rate_limit_is_recorded_like_graphql(rest_gh, monkeypatch):

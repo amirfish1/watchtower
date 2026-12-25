@@ -1172,6 +1172,12 @@ def _rest_issue_transport_enabled() -> bool:
     )
 
 
+# GitHub answers a write to a renamed repo's old name with a redirect, which gh
+# does not follow. Reads are followed, so only writes break after a rename.
+_REST_MOVED_RE = re.compile(r"\bHTTP 30[178]\b")
+_RENAMED_REPOS: Dict[str, str] = {}
+
+
 def _rest_primary_limit(proc: subprocess.CompletedProcess[str]) -> bool:
     return bool(proc.returncode and _REST_PRIMARY_LIMIT_RE.fullmatch(
         (proc.stderr or proc.stdout or "").strip()
@@ -2664,11 +2670,38 @@ class GitHubIssuesBackend:
             except subprocess.TimeoutExpired as exc:
                 raise GitHubBackendError(f"gh api {method} {path} timed out") from exc
             if not read_route:
-                return proc
+                # A redirected write was not carried out, so it is safe to
+                # send again to the repo's current name.
+                moved = (
+                    self._renamed_path(path)
+                    if method != "GET" and proc.returncode
+                    and _REST_MOVED_RE.search(proc.stderr or "") else ""
+                )
+                if not moved:
+                    return proc
+                argv[argv.index(path)] = moved
+                path = moved
+                continue
             proc, retry = github_rest_reads.finish(proc, read_route, key, cached)
             if not retry:
                 return proc
             cached = None
+
+    def _renamed_path(self, path: str) -> str:
+        """``path`` under the repo's current name, or "" when it has not moved."""
+        match = re.match(r"repos/([^/]+/[^/]+)(/.*)", path)
+        if not match:
+            return ""
+        old, rest = match.groups()
+        proc = self._gh_api("GET", f"repos/{old}")
+        try:
+            new = str(json.loads(proc.stdout or "{}").get("full_name") or "")
+        except (json.JSONDecodeError, AttributeError):
+            return ""
+        if proc.returncode != 0 or not new or new.lower() == old.lower():
+            return ""
+        _RENAMED_REPOS[old.lower()] = new
+        return f"repos/{new}{rest}"
 
     def _run_rest_issue(self, p: Dict[str, Any],
                         body: Optional[str]) -> "subprocess.CompletedProcess[str]":
@@ -2679,7 +2712,7 @@ class GitHubIssuesBackend:
         def done(stdout: str) -> "subprocess.CompletedProcess[str]":
             return subprocess.CompletedProcess(["gh", "api"], 0, stdout, "")
 
-        base = f"repos/{p['repo']}/issues"
+        base = f"repos/{_RENAMED_REPOS.get(p['repo'].lower(), p['repo'])}/issues"
         verb, num = p["verb"], p["number"]
         if verb == "create":
             payload: Dict[str, Any] = {"title": p["title"] or "", "body": body or ""}

@@ -77,7 +77,10 @@ const wt = async ($: EngineInterface, args: string[]): Promise<string> => {
   isFound = true
   const ran = await runTool($, ['wt', ...args])
   if (ran.exitCode !== 0)
-    throw new Error((ran.stderr || ran.stdout).trim().split('\n').at(-1))
+    throw new Error(
+      // The last line of a Python error, without the name of its class.
+      (ran.stderr || ran.stdout).trim().split('\n').at(-1)?.replace(/^[\w.]+(Error|Exception): /, ''),
+    )
 
   return ran.stdout
 }
