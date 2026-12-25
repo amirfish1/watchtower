@@ -87,8 +87,10 @@ from .dependencies import replacement as _replacement, supersession_ref as _supe
 import copy
 import hashlib
 import json
+import marshal
 import operator
 import os
+import pickle
 import re as _re
 import sys
 import threading
@@ -879,6 +881,10 @@ _REV_TRIGGERS = {
 }
 
 
+# Rows that carry a ``duplicate_of`` key (json escapes quotes inside values).
+_FOLLOWER_SQL = "instr(item_json, '\"duplicate_of\"') > 0"
+
+
 def _ensure_rev_schema(conn: sqlite3.Connection) -> None:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(items)")}
     if "rev" not in cols:
@@ -886,6 +892,11 @@ def _ensure_rev_schema(conn: sqlite3.Connection) -> None:
     for name, when in _REV_TRIGGERS.items():
         conn.execute(f"CREATE TRIGGER IF NOT EXISTS {name} {when} BEGIN "
                      "UPDATE items SET rev = random() WHERE number = NEW.number; END")
+    # ``rev`` sits after item_json, so an unindexed read of it walks every
+    # row's overflow pages. SQLite maintains both indexes for old writers too.
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_items_rev ON items(number, rev)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_items_followers ON items(number) "
+                 f"WHERE {_FOLLOWER_SQL}")
 
 
 # Derived reporting indexes. Triggers record changed primary keys, including writes
@@ -1040,7 +1051,8 @@ def _read_db_lock(key: str):
         return lock
 
 
-# db path -> {number: (item_json text, parsed normalized item)} from the last read.
+# db path -> {number: (token, parsed normalized item, unsaved)} from the last
+# read. ``unsaved``: normalization changed the item, so the next save writes it.
 _READ_DB_ROWS: Dict[str, Dict[int, tuple]] = {}
 
 
@@ -1159,14 +1171,17 @@ def _read_db(db: Path, *, strict: bool = False, readonly: bool = False) -> Dict[
     # JSON each time dominated it. Keep the parsed store as a pickle keyed by
     # the store's revision + file stamp and hand mutating callers a private copy
     # while read-only counting callers reuse the normalized snapshot directly.
-    import pickle
     def snapshot(memo):
         if readonly:
             return memo[2]
         if memo[1] is None:
-            memo = (memo[0], pickle.dumps(memo[2], protocol=pickle.HIGHEST_PROTOCOL), memo[2])
+            memo = (memo[0], pickle.dumps(memo[2], protocol=pickle.HIGHEST_PROTOCOL),
+                    memo[2], memo[3])
             _READ_DB_MEMO[key] = memo
-        return pickle.loads(memo[1])
+        return private(memo[1], memo[3])
+
+    def private(blob, rows):
+        return _BasedStore(pickle.loads(blob), _SaveBase(db, rows))
 
     key = str(db)
     stamp = _db_stamp(db)
@@ -1185,13 +1200,15 @@ def _read_db(db: Path, *, strict: bool = False, readonly: bool = False) -> Dict[
     if data is None:
         return _empty_store()
     # Items are shared with the row cache: mutating callers get a private copy.
-    return data if readonly else pickle.loads(pickle.dumps(data, protocol=pickle.HIGHEST_PROTOCOL))
+    return data if readonly else private(
+        pickle.dumps(data, protocol=pickle.HIGHEST_PROTOCOL), fresh[2])
 
 
 def _read_db_refresh(db: Path, key: str, strict: bool) -> tuple:
     """Under the per-store read lock: ``("memo", memo)`` when the memo is (or
     is now) current, else ``("data", store)`` for a store that moved while it
-    was read (not memoized), or ``("data", None)`` for an unreadable store."""
+    was read (not memoized), or ``("data", None)`` for an unreadable store.
+    Both carry the row cache their items came from."""
     stamp = _db_stamp(db)
     memo = _READ_DB_MEMO.get(key)
     if memo is not None and memo[0][0] == stamp:
@@ -1215,7 +1232,7 @@ def _read_db_refresh(db: Path, key: str, strict: bool) -> tuple:
     except (sqlite3.Error, ValueError, json.JSONDecodeError):
         if strict:
             raise
-        return ("data", None)
+        return ("data", None, {})
     # The file stamp also moves when SQLite merely creates or removes its WAL.
     # Every row reused and the same counter means the snapshot is still exact:
     # keep it (and its indexes) instead of renormalizing the whole store.
@@ -1225,11 +1242,11 @@ def _read_db_refresh(db: Path, key: str, strict: bool) -> tuple:
             == memo[2]["counter"]):
         _READ_DB_ROWS[key] = rows
         if _db_stamp(db) != stamp:
-            return ("data", memo[2])
-        memo = ((stamp, memo[2]["counter"], revision), memo[1], memo[2])
+            return ("data", memo[2], rows)
+        memo = ((stamp, memo[2]["counter"], revision), memo[1], memo[2], rows)
         _READ_DB_MEMO[key] = memo
         return ("memo", memo)
-    _normalize_items(items)
+    _normalize_rows(rows)
     _READ_DB_ROWS[key] = rows
     if items:
         max_num = max(int(it.get("number", 0)) for it in items)
@@ -1238,14 +1255,25 @@ def _read_db_refresh(db: Path, key: str, strict: bool) -> tuple:
     data = {"counter": counter, "items": items, "_normalized": True}
     # Only memoize when nothing moved while we were reading.
     if _db_stamp(db) == stamp:
-        memo = ((stamp, counter, revision), None, data)
+        memo = ((stamp, counter, revision), None, data, rows)
         _READ_DB_MEMO[key] = memo
         return ("memo", memo)
-    return ("data", data)
+    return ("data", data, rows)
+
+
+def _normalize_rows(rows: Dict[int, tuple]) -> None:
+    """``_normalize_items`` over a row cache, flagging rows it changed."""
+    def stored(it):
+        return it.get("project"), it.get("seq"), it.get("ref"), it.get("slug")
+    before = [stored(row[1]) for row in rows.values()]
+    _normalize_items([row[1] for row in rows.values()])
+    for (number, row), old in zip(list(rows.items()), before):
+        if stored(row[1]) != old:
+            rows[number] = (row[0], row[1], True)
 
 
 def _read_db_rows(conn: sqlite3.Connection, prev_rows: Dict[int, tuple]) -> Dict[int, tuple]:
-    """{number: (token, parsed item)} in number order, reusing ``prev_rows``.
+    """{number: (token, parsed item, unsaved)} in number order, reusing ``prev_rows``.
 
     With the ``rev`` column (see ``_ensure_rev_schema``) the token is
     ``("rev", rev)`` and only rows whose rev moved are fetched and decoded,
@@ -1267,7 +1295,7 @@ def _read_db_rows(conn: sqlite3.Connection, prev_rows: Dict[int, tuple]) -> Dict
             ):
                 hit = prev_rows.get(number)
                 item = hit[1] if hit is not None and hit[0] == raw else json.loads(raw)
-                rows[number] = (raw, item)
+                rows[number] = (raw, item, bool(hit and hit[1] is item and hit[2]))
             return rows
         stale = []
         for number, rev in revs:
@@ -1276,7 +1304,7 @@ def _read_db_rows(conn: sqlite3.Connection, prev_rows: Dict[int, tuple]) -> Dict
             if hit is not None and hit[0] == token:
                 rows[number] = hit
             else:
-                rows[number] = (token, None)
+                rows[number] = (token, None, False)
                 stale.append(number)
         if stale:
             if len(stale) > len(revs) // 4:
@@ -1291,7 +1319,7 @@ def _read_db_rows(conn: sqlite3.Connection, prev_rows: Dict[int, tuple]) -> Dict
             for number, raw in fetched:
                 row = rows.get(number)
                 if row is not None and row[1] is None:
-                    rows[number] = (row[0], json.loads(raw))
+                    rows[number] = (row[0], json.loads(raw), False)
             if any(rows[n][1] is None for n in stale):
                 raise ValueError("store rows changed during a snapshot read")
         return rows
@@ -1399,6 +1427,7 @@ import threading as _threading
 _STORE_STATS_LOCK = _threading.Lock()
 _STORE_STATS: Dict[str, Any] = {"since": time.time(), "ops": {}, "callers": {}}
 _STORE_STATS_SKIP = frozenset({"_load_unlocked", "_save_unlocked", "_timed_store_op",
+                               "_load_shared_unlocked", "_load_ticket_unlocked",
                                "_mutate", "mutate", "__enter__", "__exit__", "wrapper"})
 
 
@@ -1520,6 +1549,184 @@ def _load_store(*, strict: bool = False, readonly: bool = False) -> Dict[str, An
     return data
 
 
+class _SaveBase:
+    """The stored rows a mutable load started from, so its save can skip
+    everything untouched. ``shared``: items still ARE the row objects (never
+    modify one before ``_own_unlocked``). ``written``: numbers a save through
+    this load already changed; ``rows`` no longer describes those."""
+
+    __slots__ = ("db", "inode", "rows", "shared", "partial", "written")
+
+    def __init__(self, db: Path, rows: Dict[int, tuple], *, shared: bool = False,
+                 partial: bool = False):
+        self.db, self.inode, self.rows = str(db), _inode(db), rows
+        self.shared, self.partial, self.written = shared, partial, set()
+
+
+class _BasedStore(dict):
+    """An ordinary store dict (it serializes like one) plus its ``_SaveBase``."""
+
+    __slots__ = ("base",)
+
+    def __init__(self, data: Dict[str, Any], base: Optional[_SaveBase] = None):
+        super().__init__(data)
+        self.base = base
+
+    def __deepcopy__(self, memo):
+        return _BasedStore(copy.deepcopy(dict(self), memo), self.base)
+
+    def __reduce__(self):
+        return (dict, (dict(self),))  # process-local: a pickled store has no base
+
+
+def _inode(path: Path) -> Any:
+    try:
+        st = path.stat()
+        return st.st_dev, st.st_ino
+    except OSError:
+        return None
+
+
+def _same_item(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+    """Would ``a`` and ``b`` be stored as the same JSON? ``==`` alone reads
+    ``1``, ``1.0`` and ``True`` as equal; live tickets are checked exactly.
+    (Exact bytes for the whole archive would cost more than the save.)"""
+    if a != b:
+        return False
+    if a.get("status") == "closed":
+        return True
+    try:
+        # Version 2 has no object references: bytes depend on values only.
+        return marshal.dumps(a, 2) == marshal.dumps(b, 2)
+    except ValueError:
+        return False
+
+
+def _own_unlocked(data: Dict[str, Any], it: Dict[str, Any]) -> Dict[str, Any]:
+    """A private, writable ``it`` inside ``data`` (``it`` itself unless
+    ``data`` came from ``_load_shared_unlocked`` and still shares it)."""
+    base = getattr(data, "base", None)
+    if base is None or not base.shared:
+        return it
+    row = base.rows.get(int(it.get("number", 0)))
+    if row is None or row[1] is not it:
+        return it
+    mine = pickle.loads(pickle.dumps(it, protocol=pickle.HIGHEST_PROTOCOL))
+    for pos, other in enumerate(data["items"]):
+        if other is it:
+            data["items"][pos] = mine
+            break
+    return mine
+
+
+def _load_partial(db: Path, ident: Any) -> Optional[Dict[str, Any]]:
+    """The rows a one-ticket mutation can read, for a process with no row
+    cache: every unclosed ticket, ``ident``, all duplicate followers and what
+    any of these depend on. None when only the whole store will do."""
+    rows: Dict[int, tuple] = {}
+    refs: set = set()
+
+    def take(cursor) -> None:
+        for number, ref, raw in cursor.fetchall():
+            if number in rows:
+                continue
+            it = json.loads(raw)
+            if not _item_is_normalized(it) or it["ref"] != ref or it.get("number") != number:
+                raise ValueError("row needs whole-store normalization")
+            unsaved = it.get("status") != "closed" and not it.get("slug")
+            if unsaved:
+                it["slug"] = slug_of(it)
+            rows[number] = (None, it, unsaved)
+            refs.add(ref)
+
+    from .dependencies import local_key
+    cols = "SELECT number, ref, item_json FROM items WHERE "
+    try:
+        conn = _connect(db)
+        try:
+            conn.execute("BEGIN")
+            if conn.execute("SELECT 1 FROM items WHERE ref = '' LIMIT 1").fetchone() or conn.execute(
+                    "SELECT 1 FROM items GROUP BY ref HAVING count(*) > 1 LIMIT 1").fetchone():
+                return None
+            take(conn.execute(cols + "status != 'closed'"))
+            take(conn.execute(cols + _FOLLOWER_SQL))
+            if ident is not None:
+                number, upper = _match_key(ident)
+                take(conn.execute(cols + "number = ? OR number IN "
+                                  "(SELECT number FROM items WHERE upper(ref) = ?)", (number, upper)))
+            asked: set = set()
+            while True:
+                wanted = set()
+                for _, it, _ in rows.values():
+                    wanted.update(str(ref) for ref in it.get("blocked_by") or [])
+                    wanted.update((str(it.get("duplicate_of") or ""), group_parent_ref(it),
+                                   _replacement(it)))
+                wanted = {local_key(ref) for ref in wanted} - refs - asked - {""}
+                if not wanted:
+                    break
+                asked |= wanted
+                todo = sorted(wanted)
+                for i in range(0, len(todo), 500):
+                    chunk = todo[i:i + 500]
+                    take(conn.execute(cols + f"ref IN ({','.join('?' * len(chunk))})", chunk))
+            counter = max(int(_meta_get(conn, "counter", "0") or 0),
+                          conn.execute("SELECT max(number) FROM items").fetchone()[0] or 0)
+        finally:
+            conn.close()
+    except (sqlite3.Error, ValueError, AttributeError):
+        return None  # the whole-store path decides, and reports real damage
+    return _BasedStore(
+        {"counter": counter, "items": [rows[n][1] for n in sorted(rows)], "_normalized": True},
+        _SaveBase(db, rows, shared=True, partial=True))
+
+
+def _load_shared_unlocked(ident: Any = None, *, strict: bool = False,
+                          complete: bool = False) -> Dict[str, Any]:
+    """Load for a mutation that changes a few tickets, without copying the store.
+
+    Items are the shared read-only ones: call ``_own_unlocked`` before changing
+    any. New items may be appended. A cold process gets only the rows such a
+    mutation can read (``_load_partial``) unless ``complete``. A legacy JSON
+    store yields an ordinary private copy, for which ``_own_unlocked`` is a
+    no-op. Callers hold the store lock and finish with ``_save_unlocked``.
+    """
+    db = _db_path()
+    if not db.exists():
+        return _load_unlocked(strict=strict)
+    started = time.perf_counter()
+    try:
+        key = str(db)
+        if not complete and key not in _READ_DB_ROWS and key not in _READ_DB_MEMO:
+            data = _load_partial(db, ident)
+            if data is not None:
+                return data
+        with _read_db_lock(key):
+            fresh = _read_db_refresh(db, key, strict)
+        snap, rows = (fresh[1][2], fresh[1][3]) if fresh[0] == "memo" else fresh[1:]
+        snap = snap or _empty_store()
+        return _BasedStore(
+            {"counter": snap["counter"], "items": list(snap["items"]), "_normalized": True},
+            _SaveBase(db, rows, shared=True))
+    finally:
+        _record_store_op("shared_load", time.perf_counter() - started, _store_caller())
+
+
+def _load_ticket_unlocked(ident: Any, *, strict: bool = False,
+                          complete: bool = False) -> Dict[str, Any]:
+    """``_load_shared_unlocked`` with ticket ``ident`` already private.
+
+    Only that ticket may be modified. Plan-group tickets change their relatives
+    in the same write, so they get a private copy of the whole store.
+    """
+    data = _load_shared_unlocked(ident, strict=strict, complete=complete)
+    it = next((i for i in data["items"] if _matches(i, ident)), None)
+    if it is not None:
+        if group_role(it):
+            return _load_unlocked(strict=strict)
+        _own_unlocked(data, it)
+    return data
+
+
 def _save_unlocked(data: Dict[str, Any]) -> None:
     started = time.perf_counter()
     try:
@@ -1531,35 +1738,62 @@ def _save_unlocked(data: Dict[str, Any]) -> None:
 def _save_store(data: Dict[str, Any]) -> None:
     """Persist the store to SQLite, diffing so a mutation writes one row.
 
+    A store loaded from the DB remembers the rows it started from
+    (``_SaveBase``): items equal to them are skipped without reading or
+    serializing anything. The rest, and every item of a store built any other
+    way, are compared with the stored JSON.
+
     First save on a machine (no .db yet) builds the DB from ``data`` — which
     the caller just loaded from the legacy JSON if one existed, so that
     build is the one-time migration. Callers hold ``_FileLock`` (same
     contract as the JSON era), so load→diff→write is race-free."""
+    db = _db_path()
+    base = getattr(data, "base", None)
+    if base is not None and (base.db != str(db) or base.inode != _inode(db)):
+        if base.partial:
+            raise RuntimeError("queue store was replaced during a ticket update; retry")
+        base = None
     for it in data.get("items", []):
+        # Shared rows were given slugs when they were read.
         if it.get("status") != "closed" and not it.get("slug"):
             it["slug"] = slug_of(it)
     _sync_duplicates_unlocked(data)
-    db = _db_path()
     if not db.exists():
         _create_db(db, data)
         return
+    changed, seen = [], set()
+    for it in data.get("items", []):
+        number = int(it.get("number", 0))
+        seen.add(number)
+        row = base.rows.get(number) if base is not None and number not in base.written else None
+        if row is None or row[2] or not (
+                it is row[1] or (not base.shared and _same_item(it, row[1]))):
+            changed.append(it)
     conn = _connect(db)
     try:
         _ensure_schema(conn)
         conn.commit()
         conn.execute("BEGIN IMMEDIATE")
-        existing = dict(conn.execute("SELECT number, item_json FROM items").fetchall())
-        seen = set()
-        for it in data.get("items", []):
+        if base is None:
+            existing = dict(conn.execute("SELECT number, item_json FROM items").fetchall())
+            gone = set(existing) - seen
+        else:
+            existing = {}
+            for it in changed:
+                number = int(it.get("number", 0))
+                found = conn.execute("SELECT item_json FROM items WHERE number = ?",
+                                     (number,)).fetchone()
+                if found:
+                    existing[number] = found[0]
+            gone = set(base.rows) - seen
+        for it in changed:
             row = _item_row(it)
-            seen.add(row[0])
             if existing.get(row[0]) != row[5]:
                 if row[3] == "closed" and row[0] in existing:
                     from .eve_delivery import check_close
                     check_close(db, json.loads(existing[row[0]]), it)
                 conn.execute(_ITEM_UPSERT, row)
                 _index_item(conn, it)
-        gone = set(existing) - seen
         if gone:
             conn.executemany("DELETE FROM items WHERE number = ?", [(n,) for n in gone])
             conn.executemany("DELETE FROM item_events WHERE number = ?", [(n,) for n in gone])
@@ -1576,6 +1810,9 @@ def _save_store(data: Dict[str, Any]) -> None:
         conn.commit()
     finally:
         conn.close()
+    if base is not None:
+        base.written.update(int(it.get("number", 0)) for it in changed)
+        base.written.update(gone)
     # WAL commits land in the -wal sidecar, so the DB file's mtime would go
     # stale; bump it so mtime-watchers (CCC's queue-events SSE) keep working.
     try:
@@ -2614,7 +2851,8 @@ def enqueue(
         refs=[*(blocked_by or []), *(blocked_by_until_closed or [])], transitive=True
     )
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        # Plan-group filings rewrite members; any other only appends a ticket.
+        data = _load_unlocked() if grouped else _load_shared_unlocked(complete=True)
         if dedupe_key:
             existing = next((i for i in data["items"] if i.get("project") == proj
                              and i.get("dedupe_key") == dedupe_key), None)
@@ -2624,7 +2862,7 @@ def enqueue(
                                  and i.get("status") != "closed"), None)
             if existing is not None:
                 _config.restore_queue_for_ticket(existing)
-                return existing
+                return copy.deepcopy(existing)
         saved = _new_item_unlocked(
             data, note=note, text=text, source=source, proj=proj, annotation_id=annotation_id,
             url=url, title=title, selector=selector, screenshot_path=screenshot_path,
@@ -3013,7 +3251,7 @@ def list_items(
 def _set_run_requested(ident: Any, requested: bool, event: str) -> Optional[Dict[str, Any]]:
     """Flip a file-backed ticket's ``run_requested`` flag, recording the event."""
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if _matches(it, ident):
                 if bool(it.get("run_requested", False)) == requested:
@@ -3275,7 +3513,7 @@ def update(ident: Any, **fields: Any) -> Optional[Dict[str, Any]]:
         transitive=True,
     )
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident, complete=True)
         for it in data["items"]:
             if _matches(it, ident):
                 now = _now_iso()
@@ -3494,12 +3732,13 @@ def _refs_index(items: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
     return by_ref
 
 
-def _escalate_stuck_blockers(items: List[Dict[str, Any]],
+def _escalate_stuck_blockers(data: Dict[str, Any],
                              dependencies: Optional[List[Dict[str, Any]]] = None) -> bool:
     """Flag every open ticket whose blocker closed declined/unresolved as
     ``needs_input`` (once per blocker) so it shows under ``wt blocked``
-    instead of silently never being claimed. Mutates ``items``; returns
+    instead of silently never being claimed. Mutates ``data``; returns
     whether anything changed. Caller holds the lock and saves."""
+    items = list(data["items"])
     by_ref = _refs_index(items + (dependencies or []))
     changed = False
     for it in items:
@@ -3519,6 +3758,7 @@ def _escalate_stuck_blockers(items: List[Dict[str, Any]],
             f"the dependency (wt edit --clear-after)?"
         )
         now = _now_iso()
+        it = _own_unlocked(data, it)
         it["needs_input"] = True
         it["block_question"] = question
         it["block_kind"] = "input"
@@ -4097,8 +4337,8 @@ def _claim_next_locked(
     proj = _norm_project(project) if project else None
     dependencies = _dependency_snapshot(project=proj)
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
-        if _escalate_stuck_blockers(data["items"], dependencies):
+        data = _load_shared_unlocked()
+        if _escalate_stuck_blockers(data, dependencies):
             _save_unlocked(data)
         # WT-28: one-ticket-at-a-time re-checked inside the lock (the pre-lock
         # read above can be stale when a resume/affinity claim lands between).
@@ -4111,7 +4351,7 @@ def _claim_next_locked(
         if held_now:
             _raise_claim_refused(held_now, session_id, sb_now[0] if sb_now else None)
         if sb_now:
-            return _handback_unlocked(data, sb_now[0])
+            return _handback_unlocked(data, _own_unlocked(data, sb_now[0]))
         candidates = _claim_candidates(
             data["items"], all_items=data["items"] + dependencies,
             project=proj, lane=lane, shaping=shaping, oldest=oldest,
@@ -4121,7 +4361,7 @@ def _claim_next_locked(
         )
         if not candidates:
             return None
-        item = candidates[0]
+        item = _own_unlocked(data, candidates[0])
         item["status"] = "in_progress"
         item["claimed_by"] = str(session_id)
         item["claimed_machine"] = machine_tag()
@@ -4204,7 +4444,7 @@ def _claim_by_ref_locked(ref: str, session_id: str, session_uuid: str) -> Option
     real_sid = _coerce_session_uuid(session_uuid) or _coerce_session_uuid(session_id)
     dependencies = _dependency_snapshot(ident=ref)
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ref)
         item = next((it for it in data["items"] if it.get("ref") == ref), None)
         if item is None:
             return None
@@ -4414,7 +4654,7 @@ def backfill_session_id(ident: Any, session_id: str) -> Optional[Dict[str, Any]]
     if not real:
         return None
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if _matches(it, ident):
                 if it.get("status") != "in_progress":
@@ -4576,7 +4816,7 @@ def update_status(
             if status_lock._fh is None:
                 raise conditional.Unsupported("source write lock unavailable")
             conditional.check_store_unlocked(_resolve_store_path(), close_contract["expected_store_id"])
-        data = _load_unlocked(strict=conditional is not None)
+        data = _load_ticket_unlocked(ident, strict=conditional is not None, complete=bool(replacement))
         for it in data["items"]:
             if _matches(it, ident):
                 if conditional is not None:
@@ -4876,7 +5116,7 @@ def _plan_update(ident: Any, fn) -> Optional[Dict[str, Any]]:
             it["plan"] = plan
         return github_pipeline.mutate(ident, _gh)
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if _matches(it, ident):
                 plan = dict(it.get("plan") or {})
@@ -5660,7 +5900,7 @@ def _role_target(item: Dict[str, Any], role: str) -> Dict[str, Any]:
         # A parent is never claimed (WT-33): its builder is the claimant of
         # the most recently closed member.
         kids = set(group_children(item))
-        by_ref = {str(i.get("ref")): i for i in _load_unlocked().get("items", [])
+        by_ref = {str(i.get("ref")): i for i in _readonly_items()
                   if i.get("ref") in kids}
         last = sorted((m for m in (by_ref.get(r) for r in kids)
                        if m and m.get("claimed_by")),
@@ -5696,7 +5936,7 @@ def stage_session_update(ident: Any, fn) -> Optional[Dict[str, Any]]:
             it["stage_session"] = ss
         return github_pipeline.mutate(ident, _gh, skip_returns_item=True)
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if _matches(it, ident):
                 ss = dict(it.get("stage_session") or {})
@@ -5729,7 +5969,7 @@ def retry_stage(ident: Any, expected_cycle: int) -> Dict[str, Any]:
           _FileLock(_lock_path()) as queue_lock):
         if any(lock._fh is None for lock in (maintenance_lock, dispatch_lock, queue_lock)):
             raise ValueError("recovery requires exclusive dispatch and queue locks")
-        data = _load_unlocked(strict=True)
+        data = _load_ticket_unlocked(ident, strict=True)
         it = next((i for i in data["items"] if _matches(i, ident)), None)
         if it is None:
             raise ValueError("ticket not found")
@@ -5813,7 +6053,7 @@ def set_verifier_info(ident: Any, info: Dict[str, Any]) -> Optional[Dict[str, An
         from . import github_pipeline
         return github_pipeline.set_verifier(ident, info)
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if _matches(it, ident):
                 it["verifier"] = dict(info)
@@ -5958,7 +6198,7 @@ def accept(ident: Any, by: str = "human", force: bool = False,
         return item
     refused = ""
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if _matches(it, ident) and group_role(it) == "parent":
                 refused = _group_accept_unlocked(data, it, str(by), force, no_proof)
@@ -5983,7 +6223,7 @@ def accept(ident: Any, by: str = "human", force: bool = False,
                 _drop_claim_proc_unlocked(it)
                 it["gate_accepted_by"] = str(by)
                 _append_history(it, "accept", by=_by("human", str(by)), at=now)
-                _escalate_stuck_blockers(data["items"])
+                _escalate_stuck_blockers(data)
                 _save_unlocked(data)
                 item = it
                 break
@@ -6043,7 +6283,7 @@ def verdict(ident: Any, passed: bool, findings: str = "", by: str = "verifier",
         return item
     nxt = ""
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if _matches(it, ident):
                 it["gate_results"] = list(it.get("gate_results") or []) + [entry]
@@ -6097,7 +6337,7 @@ def reject_with(ident: Any, why: str, by_label: str = "human",
             return None
         if item is not None:
             with _FileLock(_lock_path()):
-                data = _load_unlocked()
+                data = _load_ticket_unlocked(ident)
                 for it in data["items"]:
                     if _matches(it, ident):
                         it["resume"] = {"sid": sid, "state": "pending", "at": _now_iso()}
@@ -6108,7 +6348,7 @@ def reject_with(ident: Any, why: str, by_label: str = "human",
         if item is None:
             return None
         with _FileLock(_lock_path()):
-            data = _load_unlocked()
+            data = _load_ticket_unlocked(ident)
             for it in data["items"]:
                 if _matches(it, ident):
                     _append_history(it, "group_reclaim_deferred", by=_by("system"),
@@ -6120,7 +6360,7 @@ def reject_with(ident: Any, why: str, by_label: str = "human",
         if item is None:
             return None
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if _matches(it, ident):
                 it.pop("gate_pending", None)
@@ -6147,7 +6387,7 @@ def set_resume_state(ident: Any, sid: str, state: str, transport: str = "",
     ticket's ``resume.outbox_id`` is that row. Creates the record when absent
     (``wt reopen --resume`` / answers have no reject stamp)."""
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if not _matches(it, ident):
                 continue
@@ -6281,7 +6521,12 @@ def _sync_duplicates_unlocked(data: Dict[str, Any],
     supplies a fresh read of it as ``remote`` (WT-191).
     """
     by_ref = _refs_index(data.get("items", []))
-    for it in data.get("items", []):
+
+    def own(it):
+        mine = by_ref[str(it.get("ref"))] = _own_unlocked(data, it)
+        return mine
+
+    for it in list(data.get("items", [])):
         ref = it.get("duplicate_of")
         if not ref:
             continue
@@ -6306,6 +6551,7 @@ def _sync_duplicates_unlocked(data: Dict[str, Any],
                 and not original.get("gate_pending") and not complete):
             # A terminal unverified close cannot ever satisfy this wait.
             # Release independent work, retaining ALL inherited gate requirements.
+            it = own(it)
             it.pop("duplicate_of", None)
             it["duplicate_result"] = dict(snapshot, released=True)
             it["gates"] = required
@@ -6328,6 +6574,7 @@ def _sync_duplicates_unlocked(data: Dict[str, Any],
         target_status = "closed" if complete else "open"
         if it.get("duplicate_result") == snapshot and it.get("status") == target_status:
             continue
+        it = own(it)
         now = _now_iso()
         it["duplicate_result"] = snapshot
         it["status"] = target_status
@@ -6636,8 +6883,8 @@ def close(
             pass
         try:
             with _FileLock(_lock_path()):
-                data = _load_unlocked()
-                if _escalate_stuck_blockers(data["items"]):
+                data = _load_shared_unlocked()
+                if _escalate_stuck_blockers(data):
                     _save_unlocked(data)
         except Exception:  # noqa: BLE001 - claim_next re-runs this sweep anyway
             pass
@@ -6746,7 +6993,7 @@ def _group_lookup(ref: str, by_ref: Optional[Dict[str, Dict[str, Any]]]) -> Opti
         return None
     if by_ref is not None and ref in by_ref:
         return by_ref[ref]
-    for it in _load_unlocked().get("items", []):
+    for it in _readonly_items():
         if it.get("ref") == ref:
             return it
     return None
@@ -6985,7 +7232,7 @@ def stage_retired_done(ident: Any, worker_id: str, outcome: str) -> Optional[Dic
                             reason=hit[0].get("reason"))
         return github_pipeline.mutate(ident, _gh)
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if not _matches(it, ident):
                 continue
@@ -7233,7 +7480,7 @@ def _group_close_unlocked(data: Dict[str, Any], parent: Dict[str, Any], *, force
                     forced=True if forced else None,
                     proof="none" if integ.get("proof") == "none" else "proven",
                     commit=str((parent.get("resolution") or {}).get("commit") or ""))
-    _escalate_stuck_blockers(data["items"])
+    _escalate_stuck_blockers(data)
     return ""
 
 
@@ -7293,7 +7540,7 @@ def _group_due_for(item: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
         return []
     try:
         with _FileLock(_lock_path()):
-            return [p for p in _group_due_unlocked(_load_unlocked()["items"])
+            return [p for p in _group_due_unlocked(_readonly_items())
                     if str(p.get("ref")) == pref]
     except Exception:  # noqa: BLE001 - the daemon tick finds it anyway
         return []
@@ -7301,7 +7548,7 @@ def _group_due_for(item: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 def group_due_refs() -> List[str]:
     with _FileLock(_lock_path()):
-        return [str(p.get("ref")) for p in _group_due_unlocked(_load_unlocked()["items"])]
+        return [str(p.get("ref")) for p in _group_due_unlocked(_readonly_items())]
 
 
 def group_sweep(only_ref: str = "") -> List[Tuple[str, str]]:
@@ -8026,7 +8273,7 @@ def assessment_mark_due(ident: Any) -> Optional[Dict[str, Any]]:
     """Best-effort: flag a freshly closed ticket ``due`` (idempotent)."""
     try:
         with _FileLock(_lock_path()):
-            data = _load_unlocked()
+            data = _load_ticket_unlocked(ident)
             for it in data["items"]:
                 if _matches(it, ident):
                     if not assessment_due(it):
@@ -8087,7 +8334,7 @@ def _assessment_update(ident: Any, fn) -> Optional[Dict[str, Any]]:
     """Run ``fn(item, assessment_dict)`` under the store lock; one save. ``fn``
     returning ``"skip"`` leaves the store untouched."""
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if _matches(it, ident):
                 a = dict(it.get("assessment") or {})
@@ -8521,7 +8768,7 @@ def _release_with_reservation(ident: Any, reserve_for: str, reserve_session: str
     (``_release_claim_to_open_unlocked``), then write a fresh ``affinity``
     reservation (``_write_pending_answer_unlocked``) so the two never race."""
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if not _matches(it, ident):
                 continue
@@ -8686,7 +8933,7 @@ def reopen_and_claim(
     with _FileLock(_lock_path()) as reopen_lock:
         if client_close is not None and reopen_lock._fh is None:
             raise ValueError("source write lock unavailable")
-        data = _load_unlocked(strict=client_close is not None)
+        data = _load_ticket_unlocked(ident, strict=client_close is not None)
         for it in data["items"]:
             if not _matches(it, ident):
                 continue
@@ -8868,7 +9115,7 @@ def ack_resolution(
                 f"{', '.join(RESOLUTION_LIST_FIELDS)}"
             )
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if not _matches(it, ident):
                 continue
@@ -9100,7 +9347,7 @@ def sent_back_claims(project: Optional[str] = None) -> List[Dict[str, Any]]:
     if not any(_sent_back_waiting(it, proj) for it in _readonly_items()):
         return out
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_shared_unlocked()
         dirty = False
         for it in data["items"]:
             sb = it.get("sent_back")
@@ -9113,10 +9360,10 @@ def sent_back_claims(project: Optional[str] = None) -> List[Dict[str, Any]]:
                 continue
             prog = _sent_back_progress(it)
             if prog:
-                sb["progress_at"] = prog
+                _own_unlocked(data, it)["sent_back"]["progress_at"] = prog
                 dirty = True
                 continue
-            out.append(dict(it))
+            out.append(copy.deepcopy(it))
         if dirty:
             _save_unlocked(data)
     return out
@@ -9130,7 +9377,7 @@ def release_stalled_sent_back(now: Optional[float] = None) -> List[Dict[str, Any
     if not any(_sent_back_waiting(it) for it in _readonly_items()):
         return released
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_shared_unlocked()
         dirty = False
         for it in data["items"]:
             sb = it.get("sent_back")
@@ -9141,12 +9388,14 @@ def release_stalled_sent_back(now: Optional[float] = None) -> List[Dict[str, Any
                 continue
             prog = _sent_back_progress(it)
             if prog:
-                sb["progress_at"] = prog
+                _own_unlocked(data, it)["sent_back"]["progress_at"] = prog
                 dirty = True
                 continue
             dl = _sent_back_deadline(it, _sent_back_minutes(it))
             if not dl or now_ts < dl:
                 continue
+            it = _own_unlocked(data, it)
+            sb = it["sent_back"]
             at = _now_iso()
             reason = (f"sent back {_age_min(sb.get('at'), now_ts)}m ago with no progress; "
                       f"released from {it.get('claimed_by') or sb.get('worker_id') or '?'}")
@@ -9406,7 +9655,7 @@ def recover_claim(ident: Any, *, expect: Dict[str, Any], action: str, reason: st
     # before locking, then combine them with the current local records.
     dependencies = _dependency_snapshot(ident=ident) if expect.get("fingerprint") else []
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if not _matches(it, ident):
                 continue
@@ -9442,8 +9691,8 @@ def escalate_stuck_blockers() -> bool:
     (the backstop's system_op for ``dep.stuck``; claims run it too)."""
     dependencies = _dependency_snapshot()
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
-        if _escalate_stuck_blockers(data["items"], dependencies):
+        data = _load_shared_unlocked()
+        if _escalate_stuck_blockers(data, dependencies):
             _save_unlocked(data)
             return True
     return False
@@ -9784,7 +10033,7 @@ def _pa_cas(ident: Any, gen: int, expect_state: Any, expect_status: Any, mutate)
         from . import github_pipeline   # WT-32b: GitHub tickets CAS in the sidecar
         return github_pipeline.pa_cas(ident, gen, states, statuses, mutate)
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if not _matches(it, ident):
                 continue
@@ -9832,7 +10081,7 @@ def resume_claim(ident: Any, gen: int) -> Optional[Dict[str, Any]]:
                                        _project_from_ident(ident)))
         return github_pipeline.resume_claim(ident, gen, _held)
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if not _matches(it, ident):
                 continue
@@ -9940,7 +10189,7 @@ def mark_park_retention_expired(ident: Any) -> bool:
                for it in _readonly_items()):
         return False
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if _matches(it, ident):
                 pk = it.get("parked")
@@ -9960,36 +10209,49 @@ def pa_bump_attempts(ident: Any, gen: int, state: str) -> Optional[Dict[str, Any
     return _pa_cas(ident, gen, state, ("in_progress",), _mut)
 
 
+def _legacy_block_candidate(it: Dict[str, Any], proj: Optional[str], github: set) -> bool:
+    """A local ticket a worker blocked the old way (``in_progress`` +
+    ``needs_input``) that no stage or plan owns. Read-only."""
+    if it.get("status") != "in_progress" or not it.get("needs_input"):
+        return False
+    if proj and it.get("project") != proj:
+        return False
+    if _norm_project(it.get("project") or "") in github:
+        return False
+    if not it.get("claimed_by") or (it.get("stage_session") or {}).get("escalated"):
+        return False
+    if (it.get("plan") or {}).get("status") == "blocked" or _plan_active_unlocked(it):
+        return False
+    last = next((h for h in reversed(it.get("history") or [])
+                 if h.get("event") == "block"), None)
+    return bool(last) and (last.get("by") or {}).get("kind") == "worker"
+
+
 def migrate_legacy_blocks(queue: Optional[str] = None, dry_run: bool = False) -> List[str]:
     """Park tickets blocked the old way (``in_progress`` + ``needs_input`` held
     by a worker). Local queues only; idempotent. Returns the refs selected."""
     proj = _norm_project(queue) if queue else None
     picked: List[str] = []
-    if not any(it.get("status") == "in_progress" and it.get("needs_input")
-               and (not proj or it.get("project") == proj) for it in _readonly_items()):
+    # The prescan must apply every rule: a ticket that only looks legacy (a
+    # stage escalation, a system block) stays that way for days, and each tick
+    # would copy the whole store for it.
+    waiting = [it for it in _readonly_items()
+               if it.get("status") == "in_progress" and it.get("needs_input")]
+    if not waiting:
+        return picked
+    github = set(_github_projects())
+    if not any(_legacy_block_candidate(it, proj, github) for it in waiting):
         return picked
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
-        github = set(_github_projects())
-        for it in data["items"]:
-            if it.get("status") != "in_progress" or not it.get("needs_input"):
-                continue
-            if proj and it.get("project") != proj:
-                continue
-            if _norm_project(it.get("project") or "") in github:
+        data = _load_shared_unlocked()
+        for it in list(data["items"]):
+            if not _legacy_block_candidate(it, proj, github):
                 continue
             claimant = str(it.get("claimed_by") or "")
-            if not claimant or (it.get("stage_session") or {}).get("escalated"):
-                continue
-            if (it.get("plan") or {}).get("status") == "blocked" or _plan_active_unlocked(it):
-                continue
-            last = next((h for h in reversed(it.get("history") or [])
-                         if h.get("event") == "block"), None)
-            if not last or (last.get("by") or {}).get("kind") != "worker":
-                continue
             picked.append(str(it.get("ref")))
             if dry_run:
                 continue
+            it = _own_unlocked(data, it)
             _park_unlocked(it, claimant, str(it.get("claimed_session_id") or ""),
                            str(it.get("claimed_machine") or ""),
                            str(it.get("blocked_at") or _now_iso()), _by("system"),
@@ -10184,7 +10446,7 @@ def block(
             )
         return item
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if _matches(it, ident):
                 _refuse_closed_block(it, ident, origin)
@@ -10297,7 +10559,7 @@ def set_wait(ident: Any, on: str, actor: str = "", ref: str = "", note: str = ""
                  queue=item.get("project", ""))
         return item
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if _matches(it, ident):
                 if not it.get("needs_input") or it.get("status") == "closed":
@@ -10412,7 +10674,7 @@ def _answer_impl(ident: Any, text: str, session_id: str = "", *, by_kind: str = 
             raise conditional.Unsupported("source write lock unavailable")
         if answer_contract is not None:
             conditional.check_store_unlocked(_resolve_store_path(), answer_contract["expected_store_id"])
-        data = _load_unlocked(strict=local_only)
+        data = _load_ticket_unlocked(ident, strict=local_only)
         for it in data["items"]:
             if _matches(it, ident):
                 if answer_contract is not None:
@@ -10566,7 +10828,7 @@ def auto_answer(ident: Any, text: str, *, expect_blocked_at: str, decision: Dict
         _log("AUTO_DECISION", f"{cur.get('ref', '?')} — {_clip(text, 200)}", queue=cur.get("project", ""))
         return item
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if not _matches(it, ident):
                 continue
@@ -10604,7 +10866,7 @@ def note_auto_decline(ident: Any, reasons: str, *, expect_blocked_at: str, match
         _gh_history(ident, "auto_decision_declined", text=reasons, matched=matched, policy_hash=policy_hash)
         return get(ident)
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if _matches(it, ident) and it.get("blocked_at") == expect_blocked_at and it.get("needs_input"):
                 now = _now_iso()
@@ -10705,7 +10967,7 @@ def record_block_proposal(ident: Any, proposal: Dict[str, Any], *, expect_blocke
         _proposal_store({"blocked_at": expect_blocked_at, "proposal": dict(proposal)}, str(cur.get("ref") or ident))
         return cur
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if _matches(it, ident) and it.get("blocked_at") == expect_blocked_at:
                 it["block_proposal"] = dict(proposal)
@@ -10727,7 +10989,7 @@ def note_auto_eligible(ident: Any, *, expect_blocked_at: str, checks: List[Dict[
         _gh_history(ident, "auto_decision_eligible", **fields)
         return get(ident)
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if _matches(it, ident) and it.get("blocked_at") == expect_blocked_at and it.get("needs_input"):
                 if _ELIGIBLE_TAG not in str(it.get("block_question") or ""):
@@ -10845,7 +11107,7 @@ def await_release(ident: Any, session_id: str, wait: Dict[str, Any],
     else:
         item = None
         with _FileLock(_lock_path()):
-            data = _load_unlocked()
+            data = _load_ticket_unlocked(ident)
             for it in data["items"]:
                 if not _matches(it, ident):
                     continue
@@ -10902,7 +11164,7 @@ def mark_release_sweep(ident: Any, wait: Dict[str, Any], *, event: Dict[str, Any
     if backend is not None:
         return backend.mark_release_sweep(ident, wait, event=event, sweep=sweep)
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if not _matches(it, ident):
                 continue
@@ -10944,7 +11206,7 @@ def gate_ack(
     the go-signal to the parked worker is the CLI/CCC layer's job (same
     steer/resume path as ``wt answer``); this function only owns state."""
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if not _matches(it, ident):
                 continue
@@ -10989,7 +11251,7 @@ def gate_nack(
                          "is not being built")
     if close:
         with _FileLock(_lock_path()):
-            data = _load_unlocked()
+            data = _load_ticket_unlocked(ident)
             for it in data["items"]:
                 if _matches(it, ident):
                     _require_rationale_block(it, ident)
@@ -11013,7 +11275,7 @@ def gate_nack(
             force=True, declined=True,
         )
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if not _matches(it, ident):
                 continue
@@ -11074,7 +11336,7 @@ def comment_many(ident: Any, texts: List[str], by: str = "human",
         return item
     actor_kind = by if by in ("worker", "human", "system") else "human"
     with _FileLock(_lock_path()):
-        data = _load_unlocked()
+        data = _load_ticket_unlocked(ident)
         for it in data["items"]:
             if _matches(it, ident):
                 now = _now_iso()

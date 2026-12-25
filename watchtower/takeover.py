@@ -488,12 +488,15 @@ def answer_unlocked(it, text, now):
 
 def _update(ref, generation, fn):
     with q._FileLock(q._lock_path()):
-        data=q._load_unlocked(strict=True)
+        data=q._load_ticket_unlocked(ref,strict=True)
         it=next((i for i in data['items'] if i['ref']==ref),None)
         if not it or it.get('supervision',{}).get('generation') != generation:
             return None
+        before=q._canon(it)
         fn(it,it['supervision'])
-        q._save_unlocked(data)
+        # Most ticks of a supervised ticket observe nothing new.
+        if q._canon(it) != before:
+            q._save_unlocked(data)
         return copy.deepcopy(it)
 
 

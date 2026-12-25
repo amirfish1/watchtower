@@ -71,7 +71,7 @@ def _transition(ref, token, state, *, now):
             backend._edit_body(item, body, meta)
             return item if accepted else None
     with q._FileLock(q._lock_path()):
-        data = q._load_unlocked()
+        data = q._load_ticket_unlocked(ref)
         item = next((it for it in data['items'] if q._matches(it, ref)), None)
         if not item:
             return None

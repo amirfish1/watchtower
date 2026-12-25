@@ -424,6 +424,7 @@ def test_store_without_rev_column_reads_and_upgrades(wt):
     with conn:
         for name in wt.q._REV_TRIGGERS:
             conn.execute(f"DROP TRIGGER {name}")
+        conn.execute("DROP INDEX idx_items_rev")
         conn.execute("ALTER TABLE items DROP COLUMN rev")
     conn.close()
     wt.q._READ_DB_MEMO.clear()

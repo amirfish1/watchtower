@@ -255,8 +255,23 @@ def local_snapshot(*, project=None, ident=None, session_id=None, refs=None, fres
     from . import queue as q
     if refs is not None and not refs:
         return []
-    data = q._load_unlocked(readonly=True)
-    items = data.get("items", [])
+    items = None
+    if session_id is None:
+        # A one-shot process reads just these tickets; ``resolve`` looks up
+        # each blocker it needs by ref.
+        where, params = "0", ()
+        if ident is not None:
+            number, upper = q._match_key(ident)
+            where, params = ("number = ? OR number IN (SELECT number FROM items "
+                             "WHERE upper(ref) = ?)"), (number, upper)
+        elif project:
+            where, params = "project = ? AND status != 'closed'", (project,)
+        elif refs is None:
+            where = "status != 'closed'"
+        items = q._cold_db_query(f"SELECT item_json FROM items WHERE {where} ORDER BY number", params)
+    data = {} if items is not None else q._load_unlocked(readonly=True)
+    if items is None:
+        items = data.get("items", [])
     view = q._memo_view(data, "project") if project else None
     selected = [it for it in (items if view is None else view.get(project, ()))
                 if (not project or it.get("project") == project)
