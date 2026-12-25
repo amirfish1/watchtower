@@ -190,7 +190,7 @@ def _ticket_counts(items: List[Dict[str, Any]]) -> Dict[str, List[int]]:
     return counts
 
 
-BLOCKED_CACHE_TTL_S = 5.0
+BLOCKED_CACHE_TTL_S = 15.0
 _blocked_cache: Dict[str, Any] = {"at": 0.0, "payload": None}
 _blocked_compute = threading.Lock()
 

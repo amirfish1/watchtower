@@ -34,6 +34,12 @@ def _lock():
 
 def _items():
     # Read-only callers: mutations reload through _update (WT-113).
+    cold = q._cold_db_query(
+        'SELECT item_json FROM items WHERE instr(item_json, \'"supervision"\') > 0 ORDER BY number',
+        strict=True,
+    )
+    if cold is not None:
+        return cold
     return q._load_unlocked(strict=True, readonly=True).get('items', [])
 
 

@@ -1055,6 +1055,60 @@ def _db_stamp(db: Path) -> tuple:
     return tuple(stamp)
 
 
+def _item_is_normalized(it: Dict[str, Any]) -> bool:
+    proj = it.get("project")
+    if not isinstance(proj, str) or not proj:
+        return False
+    try:
+        seq = int(it.get("seq") or 0)
+    except (TypeError, ValueError):
+        return False
+    return seq > 0 and it.get("ref") == f"{proj}-{seq}"
+
+
+def _cold_db_query(
+    sql: str,
+    params: tuple = (),
+    *,
+    strict: bool = False,
+) -> Optional[List[Dict[str, Any]]]:
+    """Run an indexed SQLite query when this process has no warm row cache.
+
+    Cold CLI invocations (``wt find``, ``wt ls -q``, ``wt blocked``,
+    ``wt takeover status``) otherwise parse every archived row (~96% closed)
+    from scratch. Long-lived processes with a warm ``_READ_DB_ROWS`` cache keep
+    using the in-memory memo. Returns ``None`` to fall back to
+    ``_load_unlocked`` when no SQLite store exists, the cache is warm, or an
+    unnormalized row requires full-store sequence assignment.
+    """
+    db = _db_path()
+    key = str(db)
+    if key in _READ_DB_ROWS or key in _READ_DB_MEMO or not db.exists():
+        return None
+    try:
+        conn = _connect(db)
+        try:
+            conn.execute("BEGIN")
+            if conn.execute("SELECT 1 FROM items WHERE ref = '' LIMIT 1").fetchone() is not None:
+                return None
+            raw_rows = conn.execute(sql, params).fetchall()
+        finally:
+            conn.close()
+        out: List[Dict[str, Any]] = []
+        for (raw,) in raw_rows:
+            it = json.loads(raw)
+            if not isinstance(it, dict) or not _item_is_normalized(it):
+                return None
+            if it.get("status") != "closed" and not it.get("slug"):
+                it["slug"] = slug_of(it)
+            out.append(it)
+        return out
+    except (sqlite3.Error, ValueError, json.JSONDecodeError):
+        if strict:
+            raise
+        return None
+
+
 def _read_db(db: Path, *, strict: bool = False, readonly: bool = False) -> Dict[str, Any]:
     # A reconcile tick loads the whole store ~60 times; parsing ~6000 rows of
     # JSON each time dominated it. Keep the parsed store as a pickle keyed by
@@ -2807,14 +2861,39 @@ def list_items(
     # Scoped readers need private results, not a private copy of every queue's
     # archive. The normalized memo is immutable to this filtering operation.
     scoped = bool(project or status or lane or needs_owner)
-    data = _load_unlocked(strict=strict or raise_on_error,
-                          **({"readonly": True} if blocked_only or scoped or readonly else {}))
-    items = data.get("items", [])
-    if readonly and not (blocked_only or scoped):
-        items = list(items)  # GitHub rows are appended below; never to the memo
-    if blocked_only:
-        import copy
-        items = [copy.deepcopy(it) for it in items if _is_blocked(it)]
+    cold_rows = None
+    if project or status or blocked_only:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if project:
+            clauses.append("project = ?")
+            params.append(_norm_project(project))
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        if blocked_only:
+            clauses.append(
+                "(status = ? OR (instr(item_json, '\"needs_input\"') > 0"
+                " AND instr(item_json, '\"needs_input\":false') = 0"
+                " AND instr(item_json, '\"needs_input\":null') = 0))"
+            )
+            params.append(PARKED_STATUS)
+        cold_rows = _cold_db_query(
+            "SELECT item_json FROM items WHERE " + " AND ".join(clauses) + " ORDER BY number",
+            tuple(params),
+            strict=strict or raise_on_error,
+        )
+    if cold_rows is not None:
+        items = [it for it in cold_rows if _is_blocked(it)] if blocked_only else cold_rows
+    else:
+        data = _load_unlocked(strict=strict or raise_on_error,
+                              **({"readonly": True} if blocked_only or scoped or readonly else {}))
+        items = data.get("items", [])
+        if readonly and not (blocked_only or scoped):
+            items = list(items)  # GitHub rows are appended below; never to the memo
+        if blocked_only:
+            import copy
+            items = [copy.deepcopy(it) for it in items if _is_blocked(it)]
     github_projects = set(_github_projects()) if not project else set()
     if github_projects:
         items = [
@@ -2830,7 +2909,7 @@ def list_items(
         items = [it for it in items if it.get("project") == proj]
     if needs_owner:
         items = [it for it in items if ticket_needs_owner(it)]
-    if scoped and not blocked_only and not readonly:
+    if cold_rows is None and scoped and not blocked_only and not readonly:
         import copy
         items = copy.deepcopy(items)
     if not project:
@@ -2991,6 +3070,27 @@ def get(ident: Any) -> Optional[Dict[str, Any]]:
     backend = _github_backend_for_project(_project_from_ident(ident))
     if backend is not None:
         return backend.get(ident)
+    number, upper = _match_key(ident)
+    if number is not None:
+        rows = _cold_db_query(
+            "SELECT item_json FROM items WHERE number = ? OR ref = ? ORDER BY number LIMIT 1",
+            (number, upper),
+        )
+    else:
+        rows = _cold_db_query(
+            "SELECT item_json FROM items WHERE ref = ? ORDER BY number LIMIT 1",
+            (upper,),
+        )
+        if rows == []:
+            rows = _cold_db_query(
+                "SELECT item_json FROM items WHERE UPPER(ref) = ? ORDER BY number LIMIT 1",
+                (upper,),
+            )
+    if rows is not None:
+        if not rows:
+            return None
+        from . import usage
+        return usage.attach(rows[0])
     for it in _load_unlocked(readonly=True).get("items", []):
         if _matches(it, ident):
             import copy

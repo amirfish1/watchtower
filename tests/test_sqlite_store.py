@@ -434,3 +434,46 @@ def test_store_without_rev_column_reads_and_upgrades(wt):
     assert "rev" in {r[1] for r in conn.execute("PRAGMA table_info(items)")}
     conn.close()
     assert [it["note"] for it in wt.q._load_unlocked(readonly=True)["items"]] == ["one", "two"]
+
+
+def test_cold_sqlite_queries_skip_closed_archive_decode(wt, monkeypatch):
+    from watchtower import takeover
+
+    for i in range(40):
+        closed = wt.q.enqueue(project="ARCH", note=f"archived {i}")
+        wt.q.close(closed["ref"], resolution="done", force=True)
+    open_item = wt.q.enqueue(project="LIVE", note="active work")
+    blocked_item = wt.q.enqueue(project="LIVE", note="needs decision")
+    wt.q.block(blocked_item["ref"], question="Proceed?", force=True)
+
+    def clear_warm_caches():
+        wt.q._READ_DB_MEMO.clear()
+        wt.q._READ_DB_ROWS.clear()
+
+    real_loads = json.loads
+    decoded = []
+    monkeypatch.setattr(wt.q.json, "loads", lambda s, *a, **kw: decoded.append(1) or real_loads(s, *a, **kw))
+
+    clear_warm_caches()
+    decoded.clear()
+    got = wt.q.get(f"{open_item['ref'].lower()}:stale-slug")
+    assert got is not None and got["ref"] == open_item["ref"]
+    assert len(decoded) == 1
+    assert wt.q.get("LIVE-999") is None
+
+    clear_warm_caches()
+    decoded.clear()
+    live_rows = wt.q.list_items(project="LIVE")
+    assert {r["ref"] for r in live_rows} == {open_item["ref"], blocked_item["ref"]}
+    assert len(decoded) == 2
+
+    clear_warm_caches()
+    decoded.clear()
+    blocked_rows = wt.q.list_blocked()
+    assert [r["ref"] for r in blocked_rows] == [blocked_item["ref"]]
+    assert len(decoded) == 1
+
+    clear_warm_caches()
+    decoded.clear()
+    assert takeover.status_all()["supervisions"] == []
+    assert len(decoded) == 0
