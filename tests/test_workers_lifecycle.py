@@ -2947,6 +2947,116 @@ def test_reap_released_workers_sigterms_past_ttl(wt):
             pass
 
 
+@pytest.fixture
+def run_worker(wt, monkeypatch):
+    """A worker launched by `wt run` with no service: a real child process,
+    one ticket finished, its turn over. Never told to stop."""
+    monkeypatch.setenv("WATCHTOWER_DAEMON_PID", str(wt.tmp / "no-daemon.pid"))
+    wt.config.set_auto_drain("Q", False)
+    proc = subprocess.Popen(["sleep", "30"])
+    log = wt.tmp / "q-run.log"
+    log.write_text('{"type":"result"}\n')
+    wt.workers.record_worker(proc.pid, "Q", "claude", "q-run", str(wt.tmp),
+                             str(log), fifo="stdin.fifo")
+    wt.workers.note_ticket_done("q-run")
+
+    def patch(**fields):
+        with wt.workers._WorkersFileLock():
+            data = wt.workers._load()
+            data["workers"][0].update(fields)
+            wt.workers._save(data)
+
+    def end(*steps):
+        """Run the helper; step N happens during its Nth wait. Returns its
+        result and, per wait, (seconds asked for, process alive)."""
+        real_sleep, seen = time.sleep, []
+
+        def step(seconds):
+            seen.append((seconds, wt.workers._pid_alive(proc.pid)))
+            if len(seen) <= len(steps):
+                steps[len(seen) - 1]()
+            assert len(seen) < 60, "the helper never finished"
+            real_sleep(0.05)
+        with monkeypatch.context() as m:
+            m.setattr(wt.workers.time, "sleep", step)
+            result = wt.workers.end_unserviced_worker(
+                "q-run", quiet_s=0, poll_s=1, held_poll_s=9)
+        return result, seen
+    yield SimpleNamespace(proc=proc, log=log, patch=patch, end=end,
+                          alive=lambda: wt.workers._pid_alive(proc.pid))
+    proc.kill()
+    proc.wait()
+
+
+def test_unserviced_worker_ends_after_its_turn_without_a_stop(wt, run_worker):
+    """WT-197: the agent need not claim again to be told to stop; seen live,
+    one finished without that claim and stayed open."""
+    run_worker.log.write_text('{"type":"assistant"}\n')
+    result, seen = run_worker.end(
+        lambda: run_worker.log.write_text('{"type":"result"}\n'))
+    assert result == "gone" and not run_worker.alive()
+    assert seen[:2] == [(1, True), (1, True)]  # open turn, then detached first
+
+
+def test_unserviced_worker_marked_rebound_by_its_first_claim_still_ends(wt, run_worker):
+    run_worker.patch(rebound_at="2026-12-25T00:00:00Z")
+    assert run_worker.end()[0] == "gone" and not run_worker.alive()
+
+
+def test_unserviced_helper_spares_continued_and_serviced_workers(
+    wt, run_worker, monkeypatch,
+):
+    run_worker.patch(launched_pid=1)  # continued under a pid we did not launch
+    assert run_worker.end()[0] == "gone" and run_worker.alive()
+    run_worker.patch(launched_pid=run_worker.proc.pid)
+    from watchtower import stages
+    monkeypatch.setattr(stages, "daemon_running", lambda: True)
+    assert run_worker.end()[0] == "service" and run_worker.alive()
+
+
+@pytest.mark.parametrize("origin", ["system", "worker"])
+def test_unserviced_worker_keeps_a_question_for_an_hour_of_silence(
+    wt, run_worker, monkeypatch, origin,
+):
+    """Held as a claim (GitHub queues) or parked (local): either way it waits,
+    and the question outlives the process."""
+    item = wt.q.enqueue(project="Q", note="needs a decision")
+    wt.q.claim_by_ref(item["ref"], "q-run")
+    wt.q.block(item["ref"], "q-run", "Which option?", "Investigated", origin=origin)
+    old = time.time() - wt.workers.RELEASED_TTL_S - 60
+
+    def an_hour_passes():
+        os.utime(run_worker.log, (old, old))
+        monkeypatch.setenv("WATCHTOWER_PARK_GRACE_S", "0")  # the park aged too
+    result, seen = run_worker.end(lambda: None, an_hour_passes)
+    assert result == "gone" and not run_worker.alive()
+    assert seen[:2] == [(9, True), (9, True)]
+    after = wt.q.get(item["ref"])
+    assert after["needs_input"] and after["block_question"] == "Which option?"
+
+
+def test_unserviced_run_not_over_while_starting_or_draining(wt, run_worker):
+    row = wt.workers._load()["workers"][0]
+    assert wt.workers._run_is_over(row)
+    assert not wt.workers._run_is_over(dict(row, tickets_done=0))
+    wt.config.set_auto_drain("Q", True)
+    assert not wt.workers._run_is_over(row)
+    assert wt.workers._run_is_over(dict(row, released_at="2026-12-25T00:00:00Z"))
+
+
+@pytest.mark.parametrize("service", [False, True])
+def test_launch_leaves_a_helper_only_without_a_service(wt, monkeypatch, service):
+    from watchtower import stages
+    monkeypatch.setenv("WATCHTOWER_UNSERVICED_EXIT", "on")
+    monkeypatch.setattr(stages, "daemon_running", lambda: service)
+    launched = []
+    monkeypatch.setattr(wt.workers.subprocess, "Popen",
+                        lambda argv, **kw: launched.append((argv, kw)))
+    assert wt.workers.watch_unserviced_worker("q-run") is not service
+    assert [a[-1] for a, _ in launched] == ([] if service else ["q-run"])
+    assert all(kw["start_new_session"] for _, kw in launched)
+
+
 def test_reap_released_workers_signals_duplicate_rows_once(wt):
     """Two registry rows for one worker/pid must yield one SIGTERM and one
     action (the activity log showed every GC_RELEASED line twice)."""

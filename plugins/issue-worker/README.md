@@ -71,9 +71,12 @@ WatchTower queue.
 - **On a private repo, "Automatic fixing: on"** works through every open issue, including the
   ones already waiting. It also starts WatchTower's background service, which keeps
   running after you close Claude. `wt stop` stops it.
-- **A finished agent's process stays open for a while**, idle: about 200 MB of memory and no
-  tokens. WatchTower's service (`wt start`) closes it after 30 minutes. Without the service it
-  stays until a later Fix or until you end it.
+- **A finished agent closes by itself** about a minute after its last message. With
+  WatchTower's service running (`wt start`), it stays ready for more work and the service
+  closes it later. An agent waiting for your answer stays open for an hour, idle:
+  about 200 MB of memory and no tokens. If it has closed by then, your answer starts it
+  again where it left off. The service passes your answers on, so run `wt start` if an
+  answered agent does not continue.
 - Agents use your Claude plan, one at a time. Their questions and results are posted as
   comments on the issue.
 

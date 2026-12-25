@@ -234,6 +234,24 @@ window. `GC_RELEASED` records the action, signal scope and release age;
 whose workers are gone. This bounds released-worker lifetime; active staffing
 continues to use each queue's desired worker count.
 
+### Without a service (WT-197)
+
+Garbage collection runs in the service's reconcile pass. When a FIFO worker is
+launched and no service is running, `watch_unserviced_worker()` also starts a
+small detached helper for that one process. On a queue that is not
+auto-draining it ends the worker once it has finished a ticket, holds none, its
+turn has ended and its output has been quiet for 60 seconds. This does not
+depend on the agent claiming again and being told to stop. On an auto-draining
+queue it acts only on a worker that was released.
+
+A worker with an unanswered question, or a turn that never ends, is kept until
+it has been silent for `WATCHTOWER_RELEASED_TTL_S` (one hour). Answering
+restarts that clock. An answer after the process ended resumes the session by
+id, but `wt answer` only records it: the service delivers it, so it waits until
+one runs. That was already so for a live worker. The helper stops watching if a service starts, and never touches a
+continued session, which may be someone's terminal.
+`WATCHTOWER_UNSERVICED_EXIT=off` disables it.
+
 ### Context recycle (claim-time)
 
 `wt claim` answers `{"stop": true, "reason": "context_budget"}` to a

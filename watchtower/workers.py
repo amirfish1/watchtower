@@ -3763,6 +3763,7 @@ def reap_released_workers(
     ttl_s: float = RELEASED_TTL_S,
     kill_grace_s: float = _RELEASED_KILL_GRACE_S,
     now: Optional[float] = None,
+    only: str = "",
 ) -> List[Dict[str, Any]]:
     """Bound the lifetime of released-but-alive workers (GH issue #1).
 
@@ -3789,6 +3790,8 @@ def reap_released_workers(
     once as GC_SKIPPED. Signals go to the worker's whole process group when it
     leads one (see ``_signal_worker``).
 
+    ``only`` limits the pass to one worker id (see ``end_unserviced_worker``).
+
     Returns one dict per action taken:
     ``{"worker_id", "queue", "pid", "action": "sigterm"|"sigkill",
     "scope": "group"|"pid", "released_age_s"}``.
@@ -3805,7 +3808,7 @@ def reap_released_workers(
     # replacement makes this unlocked snapshot safe; re-read before signalling.
     has_releases = False
     for row in _load()["workers"]:
-        if row.get("gc_skipped"):
+        if row.get("gc_skipped") or (only and row.get("worker_id") != only):
             continue
         if row.get("released_at"):
             has_releases = True
@@ -3825,7 +3828,7 @@ def reap_released_workers(
         data = _load()
         changed = False
         for row in data["workers"]:
-            if row.get("gc_skipped"):
+            if row.get("gc_skipped") or (only and row.get("worker_id") != only):
                 continue
             worker_id = str(row.get("worker_id") or "")
             released_at = str(row.get("released_at") or "")
@@ -4116,6 +4119,123 @@ def end_finished_run_once_workers(
         except Exception:
             pass
     return actions
+
+
+# Only the service's reconcile pass collects idle and released workers. With no
+# service, a worker started by a lone `wt run` held ~200 MB until a later run
+# (WT-197). So a launch without a service leaves a small detached helper that
+# ends that one process when its run is over. It is tied to the launch, not to
+# the claim that answers "stop": an agent may finish without claiming again.
+_UNSERVICED_POLL_S = 5.0
+_UNSERVICED_HELD_POLL_S = 60.0  # a look at the queue can cost a GitHub read
+
+
+def _launched_row(worker_id: str) -> Optional[Dict[str, Any]]:
+    """The live record of a FIFO worker that still runs as WatchTower's launch.
+
+    A continued session, possibly in someone's own terminal, runs under a pid
+    WatchTower did not launch. rebound_at cannot tell: a first claim that beats
+    the launcher's record sets it too."""
+    for row in _load()["workers"]:
+        if (
+            row.get("worker_id") == worker_id
+            and row.get("launched_pid") and row["launched_pid"] == row.get("pid")
+            and not row.get("gc_skipped") and _pid_alive(int(row["pid"]))
+        ):
+            return row
+    return None
+
+
+def _run_is_over(row: Dict[str, Any]) -> bool:
+    """It finished a ticket, holds none (a question counts as holding), and
+    its queue is not auto-draining. An unreadable queue reads as no."""
+    from . import config, queue as _q
+    queue, wid = str(row.get("queue") or ""), row.get("worker_id")
+    if not row.get("released_at"):
+        # Without a finished ticket it may still be starting up.
+        if not row.get("tickets_done") or config.auto_drain(queue):
+            return False
+    try:
+        items = _q.list_items(project=queue, strict=True, readonly=True)
+    except Exception:
+        return False
+    return not any(
+        (it.get("status") == "in_progress" and it.get("claimed_by") == wid)
+        or (it.get("status") == _q.PARKED_STATUS
+            and (it.get("parked") or {}).get("worker_id") == wid)
+        for it in items
+    ) and not any(
+        (it.get("pending_answer") or {}).get("prior_worker_id") == wid
+        for it in _affinity_rows(queue, items)
+    )
+
+
+def watch_unserviced_worker(worker_id: str) -> bool:
+    """Leave a helper behind that ends this worker if no service is running."""
+    from . import stages
+    if os.environ.get("WATCHTOWER_UNSERVICED_EXIT", "").strip().lower() == "off":
+        return False
+    try:
+        if stages.daemon_running():
+            return False
+        subprocess.Popen(
+            [sys.executable, "-I", "-c",
+             "import sys; sys.path.insert(0, sys.argv.pop(1)); "
+             "from watchtower.workers import end_unserviced_worker; "
+             "end_unserviced_worker(sys.argv[1])",
+             str(Path(__file__).resolve().parent.parent), worker_id],
+            start_new_session=True,  # outlive the `wt run` that launched it
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        return False
+    return True
+
+
+def end_unserviced_worker(
+    worker_id: str,
+    quiet_s: float = FINISHED_RUN_ONCE_QUIET_S,
+    poll_s: float = _UNSERVICED_POLL_S,
+    held_poll_s: float = _UNSERVICED_HELD_POLL_S,
+) -> str:
+    """Wait for one worker's manual run to be over, then end its process.
+
+    Returns ``"gone"`` when nothing is left to end, or ``"service"`` when a
+    service started meanwhile and now owns the worker's retirement.
+
+    A run is over when the worker's turn has ended, it has been quiet for
+    ``quiet_s`` and ``_run_is_over``. Otherwise (an unanswered question, a turn
+    that never closes) it is ended after RELEASED_TTL_S of silence, unless its
+    queue auto-drains; a later answer resumes the session by id. The worker is
+    detached first and signalled only if it is still finished on the next look,
+    so a run requested in between goes to a fresh worker or is seen as activity.
+    ``reap_released_workers`` signals, with its pid identity check and SIGKILL
+    follow-up."""
+    from . import config, stages
+    while True:
+        row = _launched_row(worker_id)
+        if row is None:
+            return "gone"
+        if stages.daemon_running():
+            return "service"
+        released, wait_s = bool(row.get("released_at")), poll_s
+        idle_s = _worker_idle_s(row)
+        end = bool(row.get("gc_kill_sent_at"))
+        if not end and idle_s >= quiet_s:
+            end = idle_s >= RELEASED_TTL_S and (
+                released or not config.auto_drain(str(row.get("queue") or "")))
+            if not end and not worker_turn_open(row):
+                end = _run_is_over(row)
+                wait_s = poll_s if end else held_poll_s
+        if end and released:
+            reap_released_workers(ttl_s=0, only=worker_id)
+        elif end:
+            _mark_worker_released(worker_id)
+            from .queue import _log
+            _log("STOP", f"{worker_id} — manual run done, no service running; "
+                 "ending its process", queue=str(row.get("queue") or ""))
+        time.sleep(wait_s)
 
 
 def _load_worker_session_ledger() -> List[str]:
@@ -6114,6 +6234,10 @@ def record_worker(
             "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "pid_started": _pid_start_token(int(pid)),
         }
+        if fifo:
+            # Proof WatchTower started this very process: a continuation
+            # moves ``pid`` away from this value (see _launched_row).
+            rec["launched_pid"] = int(pid)
         if model:
             rec["model"] = model
         if kind:
@@ -9948,6 +10072,8 @@ def spawn_workers(
             fifo=fifo_path or "", model=model, kind=kind, codex_home=worker_codex_home,
             antigravity_account_id=agy_account,
         )
+        if fifo_path:  # other engines exit on their own
+            watch_unserviced_worker(worker_id)
         rec["argv"] = argv
         rec["_spawn_index"] = spawn_index
         spawned.append(rec)

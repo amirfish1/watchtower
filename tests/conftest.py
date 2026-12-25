@@ -612,6 +612,13 @@ def isolated_spawn_pacing(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_unserviced_exit_helper(monkeypatch):
+    """A test launch must not leave a helper behind that ends the worker
+    (WT-197): test workers often carry pytest's own pid."""
+    monkeypatch.setenv("WATCHTOWER_UNSERVICED_EXIT", "off")
+
+
+@pytest.fixture(autouse=True)
 def isolated_engine_ancestry(monkeypatch):
     """Synthetic identity tests must not see the developer agent ancestry."""
     from watchtower import sender_envelope
