@@ -53,6 +53,9 @@ Then open a project and type `/issues`. The first time, press **Watch this proje
 - **On a private repo, "Automatic fixing: on"** works through every open issue, including the
   ones already waiting. It also starts WatchTower's background service, which keeps
   running after you close Claude. `wt stop` stops it.
+- **A finished agent's process stays open for a while**, idle: about 200 MB of memory and no
+  tokens. WatchTower's service (`wt start`) closes it after 30 minutes. Without the service it
+  stays until a later Fix or until you end it.
 - Agents use your Claude plan, one at a time. Their questions and results are posted as
   comments on the issue.
 
