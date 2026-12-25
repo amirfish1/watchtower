@@ -37,7 +37,9 @@ def _load():
 def _save(data):
     path = _path()
     with storage.atomic_destination(path) as tmp:
-        tmp.write_text(json.dumps(data, indent=2) + "\n")
+        # Compact on purpose: ``indent`` disables the C encoder, and this file
+        # (~10 MB) is rewritten for every receipt (WT-196).
+        tmp.write_text(json.dumps(data, separators=(",", ":")) + "\n")
 
 
 def _lock():

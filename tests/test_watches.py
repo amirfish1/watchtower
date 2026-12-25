@@ -1317,3 +1317,12 @@ def test_verifier_gets_pending_watch_before_scheduler_binding(env, tmp_path):
     assert "WT-87" not in cli._verifier_goal(dict(item, resolution={}))
     watches.sync([item])
     assert not watches._load()["bindings"]
+
+
+def test_registry_is_written_compactly(tmp_path, monkeypatch):
+    """WT-196: indent= skips the C encoder; saving ~10 MB per receipt took 10% of a core."""
+    monkeypatch.setattr(watches, "_path", lambda: tmp_path / "watches.json")
+    data = {"checks": {"a": {"name": "a", "every": 60}}, "bindings": {}}
+    watches._save(data)
+    assert watches._path().read_text() == '{"checks":{"a":{"name":"a","every":60}},"bindings":{}}\n'
+    assert watches._load() == data

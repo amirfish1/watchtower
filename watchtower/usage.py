@@ -594,16 +594,29 @@ def _snapshot_fingerprint(snap: dict, parsed) -> str:
 _SNAP_FP_MEMO: dict = {}
 
 
+_EXITED: dict = {}
+
+
+def _has_exited(path: str) -> bool:
+    """Whether this exit file records an end. An end is final, so read it once:
+    every settled attempt is re-checked each tick (WT-196)."""
+    if path in _EXITED:
+        return True
+    from . import workers
+    if not workers.read_exit_file(path).get("ended_at"):
+        return False
+    _remember(_EXITED, path, True)
+    return True
+
+
 def _has_work(digests, owners) -> bool:
     """Would the locked pass change this ledger? May say yes spuriously, never no."""
-    from . import workers
     for d in digests:
         _PARSED.last = None
         snap = _late_snapshot(d["worker_id"], d["session_id"], d["path"], d["engine"],
                               d["saved_session_id"], d["requested_model"])
         parsed = getattr(_PARSED, "last", None)
-        exited = bool(workers.read_exit_file(d["exit_file"]).get("ended_at"))
-        if not exited and not snap.get("terminal"):
+        if not _has_exited(d["exit_file"]) and not snap.get("terminal"):
             continue
         if len(owners[d["session_id"] or d["worker_id"]]) != 1:
             if (d["completeness"] == "ambiguous_shared_session"
