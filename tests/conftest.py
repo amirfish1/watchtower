@@ -619,6 +619,13 @@ def no_unserviced_exit_helper(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_unserviced_answer_helper(monkeypatch):
+    """`wt answer` in a test must not leave a helper that wakes a session
+    (WT-199)."""
+    monkeypatch.setenv("WATCHTOWER_UNSERVICED_ANSWER", "off")
+
+
+@pytest.fixture(autouse=True)
 def isolated_engine_ancestry(monkeypatch):
     """Synthetic identity tests must not see the developer agent ancestry."""
     from watchtower import sender_envelope

@@ -78,8 +78,7 @@ WatchTower queue.
   WatchTower's service running (`wt start`), it stays ready for more work and the service
   closes it later. An agent waiting for your answer stays open for an hour, idle:
   about 200 MB of memory and no tokens. If it has closed by then, your answer starts it
-  again where it left off. The service passes your answers on, so run `wt start` if an
-  answered agent does not continue.
+  again where it left off, with or without the service.
 - Agents use the plan of the agent you chose, one at a time unless you raise "Agents at
   once". A changed setting applies to the next agent that starts. Their questions and
   results are posted as comments on the issue.

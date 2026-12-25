@@ -436,17 +436,17 @@ def _age(pa: Dict[str, Any], now: float) -> float:
     return now - q._iso_ts(pa.get("state_at"))
 
 
-def route_pending_answers(now: Optional[float] = None) -> List[str]:
+def route_pending_answers(now: Optional[float] = None, only: str = "") -> List[str]:
     """Reconciler pass (local queues). Every step is a CAS, so a race with the
-    CLI is a no-op for the loser."""
+    CLI is a no-op for the loser. ``only`` limits it to one ticket."""
     now = time.time() if now is None else now
     acted: List[str] = []
     try:
-        items = q.list_items(readonly=True)
+        items = [it for it in [q.get(only)] if it] if only else q.list_items(readonly=True)
     except Exception:  # noqa: BLE001
         return acted
     try:
-        if q.migrate_legacy_blocks():
+        if not only and q.migrate_legacy_blocks():
             acted.append("migrated")
     except Exception:  # noqa: BLE001
         pass

@@ -247,8 +247,8 @@ queue it acts only on a worker that was released.
 A worker with an unanswered question, or a turn that never ends, is kept until
 it has been silent for `WATCHTOWER_RELEASED_TTL_S` (one hour). Answering
 restarts that clock. An answer after the process ended resumes the session by
-id, but `wt answer` only records it: the service delivers it, so it waits until
-one runs. That was already so for a live worker. The helper stops watching if a service starts, and never touches a
+id, and that session ends after its turn. `wt answer` delivers without a service
+too (docs/answer-dispatch.md). The helper stops watching if a service starts, and never touches a
 continued session, which may be someone's terminal.
 `WATCHTOWER_UNSERVICED_EXIT=off` disables it.
 

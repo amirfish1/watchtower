@@ -4304,8 +4304,24 @@ def _answer_and_deliver(args: argparse.Namespace, by_kind: str = "human",
         if expect_wait_block_at is None:
             print(f"(no item {_display_ref(args.ref)})", file=sys.stderr)
         return 1, None
-    print(f"ANSWERED: {_display_ref(item)} — answer recorded; delivery queued for the daemon.")
+    print(f"ANSWERED: {_display_ref(item)} — answer recorded; "
+          + _answer_delivery_note(item, helper=expect_wait_block_at is None))
     return 0, item
+
+
+def _answer_delivery_note(item: dict, helper: bool = True) -> str:
+    """Who delivers a recorded answer; with no service, a helper for this one
+    ticket is started here (WT-199)."""
+    from . import answer_dispatch, config
+    if not helper or stages.daemon_running():
+        return "delivery queued for the daemon."
+    if config.is_tracker(item.get("project", "")) and not q.supervision_owns(item):
+        return "tracker ticket, no worker to tell."
+    why = answer_dispatch.needs_service(item)
+    if not why and answer_dispatch.deliver_without_service(item["ref"]):
+        return "delivering it now (no WatchTower service is running)."
+    return ("NOT delivered yet: no WatchTower service is running"
+            + (f", and {why} needs one" if why else "") + ". Run `wt start`.")
 
 
 def _deliver_answer(args: argparse.Namespace, item: dict, by_kind: str) -> int:

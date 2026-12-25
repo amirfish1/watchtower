@@ -2448,8 +2448,10 @@ def _outcome(row: Dict[str, Any], receipt_rows: List[Dict[str, Any]],
     return "", ""
 
 
-def sweep_deliveries(now: Optional[float] = None, verify: bool = True) -> List[Dict[str, Any]]:
+def sweep_deliveries(now: Optional[float] = None, verify: bool = True,
+                     ref: str = "") -> List[Dict[str, Any]]:
     """Settle every pending ledger row and run its handler (daemon tick).
+    ``ref`` limits the sweep to one ticket's rows.
     A row is settled under the ledger lock before its handler runs, so two
     sweeps never both act on it. ``sending`` rows older than the dedupe
     lease were cut off mid-send and read lost too."""
@@ -2465,6 +2467,8 @@ def sweep_deliveries(now: Optional[float] = None, verify: bool = True) -> List[D
 
     def _do(rows):
         for r in rows:
+            if ref and str(r.get("ref") or "") != ref:
+                continue
             if r.get("state") == "sending":
                 if now - float(r.get("sent_at") or 0) > 2 * _receipt_window_s():
                     outcome, why = "lost", "send never finished"

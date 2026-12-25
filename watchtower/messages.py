@@ -2657,8 +2657,19 @@ def _ticket_stale_reason(m: Dict[str, Any]) -> str:
     return ""
 
 
-def drain_outbox(now: Optional[float] = None) -> Dict[str, List[str]]:
+def _outbox_for_ref(m: Dict[str, Any], ref: str) -> bool:
+    """Bound to ``ref``, or the wake sent to the worker its answer is held for."""
+    return (str(m.get("ticket") or "") == ref
+            or str(m.get("dedupe_key") or "").startswith(f"wake:{ref}:"))
+
+
+def outbox_pending_for(ref: str) -> bool:
+    return any(_outbox_for_ref(m, ref) for m in outbox_list(status="pending"))
+
+
+def drain_outbox(now: Optional[float] = None, ref: str = "") -> Dict[str, List[str]]:
     """One daemon tick over the outbox: retry due pending messages.
+    ``ref`` limits the pass to one ticket's messages.
 
     Delivery attempts run OUTSIDE the file lock (a delegate POST can take
     seconds), then results are folded back in under the lock. Backoff is
@@ -2669,18 +2680,18 @@ def drain_outbox(now: Optional[float] = None) -> Dict[str, List[str]]:
     now = time.time() if now is None else float(now)
     with queue_mod._FileLock(_outbox_lock()):
         data = _load_outbox()
+        pending = [m for m in data["messages"] if m.get("status") == "pending"
+                   and (not ref or _outbox_for_ref(m, ref))]
         expired_ids = {
             str(m.get("id"))
-            for m in data["messages"]
-            if m.get("status") == "pending"
-            and m.get("expires_at")
+            for m in pending
+            if m.get("expires_at")
             and _parse_iso(m.get("expires_at")) <= now
         }
         due = [
             dict(m)
-            for m in data["messages"]
-            if m.get("status") == "pending"
-            and str(m.get("id")) not in expired_ids
+            for m in pending
+            if str(m.get("id")) not in expired_ids
             and _parse_iso(m.get("next_attempt_at")) <= now
         ]
     result: Dict[str, List[str]] = {
