@@ -67,12 +67,13 @@ WatchTower queue.
   computer as you do. Read an issue and its comments first, above all when someone else
   wrote them: that text is what the agent acts on.
 - **Agents work in your project's main folder**, not in a copy, and may commit there.
-- **On a public repo, agents start only when you press Fix.** Anyone can file an issue
-  there, so the pane does not offer automatic fixing. A repo whose visibility cannot be
-  checked is treated as public.
-- **On a private repo, turning on "Automatic fixing"** in Settings works through every open
-  issue, including the ones already waiting. It also starts WatchTower's background service,
-  which keeps running after you close Claude. `wt stop` stops it.
+- **"Automatic fixing"** in Settings works through the open issues, including the ones
+  already waiting. It also starts WatchTower's background service, which keeps running after
+  you close Claude. `wt stop` stops it.
+- **On a public repo, automatic fixing starts only project members' issues**: those filed by
+  an owner, member or collaborator, and those where one of them added the queue's label
+  (`watchtower:NAME`) after reading the issue. Others wait for you to press Fix. A repo whose
+  visibility cannot be checked is treated as public.
 - **A finished agent closes by itself** about a minute after its last message. With
   WatchTower's service running (`wt start`), it stays ready for more work and the service
   closes it later. An agent waiting for your answer stays open for an hour, idle:

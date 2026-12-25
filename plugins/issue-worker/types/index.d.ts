@@ -20,6 +20,8 @@ export type Settings = {
   models: string[]
   effort: string
   atOnce: string
+  /** Whose issues start an agent on their own. Empty: this WatchTower cannot limit it. */
+  from: '' | 'maintainers' | 'anyone'
   folder: string
 }
 

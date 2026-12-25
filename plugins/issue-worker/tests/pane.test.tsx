@@ -49,10 +49,14 @@ type Setup = {
   queues?: Record<string, unknown>[]
   visibility?: string
   version?: string
+  from?: string
 }
 
 // Stands in for `wt`, `gh`, `claude` and the shell; returns every command run.
-const machine = (on: On, { queues = [shop], visibility = 'PRIVATE', version }: Setup) => {
+const machine = (
+  on: On,
+  { queues = [shop], visibility = 'PRIVATE', version, from }: Setup,
+) => {
   const ran: string[] = []
   on('process.run', (_, e) => {
     const line = e.argv.join(' ').replace('/usr/bin/env ', '')
@@ -63,7 +67,7 @@ const machine = (on: On, { queues = [shop], visibility = 'PRIVATE', version }: S
       [
         /^wt config -q \S+ --json/,
         JSON.stringify({
-          config: { desired_workers: 3, repo_path: '/shop' },
+          config: { desired_workers: 3, repo_path: '/shop', auto_drain_from: from },
           roles: { builder: { engine: 'codex', model: 'gpt-6.2-sol' } },
         }),
       ],
@@ -121,14 +125,40 @@ test('lists the queue, answers, starts a fix, opens a finished session', async (
 })
 
 for (const visibility of ['PUBLIC', ''])
-  test(`never offers automatic fixing when visibility is "${visibility}"`, async ($, on) => {
+  test(`limits automatic fixing to members when visibility is "${visibility}"`, async ($, on) => {
+    const ran = machine(on, { visibility, from: 'anyone' })
+    await $.command.run({ command: 'issues', args: '' } as never)
+    const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+
+    await ui.press({ key: 'auto' })
+    expect(ran).toContain('wt config -q SHOP --auto-drain on --auto-drain-from maintainers')
+    expect(ran).not.toContain('wt config -q SHOP --auto-drain on')
+    await ui.unmount()
+  })
+
+test('offers the limit when a public repo already takes anyone', async ($, on) => {
+  const ran = machine(on, {
+    visibility: 'PUBLIC',
+    from: 'anyone',
+    queues: [{ ...shop, auto_drain: true }],
+  })
+  await $.command.run({ command: 'issues', args: '' } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+
+  await ui.press({ key: 'members-only' })
+  expect(ran).toContain('wt config -q SHOP --auto-drain-from maintainers')
+  await ui.unmount()
+})
+
+for (const visibility of ['PUBLIC', ''])
+  test(`hides it from an older WatchTower when visibility is "${visibility}"`, async ($, on) => {
     machine(on, { visibility })
     await $.command.run({ command: 'issues', args: '' } as never)
     const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
 
     expect(await ui.find({ key: 'auto' })).toBe(undefined)
     expect((await ui.find({ key: 'fix-SHOP-1' })) === undefined).toBe(false)
-    expect((await ui.find({ type: 'Text', text: /public repo/ })) === undefined).toBe(false)
+    expect((await ui.find({ type: 'Text', text: /update WatchTower/ })) === undefined).toBe(false)
     await ui.unmount()
   })
 

@@ -21,6 +21,7 @@ const EMPTY: Board = {
     models: [],
     effort: '',
     atOnce: '1',
+    from: '',
     folder: '',
   },
   tickets: [],
@@ -28,7 +29,7 @@ const EMPTY: Board = {
   isLoaded: false,
 }
 const board = atom({ plugin: 'issue-worker', key: 'board' } as const, EMPTY, {
-  shape: 'board-4',
+  shape: 'board-5',
 })
 
 type Row = Record<string, unknown>
@@ -147,6 +148,7 @@ const readSettings = async ($: EngineInterface, queue: string): Promise<Settings
     modelsOf.set(agent, models)
   }
   const model = text(config.model)
+  const from = config.auto_drain_from
 
   return {
     agent,
@@ -155,6 +157,7 @@ const readSettings = async ($: EngineInterface, queue: string): Promise<Settings
     models,
     effort: text(config.effort),
     atOnce: String(config.desired_workers ?? 1),
+    from: from === 'maintainers' || from === 'anyone' ? from : '',
     folder: text(config.repo_path),
   }
 }
@@ -252,12 +255,22 @@ const setUp = async ($: EngineInterface) => {
   )
 }
 
+const MEMBERS = ['--auto-drain-from', 'maintainers']
+
+// On a public repo it only ever goes on together with the limit to members' issues.
 const setAuto = async ($: EngineInterface, queue: string, isAuto: boolean) => {
+  const { isPublic } = await read($, board)
   await update($, board, was => ({ ...was, isAuto }))
+  const every = isPublic
+    ? "Agents will work through project members' issues"
+    : 'Agents will work through every waiting issue'
   await act(
     $,
-    ['config', '-q', queue, '--auto-drain', isAuto ? 'on' : 'off'],
-    isAuto ? 'Agents will work through every waiting issue' : 'Issues wait for you to press Fix',
+    [
+      ...['config', '-q', queue, '--auto-drain', isAuto ? 'on' : 'off'],
+      ...(isAuto && isPublic ? MEMBERS : []),
+    ],
+    isAuto ? every : 'Issues wait for you to press Fix',
   )
 }
 
@@ -406,10 +419,20 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column" gap={1}>
         <Text bold>{queue}</Text>
-        {isPublic && isAuto && (
-          <Text color="warning">
-            This repo is public: anyone who files an issue starts an agent here.
-          </Text>
+        {isPublic && isAuto && settings.from !== 'maintainers' && (
+          <Box flexDirection="column">
+            <Text color="warning">
+              This repo is public: anyone who files an issue starts an agent here.
+            </Text>
+            {settings.from !== '' && (
+              <Button
+                key="members-only"
+                onPress={() => set($, queue, { from: 'maintainers' }, MEMBERS)}
+              >
+                Only project members' issues
+              </Button>
+            )}
+          </Box>
         )}
         {asking.length > 0 && (
           <Box flexDirection="column">
@@ -480,14 +503,16 @@ export const register: Register = on => {
           <Text bold>Settings</Text>
           {setting(
             'Automatic fixing',
-            isPublic && !isAuto ? (
-              <Text dimColor>Off: anyone can file issues in a public repo</Text>
+            isPublic && !isAuto && settings.from === '' ? (
+              <Text dimColor>Off: update WatchTower to use it on a public repo</Text>
             ) : (
               <Button key="auto" onPress={() => setAuto($, queue, !isAuto)}>
                 {isAuto ? 'On' : 'Off'}
               </Button>
             ),
           )}
+          {(settings.from === 'maintainers' || (isPublic && settings.from !== '' && !isAuto)) &&
+            setting('Issues it may start', <Text>From project members</Text>)}
           {setting(
             'Agent',
             <Select
