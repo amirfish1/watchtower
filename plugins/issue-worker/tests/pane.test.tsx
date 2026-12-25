@@ -60,6 +60,14 @@ const machine = (on: On, { queues = [shop], visibility = 'PRIVATE', version }: S
     const answers: [RegExp, string][] = [
       [/^wt --version/, version ?? 'wt 1\nsource: /x/watchtower'],
       [/^wt queue ls/, JSON.stringify(queues)],
+      [
+        /^wt config -q \S+ --json/,
+        JSON.stringify({
+          config: { desired_workers: 3, repo_path: '/shop' },
+          roles: { builder: { engine: 'codex', model: 'gpt-6.2-sol' } },
+        }),
+      ],
+      [/^wt models/, JSON.stringify({ models: ['gpt-6.2-sol', 'gpt-6.3-astra'] })],
       [/--closed-since/, JSON.stringify({ items: closed })],
       [/^wt ls/, JSON.stringify(open)],
       [/^wt run/, 'RUNNABLE: SHOP-1\n[watchtower] spawned worker w-1'],
@@ -120,7 +128,7 @@ for (const visibility of ['PUBLIC', ''])
 
     expect(await ui.find({ key: 'auto' })).toBe(undefined)
     expect((await ui.find({ key: 'fix-SHOP-1' })) === undefined).toBe(false)
-    expect((await ui.find({ type: 'Text', text: /repo is public/ })) === undefined).toBe(false)
+    expect((await ui.find({ type: 'Text', text: /public repo/ })) === undefined).toBe(false)
     await ui.unmount()
   })
 
@@ -167,4 +175,20 @@ test('opens from a link, which Claude Desktop hands over as pasted text', async 
   const linked = await $.prompt.submit({ text: pasted('/issues') } as never)
   expect(linked.drop === undefined).toBe(false)
   expect(ran).toContain('wt ls -q SHOP --json')
+})
+
+test('shows and changes which agent works on the queue', async ($, on) => {
+  const ran = machine(on, {})
+  await $.command.run({ command: 'issues', args: '' } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+
+  await ui.select({ key: 'model', value: 'gpt-6.3-astra' })
+  await ui.select({ key: 'effort', value: 'high' })
+  await ui.select({ key: 'at-once', value: '1' })
+  await ui.select({ key: 'agent', value: 'claude' })
+  expect(ran).toContain('wt config -q SHOP --model gpt-6.3-astra')
+  expect(ran).toContain('wt config -q SHOP --effort high')
+  expect(ran).toContain('wt config -q SHOP --workers 1')
+  expect(ran).toContain('wt config -q SHOP --engine claude --model  --effort ')
+  await ui.unmount()
 })

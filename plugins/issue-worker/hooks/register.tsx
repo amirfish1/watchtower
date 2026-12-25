@@ -1,23 +1,34 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
-import type { Board, Ticket } from '../types'
+import type { Board, Settings, Ticket } from '../types'
 
 const PANE = 'issues'
 const POLL_MS = 15_000
 const INSTALL = 'uv tool install git+https://github.com/amirfish1/watchtower.git'
+const AGENTS = ['claude', 'codex', 'kimi', 'devin', 'antigravity']
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 const EMPTY: Board = {
   queue: '',
   repo: '',
   isAuto: false,
   isPublic: false,
   isInstalled: true,
+  settings: {
+    agent: '',
+    model: '',
+    defaultModel: '',
+    models: [],
+    effort: '',
+    atOnce: '1',
+    folder: '',
+  },
   tickets: [],
   problem: '',
   isLoaded: false,
 }
 const board = atom({ plugin: 'issue-worker', key: 'board' } as const, EMPTY, {
-  shape: 'board-3',
+  shape: 'board-4',
 })
 
 type Row = Record<string, unknown>
@@ -117,6 +128,34 @@ const readPublic = async ($: EngineInterface, slug: string) => {
   return !/"(private|internal)"/i.test(ran.stdout)
 }
 
+const modelsOf = new Map<string, string[]>()
+
+const readSettings = async ($: EngineInterface, queue: string): Promise<Settings> => {
+  const found = JSON.parse(await wt($, ['config', '-q', queue, '--json'])) as {
+    config: Row
+    roles?: { builder?: Row }
+  }
+  const { config, roles } = found
+  const agent = text(roles?.builder?.engine) || text(config.engine) || 'claude'
+  let models = modelsOf.get(agent)
+  if (!models) {
+    const listed = JSON.parse(await wt($, ['models', '--engine', agent, '--json'])) as Row
+    models = (listed.models ?? []) as string[]
+    modelsOf.set(agent, models)
+  }
+  const model = text(config.model)
+
+  return {
+    agent,
+    model,
+    defaultModel: model ? '' : text(roles?.builder?.model),
+    models,
+    effort: text(config.effort),
+    atOnce: String(config.desired_workers ?? 1),
+    folder: text(config.repo_path),
+  }
+}
+
 const refresh = async ($: EngineInterface) => {
   try {
     const repo = await $.session.repo()
@@ -141,6 +180,7 @@ const refresh = async ($: EngineInterface) => {
           ...(await list($, ['-q', queue, '--closed-since', '7d'])),
         ]
       : []
+    const settings = queue ? await readSettings($, queue) : EMPTY.settings
     const byRef = new Map(rows.map(row => [text(row.ref), toTicket(row)]))
     await update($, board, () => ({
       queue,
@@ -148,6 +188,7 @@ const refresh = async ($: EngineInterface) => {
       isAuto: found?.auto_drain === true,
       isPublic,
       isInstalled: true,
+      settings,
       tickets: [...byRef.values()],
       problem: '',
       isLoaded: true,
@@ -217,7 +258,20 @@ const setAuto = async ($: EngineInterface, queue: string, isAuto: boolean) => {
   )
 }
 
+const set = async (
+  $: EngineInterface,
+  queue: string,
+  changed: Partial<Settings>,
+  args: string[],
+) => {
+  await update($, board, was => ({ ...was, settings: { ...was.settings, ...changed } }))
+  await act($, ['config', '-q', queue, ...args], 'Saved. The next agent uses it.')
+}
+
 const openSession = async ($: EngineInterface, ticket: Ticket) => {
+  // Codex numbers its sessions with version 7 ids, Claude with version 4.
+  if (ticket.sessionId[14] === '7')
+    return $.ui.toast(`Codex worked on this one. Run: codex resume ${ticket.sessionId}`)
   try {
     const ran = await runTool($, ['claude', '--desktop', '--resume', ticket.sessionId])
     if (ran.exitCode !== 0) throw new Error(ran.stderr || ran.stdout)
@@ -240,6 +294,10 @@ const showPane = async ($: EngineInterface, queue: string) => {
 
 const isLinkedCommand = (text: string) =>
   text.replace(/<\/?pasted_content[^>]*>/g, '').trim() === '/issues'
+
+// The current value stays pickable even when the list does not name it.
+const choices = (known: string[], current: string) =>
+  (current && !known.includes(current) ? [...known, current] : known).map(value => ({ value }))
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
@@ -270,9 +328,9 @@ export const register: Register = on => {
   )
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Button, Code, Input, Link, Text } = $.ui.resolve(e)
+    const { Box, Button, Code, Input, Link, Select, Text } = $.ui.resolve(e)
     const now = await read($, board)
-    const { queue, isAuto, isPublic, tickets, problem } = now
+    const { queue, isAuto, isPublic, settings, tickets, problem } = now
     if (!now.isLoaded) return <Text dimColor>Loading issues…</Text>
     if (!now.isInstalled)
       return (
@@ -335,21 +393,19 @@ export const register: Register = on => {
         </Button>
       ) : null
 
+    const setting = (name: string, control: RenderChildren) => (
+      <Box key={`setting-${name}`} justifyContent="space-between" gap={1}>
+        <Text>{name}</Text>
+        {control}
+      </Box>
+    )
+
     return (
       <Box flexDirection="column" gap={1}>
-        <Box justifyContent="space-between" gap={1}>
-          <Text bold>{queue}</Text>
-          {isPublic && !isAuto ? null : (
-            <Button key="auto" onPress={() => setAuto($, queue, !isAuto)}>
-              {isAuto ? 'Automatic fixing: on' : 'Automatic fixing: off'}
-            </Button>
-          )}
-        </Box>
-        {isPublic && (
-          <Text dimColor>
-            {isAuto
-              ? 'This repo is public: anyone who files an issue starts an agent here.'
-              : 'This repo is public, so agents start only when you press Fix.'}
+        <Text bold>{queue}</Text>
+        {isPublic && isAuto && (
+          <Text color="warning">
+            This repo is public: anyone who files an issue starts an agent here.
           </Text>
         )}
         {asking.length > 0 && (
@@ -417,6 +473,67 @@ export const register: Register = on => {
           </Box>
         )}
         {tickets.length === 0 && <Text dimColor>No open issues.</Text>}
+        <Box flexDirection="column">
+          <Text bold>Settings</Text>
+          {setting(
+            'Automatic fixing',
+            isPublic && !isAuto ? (
+              <Text dimColor>Off: anyone can file issues in a public repo</Text>
+            ) : (
+              <Button key="auto" onPress={() => setAuto($, queue, !isAuto)}>
+                {isAuto ? 'On' : 'Off'}
+              </Button>
+            ),
+          )}
+          {setting(
+            'Agent',
+            <Select
+              key="agent"
+              value={settings.agent}
+              options={choices(AGENTS, settings.agent)}
+              onSelect={agent =>
+                // A model or effort picked for one agent means nothing to another.
+                set($, queue, { agent, model: '', defaultModel: '', models: [], effort: '' }, [
+                  ...['--engine', agent, '--model', '', '--effort', ''],
+                ])
+              }
+            />,
+          )}
+          {setting(
+            'Model',
+            <Select
+              key="model"
+              value={settings.model}
+              options={[
+                {
+                  value: '',
+                  label: settings.defaultModel ? `Default (${settings.defaultModel})` : 'Default',
+                },
+                ...choices(settings.models, settings.model),
+              ]}
+              onSelect={model => set($, queue, { model }, ['--model', model])}
+            />,
+          )}
+          {setting(
+            'Effort',
+            <Select
+              key="effort"
+              value={settings.effort}
+              options={[{ value: '', label: 'Default' }, ...choices(EFFORTS, settings.effort)]}
+              onSelect={effort => set($, queue, { effort }, ['--effort', effort])}
+            />,
+          )}
+          {setting(
+            'Agents at once',
+            <Select
+              key="at-once"
+              value={settings.atOnce}
+              options={choices(['1', '2', '3', '4'], settings.atOnce)}
+              onSelect={atOnce => set($, queue, { atOnce }, ['--workers', atOnce])}
+            />,
+          )}
+          {setting('Folder', <Text wrap="truncate-start">{settings.folder}</Text>)}
+        </Box>
       </Box>
     )
   })

@@ -1,7 +1,7 @@
 # Issue Worker
 
-Your GitHub issues in a pane beside the chat, in Claude Code. Press **Fix** and a Claude
-agent works on that issue in the background while you keep working. It closes the issue
+Your GitHub issues in a pane beside the chat, in Claude Code. Press **Fix** and an agent
+works on that issue in the background while you keep working. It closes the issue
 when it is done, and asks you in the pane when it needs a decision.
 
 - **Needs you**: a question from an agent, with a box to answer it.
@@ -9,6 +9,8 @@ when it is done, and asks you in the pane when it needs a decision.
 - **Waiting**: open issues, each with a Fix button.
 - **Done this week**: finished issues, each with a button that opens the agent's session in
   Claude Desktop.
+- **Settings**: automatic fixing, which agent works on the issues (Claude, Codex or another
+  one you have installed), its model and effort, and how many work at once.
 
 A project without a GitHub remote gets a local list instead.
 
@@ -68,17 +70,18 @@ WatchTower queue.
 - **On a public repo, agents start only when you press Fix.** Anyone can file an issue
   there, so the pane does not offer automatic fixing. A repo whose visibility cannot be
   checked is treated as public.
-- **On a private repo, "Automatic fixing: on"** works through every open issue, including the
-  ones already waiting. It also starts WatchTower's background service, which keeps
-  running after you close Claude. `wt stop` stops it.
+- **On a private repo, turning on "Automatic fixing"** in Settings works through every open
+  issue, including the ones already waiting. It also starts WatchTower's background service,
+  which keeps running after you close Claude. `wt stop` stops it.
 - **A finished agent closes by itself** about a minute after its last message. With
   WatchTower's service running (`wt start`), it stays ready for more work and the service
   closes it later. An agent waiting for your answer stays open for an hour, idle:
   about 200 MB of memory and no tokens. If it has closed by then, your answer starts it
   again where it left off. The service passes your answers on, so run `wt start` if an
   answered agent does not continue.
-- Agents use your Claude plan, one at a time. Their questions and results are posted as
-  comments on the issue.
+- Agents use the plan of the agent you chose, one at a time unless you raise "Agents at
+  once". A changed setting applies to the next agent that starts. Their questions and
+  results are posted as comments on the issue.
 
 ## License
 
