@@ -861,6 +861,10 @@ def _record_ci_contributors(q, failure, group):
 SCHEDULER_WORKERS = 4
 # How stale a drain's view of ticket statuses may get (one read takes ~2 s).
 INVENTORY_REFRESH_S = 60
+# Every save rewrites the whole registry, so receipts are saved together. A
+# receipt lost to a crash only means its check runs again: failure tickets
+# are deduplicated by key (WT-196).
+RECEIPT_FLUSH_S = 10
 
 
 def run(name="", *, now=None, items=None, limit=1, workers=1):
@@ -914,19 +918,28 @@ def run(name="", *, now=None, items=None, limit=1, workers=1):
                     _pair_ci_tickets(q, items)
             batch_at = clock()
             due = _due_groups(_load(), by_ref, name, batch_at, chunk)
-            for (peers, group, spec), result in _execute_all(due, workers, batch_at):
-                incident = ""
-                if result["status"] == "fail" and result.get("real_data") is True:
-                    incident = _hosted_ci_key(result["evidence"])
-                if incident and legacy_ci_keys is None:
-                    legacy_ci_keys = _legacy_ci_keys(items)
-                incident_key = legacy_ci_keys.get((spec["queue"], incident), incident) if incident else ""
-                # An alert already filed for this run stays its investigation.
-                cover = (_next_ci_cover(items, result["evidence"]) if incident and not any(
-                    i.get("dedupe_key") == incident_key and i.get("project") == spec["queue"]
-                    and not i.get("duplicate_of") for i in items) else None)
-                _record(peers, group, spec, dict(result, at=batch_at), by_ref, results, q, related,
-                        incident_key, cover)
+            receipts = []
+            flushed_at = time.monotonic()
+            try:
+                for (peers, group, spec), result in _execute_all(due, workers, batch_at):
+                    incident = ""
+                    if result["status"] == "fail" and result.get("real_data") is True:
+                        incident = _hosted_ci_key(result["evidence"])
+                    if incident and legacy_ci_keys is None:
+                        legacy_ci_keys = _legacy_ci_keys(items)
+                    incident_key = legacy_ci_keys.get((spec["queue"], incident), incident) if incident else ""
+                    # An alert already filed for this run stays its investigation.
+                    cover = (_next_ci_cover(items, result["evidence"]) if incident and not any(
+                        i.get("dedupe_key") == incident_key and i.get("project") == spec["queue"]
+                        and not i.get("duplicate_of") for i in items) else None)
+                    _record(peers, group, spec, dict(result, at=batch_at), by_ref, receipts, q, related,
+                            incident_key, cover)
+                    if time.monotonic() - flushed_at >= RECEIPT_FLUSH_S:
+                        _save_receipts(receipts, results)
+                        flushed_at = time.monotonic()
+            finally:
+                # Before the next chunk reads what is due.
+                _save_receipts(receipts, results)
             if limit is not None or name or len(due) < chunk:
                 break
     return results
@@ -1015,7 +1028,26 @@ def _execute_all(due, workers, batch_at):
             yield futures[future], future.result()
 
 
-def _record(peers, group, spec, result, by_ref, results, q, related, incident_key, cover=None):
+def _save_receipts(receipts, results):
+    """Apply and clear the collected receipts in one registry write."""
+    if not receipts:
+        return
+    with _lock():
+        current = _load()
+        for peers, update in receipts:
+            for key, bound, original in peers:
+                # A concurrent explicit replacement invalidates this receipt.
+                target = current["bindings"].get(key)
+                if not target or target["spec"]["revision"] != bound["spec"]["revision"]:
+                    continue
+                target.update(update, first_real_pass=target.get("first_real_pass") or update["first_real_pass"])
+                if original.get("status") == "closed":
+                    results.append(dict(origin=original["ref"], check=bound["spec"]["name"], **update["last"]))
+        _save(current)
+    receipts.clear()
+
+
+def _record(peers, group, spec, result, by_ref, receipts, q, related, incident_key, cover=None):
     _, representative, _ = max(peers, key=lambda row: (
         row[1].get("episode", 0), row[1].get("last", {}).get("at", 0)))
     episode = representative.get("episode", 0)
@@ -1120,21 +1152,11 @@ def _record(peers, group, spec, result, by_ref, results, q, related, incident_ke
         pending_after_failure = False
     elif failure_ref and _real_pending(result):
         pending_after_failure = True
-    with _lock():
-        current = _load()
-        for key, bound, original in peers:
-            # A concurrent explicit replacement invalidates this receipt.
-            target = current["bindings"].get(key)
-            if not target or target["spec"]["revision"] != bound["spec"]["revision"]:
-                continue
-            target.update(episode=episode, failure_ref=failure_ref,
-                          first_real_pass=target.get("first_real_pass") or first_real_pass,
-                          pending_after_failure=pending_after_failure, last=result)
-            if cleared_failure_ref is not None:
-                target["cleared_failure_ref"] = cleared_failure_ref
-            if original.get("status") == "closed":
-                results.append(dict(origin=original["ref"], check=bound["spec"]["name"], **result))
-        _save(current)
+    update = dict(episode=episode, failure_ref=failure_ref, first_real_pass=first_real_pass,
+                  pending_after_failure=pending_after_failure, last=result)
+    if cleared_failure_ref is not None:
+        update["cleared_failure_ref"] = cleared_failure_ref
+    receipts.append((peers, update))
     if failure and not repeated:
         observations = []
         for _, bound, original in group:

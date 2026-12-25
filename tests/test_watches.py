@@ -1326,3 +1326,53 @@ def test_registry_is_written_compactly(tmp_path, monkeypatch):
     watches._save(data)
     assert watches._path().read_text() == '{"checks":{"a":{"name":"a","every":60}},"bindings":{}}\n'
     assert watches._load() == data
+
+
+def test_receipts_finishing_together_share_one_registry_write(env, tmp_path, monkeypatch):
+    """WT-196: rewriting the whole registry per receipt was the daemon's top CPU cost."""
+    q, cli, _a, _ov, name = env
+    names = [f"check-{n}" for n in range(3)]
+    for check_name in names:
+        body = json.dumps(dict(status="pass", real_data=True, evidence=check_name))
+        watches.register(check_name, command=shlex.join([sys.executable, "-c", f"print({body!r})"]),
+                         cwd=str(tmp_path), where="test host", schedule="test", every=60, queue="WATCH-FAIL")
+    ref = _ticket(q, name)
+    assert cli.main(["close", ref, "--worker", "w1", "--summary", "watching", "--no-code",
+                     *[arg for check_name in names for arg in ("--watch", check_name)]]) == 0
+    items = [q.get(ref)]
+    watches.sync(items)
+    saves = []
+    save = watches._save
+    monkeypatch.setattr(watches, "_save", lambda data: saves.append(1) or save(data))
+    later = time.time() + 3600
+    results = watches.run(items=items, now=later, limit=3, workers=2)
+    assert sorted(r["check"] for r in results) == names
+    assert len(saves) == 2  # sync, then all three receipts
+    assert all(b["last"]["at"] == later and b["first_real_pass"]
+               for b in watches._load()["bindings"].values())
+
+
+def test_receipts_already_collected_survive_a_later_recording_error(env, tmp_path, monkeypatch):
+    q, cli, _a, _ov, name = env
+    for check_name in ("one", "two"):
+        watches.register(check_name, command=shlex.join([
+            sys.executable, "-c", f"print({json.dumps(dict(status='pending', evidence=check_name))!r})"]),
+            cwd=str(tmp_path), where="test host", schedule="test", every=60, queue="WATCH-FAIL")
+    ref = _ticket(q, name)
+    assert cli.main(["close", ref, "--worker", "w1", "--summary", "watching", "--no-code",
+                     "--watch", "one", "--watch", "two"]) == 0
+    items = [q.get(ref)]
+    watches.sync(items)
+    record, calls = watches._record, []
+
+    def fail_second(*args):
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("filing failed")
+        record(*args)
+
+    monkeypatch.setattr(watches, "_record", fail_second)
+    later = time.time() + 3600
+    with pytest.raises(RuntimeError):
+        watches.run(items=items, now=later, limit=2, workers=1)
+    assert [b["last"].get("at") for b in watches._load()["bindings"].values()].count(later) == 1

@@ -40,3 +40,17 @@ def test_a_recorded_exit_is_read_once_and_a_live_worker_is_rechecked(tmp_path, m
     path.write_text('{"ended_at": "2026-12-25T00:01:00Z", "rc": 0}')
     assert usage._has_exited(str(path)) and usage._has_exited(str(path))
     assert len(reads) == 3
+
+
+def test_settle_pass_honours_the_daemon_interval(monkeypatch):
+    from watchtower import usage
+    passes = []
+    monkeypatch.setattr(usage, "_reconcile", lambda: passes.append(1))
+    monkeypatch.setattr(usage, "_settled_at", None)
+    monkeypatch.setattr(usage, "SETTLE_INTERVAL_S", 300.0)
+    usage.reconcile()
+    usage.reconcile()
+    assert len(passes) == 1
+    monkeypatch.setattr(usage, "_settled_at", usage.time.monotonic() - 301)
+    usage.reconcile()
+    assert len(passes) == 2

@@ -6619,6 +6619,7 @@ DAEMON_MEMO_TTLS = (
     ("github_pipeline", "STAT_TTL_S", 1.0),
     ("observations", "PATHS_TTL_S", 60.0),
     ("workers", "PID_ALIVE_TTL_S", 1.0),
+    ("usage", "SETTLE_INTERVAL_S", 300.0),
 )
 
 

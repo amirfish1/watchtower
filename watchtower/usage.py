@@ -493,6 +493,13 @@ def capture(item: dict, callback, *args) -> None:
                                "errors": [{"error": type(exc).__name__}], "completeness": "partial"}
 
 
+# Seconds between settle passes; the daemon raises it (cli.DAEMON_MEMO_TTLS).
+# Each pass re-checks every unsettled attempt (~12k), and late totals are not
+# urgent (WT-196).
+SETTLE_INTERVAL_S = 0.0
+_settled_at = None
+
+
 def reconcile() -> None:
     """Re-read late telemetry idempotently. Only exclusive, ended sessions settle.
 
@@ -500,6 +507,11 @@ def reconcile() -> None:
     honestly. Preserve its provenance and mark it partial instead of estimating.
     No remote issue writes and no lifecycle changes occur here.
     """
+    global _settled_at
+    now = time.monotonic()
+    if _settled_at is not None and now - _settled_at < SETTLE_INTERVAL_S:
+        return
+    _settled_at = now
     from . import workers
     # One registry read and one transcript lookup per session per pass,
     # not one per attempt (WT-9). Thread-local: dashboard/poller threads
@@ -600,6 +612,8 @@ _EXITED: dict = {}
 def _has_exited(path: str) -> bool:
     """Whether this exit file records an end. An end is final, so read it once:
     every settled attempt is re-checked each tick (WT-196)."""
+    if not path:
+        return False
     if path in _EXITED:
         return True
     from . import workers
