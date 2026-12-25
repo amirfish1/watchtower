@@ -28,6 +28,26 @@ def _subtract(a, b):
     return a - b if a is not None and b is not None and a >= b else None
 
 
+# Well above the fleet's working set (2026-12: ~4.2k transcripts, ~23k ledgers).
+MEMO_LIMIT = 65536
+
+
+def _remember(memo: dict, key, value) -> None:
+    """Bounded memo insert that survives a working set larger than the bound.
+
+    Each reconcile pass scans its keys in the same order, so clearing a full
+    memo (or evicting the oldest entry) misses on every one of them: 4.2k
+    transcripts against a 4096 cap re-parsed 10 GB every pass. Evicting the
+    newest entry keeps all but the overflow cached.
+    """
+    if key not in memo and len(memo) >= MEMO_LIMIT:
+        try:
+            memo.popitem()
+        except KeyError:
+            pass  # another thread emptied it
+    memo[key] = value
+
+
 def parse(path: str, engine: str) -> dict:
     """Return unique provider observations; malformed/truncated lines are ignored.
 
@@ -50,9 +70,7 @@ def parse(path: str, engine: str) -> dict:
     _PARSED.last = None
     result = _parse(path, engine)
     if stamp and result["status"] != "unavailable":
-        if len(_PARSE_MEMO) >= 4096:
-            _PARSE_MEMO.clear()
-        _PARSE_MEMO[(path, engine)] = (stamp, result)
+        _remember(_PARSE_MEMO, (path, engine), (stamp, result))
         _PARSED.last = (path, engine, stamp)
         result = dict(result, units=dict(result["units"]))
     return result
@@ -358,9 +376,7 @@ def _location(item: dict):
     namespace = item.get("_usage_namespace") or f"local:{base}"
     key = hashlib.sha256(f"{namespace}:{item.get('ref')}".encode()).hexdigest()
     res = root / (key + ".json")
-    if len(_LOCATION_MEMO) >= 16384:
-        _LOCATION_MEMO.clear()
-    _LOCATION_MEMO[store_key] = res
+    _remember(_LOCATION_MEMO, store_key, res)
     return res
 
 
@@ -439,9 +455,8 @@ def attach(item: dict) -> dict:
     if hit is None or hit[0] != stamp:
         record = _read(path)
         projected = projection(record["token_usage"]) if record.get("token_usage") else None
-        if len(_ATTACH_MEMO) >= 16384:
-            _ATTACH_MEMO.clear()
-        _ATTACH_MEMO[path] = hit = (stamp, projected)
+        hit = (stamp, projected)
+        _remember(_ATTACH_MEMO, path, hit)
     if hit[1] is not None:
         item["token_usage"] = copy_projection(hit[1])
     return item
@@ -541,9 +556,8 @@ def _ledger_meta(path):
         attempts = _read(path).get("token_usage", {}).get("attempts", [])
         keys = [(a.get("session_id") or a["worker_id"], a["id"]) for a in attempts]
         digests = [_digest(a) for a in attempts if not _skips(a)]
-        if len(_OWNER_MEMO) >= 16384:
-            _OWNER_MEMO.clear()
-        _OWNER_MEMO[path] = hit = (stamp, keys, digests)
+        hit = (stamp, keys, digests)
+        _remember(_OWNER_MEMO, path, hit)
     return hit[1], hit[2]
 
 
@@ -573,9 +587,7 @@ def _snapshot_fingerprint(snap: dict, parsed) -> str:
     fp = _SNAP_FP_MEMO.get(key)
     if fp is None:
         fp = _fingerprint(snap)
-        if len(_SNAP_FP_MEMO) >= 16384:
-            _SNAP_FP_MEMO.clear()
-        _SNAP_FP_MEMO[key] = fp
+        _remember(_SNAP_FP_MEMO, key, fp)
     return fp
 
 
