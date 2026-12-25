@@ -347,7 +347,7 @@ from the configured repository, so GitHub is the visible storage layer.
 GitHub body writes use a cross-host repository mutex. All writing hosts must
 adopt it; see [locking, crash recovery and rollout](docs/github-write-lock.md).
 
-Whether a ticket gets worked comes from three independent inputs, not from a
+Whether a ticket gets worked comes from a few independent inputs, not from a
 whitelist label:
 
 | Input | Lives on | Default |
@@ -356,9 +356,11 @@ whitelist label:
 | `watchtower:no-auto-drain` | issue label | absent |
 | `watchtower:play` (`wt run MYAPP-123`) | issue label | absent |
 | `grace_s` (`wt config -q MYAPP --grace-s 180`) | queue | 180s |
+| `auto_drain_from` (`wt config -q MYAPP --auto-drain-from maintainers`) | queue | `anyone` |
 
 ```
 auto_eligible   = auto_drain AND NOT no-auto-drain AND age >= grace_s
+                  AND (auto_drain_from is anyone OR the issue is trusted)
 manual_eligible = run_requested            # wt run / the dashboard Run action
 work_it         = auto_eligible OR manual_eligible
 ```
@@ -366,11 +368,23 @@ work_it         = auto_eligible OR manual_eligible
 So a queue with drain on works every open issue except the ones labelled
 `watchtower:no-auto-drain`, and leaves brand-new issues alone for `grace_s`
 seconds so a human can label them first. `wt run MYAPP-123` overrides all
-three. `wt add --run` files a ticket and requests the same immediate dispatch
+of them. `wt add --run` files a ticket and requests the same immediate dispatch
 in one command, for both local and GitHub-backed queues. It preserves queue
 policy for other tickets. Dependencies, readiness, planning gates, model
 requirements and worker capacity still apply, and a new worker needs time to
 start. `--run` cannot be combined with `--claim` or `--group-parent`.
+
+On a public repo anyone can file an issue, so set `--auto-drain-from
+maintainers` before turning drain on. Workers then start only issues filed by a
+repo owner, member or collaborator, or issues where such a person put the
+queue's label (`watchtower:MYAPP`) on after reading them. The label stops
+counting if the issue's author edits the title or text afterwards, and a label
+applied by an issue form or a bot never counts. If GitHub cannot say who filed
+an issue, it is not started. Workers on such a queue, including ones started by
+`wt run`, do not get comments by people outside the project; the ticket text
+says how many were left out. An edit made after a worker has claimed the issue
+is not caught, so label only what you would run.
+
 For an execution wait on a GitHub-backed ticket, use
 `wt edit MYAPP-123 --after RELEASE-45`. Blockers may belong to another
 configured GitHub queue or a local queue. The dependent stays out of

@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-25 — auto-drain only for maintainers' issues (WT-200)
+
+- `wt config -q Q --auto-drain-from maintainers` limits a GitHub queue's
+  auto-drain to issues filed by an owner, member or collaborator, or given the
+  queue's label by one. The default, `anyone`, is unchanged, and `wt run`
+  ignores the setting. `wt config -q Q --json` reports it as `auto_drain_from`.
+- On such a queue workers do not receive comments by people outside the project.
+
 ## 2026-12-25 — safe learnings folds (WT-198)
 
 - `wt learnings fold|save|release` folds a queue's pending learnings under one

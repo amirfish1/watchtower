@@ -5,7 +5,7 @@ can be consumed as authority. Every other comment/source change remains hashed.
 """
 import copy
 import hashlib
-from . import autodecide, github_backend as gh
+from . import autodecide, github_backend as gh, issue_trust
 
 
 def answer_content_proof(item, expected_text):
@@ -38,8 +38,10 @@ def answer_content_proof(item, expected_text):
     excluded, proof = matches[0]
     body, _ = gh._split_body(item['_github_body'])
     original = copy.deepcopy(item)
-    original['text'] = gh._issue_text(body, item.get('note'), item.get('title'),
-                                     [c for i, c in enumerate(item['_github_comments']) if i != excluded])
+    original['text'] = issue_trust.with_note(
+        gh._issue_text(body, item.get('note'), item.get('title'),
+                       [c for i, c in enumerate(item['_github_comments']) if i != excluded]),
+        item.get('comments_left_out') or 0)
     return autodecide.ticket_revision(original), proof
 
 

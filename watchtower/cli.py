@@ -5826,7 +5826,7 @@ def _warn_if_public_repo(queue: str, config) -> None:
     starts working strangers', so it must be said at the point of decision.
     Never fatal — an unreachable/unknown repo just says nothing.
     """
-    if config.backend(queue) != "github":
+    if config.backend(queue) != "github" or config.auto_drain_from(queue) == "maintainers":
         return
     try:
         from .github_backend import public_repo_warning
@@ -6002,6 +6002,12 @@ def cmd_config(args: argparse.Namespace) -> int:
     if not _validate_queue_worker_settings(args, config):
         return 1
     changed = []
+    drain_from = getattr(args, "auto_drain_from", None)
+    if drain_from == "maintainers" and (
+            getattr(args, "backend", None) or config.backend(args.queue)) != "github":
+        print(f"error: {args.queue} is not a GitHub-backed queue; only GitHub says who "
+              "filed an issue", file=sys.stderr)
+        return 1
     kind = getattr(args, "kind", None)
     # Validate the combined request before changing any settings.
     if getattr(args, "auto_drain", None) == "on" and (kind or config.queue_kind(args.queue)) == "tracker":
@@ -6012,6 +6018,10 @@ def cmd_config(args: argparse.Namespace) -> int:
         if kind == "tracker":
             q.detach_tracker_claims(args.queue)
         changed.append(f"kind={kind}")
+    # Before auto-drain goes on, so no pass sees it on without the limit.
+    if drain_from is not None:
+        config.set_auto_drain_from(args.queue, drain_from)
+        changed.append(f"auto_drain_from={drain_from}")
     # Delegate drain-related flags first so enabling auto-drain also auto-starts.
     auto_drain = getattr(args, "auto_drain", None)
     if auto_drain is not None:
@@ -6190,6 +6200,7 @@ def cmd_config(args: argparse.Namespace) -> int:
         # answerable from the queue's own config output.
         cfg.setdefault("kind", config.queue_kind(args.queue))
         cfg.setdefault("grace_s", config.grace_s(args.queue))
+        cfg["auto_drain_from"] = config.auto_drain_from(args.queue)
         cfg.setdefault("sent_back_release_min", config.sent_back_release_min(args.queue))
         cfg.setdefault("headroom_dispatch", config.headroom_dispatch(args.queue))
         from . import roles as _roles
@@ -9402,6 +9413,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--type", action="append", default=None, choices=["bug", "feature"],
                    help="restrict auto-drain to these ticket types (requires --auto-drain on). "
                         "A run request (`wt run`, release live check) still runs whatever its type")
+    s.add_argument("--auto-drain-from", default=None, dest="auto_drain_from",
+                   choices=["anyone", "maintainers"],
+                   help=(
+                       "whose GitHub issues auto-drain may start (default anyone). "
+                       "maintainers: only issues filed by an owner, member or "
+                       "collaborator, or given the queue's label by one; workers "
+                       "also do not see other people's comments. `wt run` ignores it."
+                   ))
     s.add_argument("--grace-s", default=None, type=int, dest="grace_s",
                    help=(
                        "seconds a new ticket is left alone before auto-drain may "

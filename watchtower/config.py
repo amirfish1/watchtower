@@ -774,6 +774,29 @@ def grace_s(queue: str) -> int:
     return value if value >= 0 else DEFAULT_GRACE_S
 
 
+AUTO_DRAIN_FROM = ("anyone", "maintainers")
+
+
+def set_auto_drain_from(queue: str, who: str) -> Dict[str, Any]:
+    """Whose GitHub issues auto-drain may start (WT-200, see issue_trust)."""
+    if who not in AUTO_DRAIN_FROM:
+        raise ValueError(f"auto-drain-from must be one of {', '.join(AUTO_DRAIN_FROM)}")
+    data = _load()
+    q = data.setdefault(queue, {})
+    if who == "anyone":
+        q.pop("auto_drain_from", None)
+    else:
+        q["auto_drain_from"] = who
+    _save(data)
+    return q
+
+
+def auto_drain_from(queue: str) -> str:
+    """``anyone`` unless limited. A value this version does not know was meant
+    as some limit, so it reads as the strict one."""
+    return "anyone" if _queue_entry(queue).get("auto_drain_from", "anyone") == "anyone" else "maintainers"
+
+
 def github_queues_for_repo(repo: str) -> list:
     """Every github-backed queue configured against ``repo`` (OWNER/REPO).
 

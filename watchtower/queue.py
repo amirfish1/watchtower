@@ -749,6 +749,7 @@ def _github_backend_for_project(project: Any):
             # judges every item against one policy snapshot per operation.
             auto_drain=config.auto_drain(proj),
             grace_s=config.grace_s(proj),
+            auto_drain_from=config.auto_drain_from(proj),
             partition_by_label=len(config.github_queues_for_repo(repo)) > 1,
         )
     except Exception:

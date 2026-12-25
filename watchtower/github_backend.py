@@ -29,6 +29,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from . import github_history_archive as gha
 from . import github_rest_reads
+from . import issue_trust
 from .config import CATCH_ALL_LABEL
 from .dependencies import local_host, supersession_ref
 from .queue import (
@@ -2447,7 +2448,9 @@ def public_repo_warning(queue: str, repo: str) -> str:
     return (
         f"WARNING: {repo} is a PUBLIC repo. With drain on, {queue} workers will "
         f"pick up issues filed by anyone, including strangers. Label an issue "
-        f"{NO_AUTO_DRAIN_LABEL} to keep agents off it, or run `wt drain off {queue}`."
+        f"{NO_AUTO_DRAIN_LABEL} to keep agents off it, limit drain to the project's own "
+        f"people with `wt config -q {queue} --auto-drain-from maintainers`, "
+        f"or run `wt drain off {queue}`."
     )
 
 
@@ -2465,6 +2468,7 @@ class GitHubIssuesBackend:
         grace_s: Optional[int] = None,
         partition_by_label: Optional[bool] = None,
         queue_label: Optional[str] = None,
+        auto_drain_from: Optional[str] = None,
     ):
         self.queue = queue
         self.repo = str(repo or "").strip()
@@ -2495,6 +2499,12 @@ class GitHubIssuesBackend:
         # config file get the safe defaults (drain off, standard grace).
         self.auto_drain = bool(auto_drain) if auto_drain is not None else self._config_auto_drain()
         self.grace_s = int(grace_s) if grace_s is not None else self._config_grace_s()
+        # WT-200: work only the project's own issues without a human's go.
+        self.maintainers_only = (
+            auto_drain_from if auto_drain_from is not None else self._config_auto_drain_from()
+        ) != issue_trust.ANYONE
+        # The label a maintainer vouches with; a catch-all queue has none.
+        self.trust_label = "" if self.catch_all else self.queue_label
         # `watchtower:<QUEUE>` is inert when this repo backs exactly one queue.
         # It keeps one job -- and only this one: partitioning a repo shared by
         # two or more queues, where nothing else can say which issue is whose.
@@ -2529,6 +2539,10 @@ class GitHubIssuesBackend:
             return config.queue_label(self.queue)
         except Exception:
             return f"watchtower:{self.queue}"
+
+    def _config_auto_drain_from(self) -> str:
+        from . import config
+        return config.auto_drain_from(self.queue)
 
     def _config_auto_drain(self) -> bool:
         try:
@@ -2903,7 +2917,36 @@ class GitHubIssuesBackend:
             self.run_requested_label,
             self.auto_drain,
             self.grace_s,
+            self.maintainers_only,
         )
+
+    def _trust(self, issues: List[Dict[str, Any]], *,
+               ask: bool = True) -> Dict[int, "issue_trust.Verdict"]:
+        """Verdicts for the issues auto-drain could start (WT-200); {} when the
+        queue takes anyone's. Skips issues another input already decides."""
+        if not self.maintainers_only or not self.auto_drain:
+            return {}
+        decided = {self.no_auto_drain_label, self.run_requested_label, self.in_progress_label}
+        asked = [
+            issue for issue in issues
+            if str(issue.get("state") or "").upper() == "OPEN"
+            and not decided.intersection(_label_names(issue.get("labels")))
+        ]
+        unknown = (False, issue_trust.NOT_CHECKED)
+        return {**{int(issue.get("number") or 0): unknown for issue in asked},
+                **issue_trust.verdicts(self, asked, ask=ask)}
+
+    def _trust_detail(self, item: Dict[str, Any]) -> str:
+        why = (item.get("auto_drain_trust") or {})
+        return f", maintainers only: {why['reason']}" if why and not why["trusted"] else ""
+
+    def _confirm_trust(self, number: Any) -> "issue_trust.Verdict":
+        """The verdict read from GitHub now, never from the cache."""
+        try:
+            return issue_trust.check(self, [number]).get(
+                int(number), (False, issue_trust.NOT_CHECKED))
+        except GitHubBackendError as exc:
+            return False, f"{issue_trust.NOT_CHECKED} ({exc})"
 
     def _attach_usage(self, item: Dict[str, Any]) -> Dict[str, Any]:
         """Merge the ticket's private usage ledger projection (in place)."""
@@ -2913,11 +2956,18 @@ class GitHubIssuesBackend:
         item.pop("_usage_namespace", None)
         return item
 
-    def _issue_to_item(self, issue: Dict[str, Any], *, attach_usage: bool = True) -> Dict[str, Any]:
+    def _issue_to_item(self, issue: Dict[str, Any], *, attach_usage: bool = True,
+                       trust: Optional["issue_trust.Verdict"] = None) -> Dict[str, Any]:
         """``attach_usage=False`` leaves the body's own ``token_usage``: the
         list memo attaches ledgers per read, since the sidecar overlay never
-        reads or writes ``token_usage`` (WT-113)."""
+        reads or writes ``token_usage`` (WT-113). ``trust`` is the issue's
+        verdict on a maintainers-only queue; without one it is not trusted."""
         comments_raw = issue.get("comments")
+        left_out = 0
+        if self.maintainers_only:
+            # Here, so no reader of the item can hand a stranger's comment to
+            # a worker: not the text, not the raw list, not the history.
+            comments_raw, left_out = issue_trust.split_comments(comments_raw)
         # A fetched list, even an empty one (every comment deleted), is not
         # an omitted one: get() must resolve against it, so it is never
         # memoized beside the list path's comment-less conversion (WT-45).
@@ -2952,6 +3002,7 @@ class GitHubIssuesBackend:
                 issue.get("updatedAt"),
                 state,
                 self._memo_config(),
+                trust,
             )
             cached_base = self._ISSUE_TO_ITEM_MEMO.get(memo_key)
             if cached_base is not None:
@@ -2967,7 +3018,8 @@ class GitHubIssuesBackend:
         body, meta = _split_body_shared(str(issue.get("body") or ""))
         meta = _issue_metadata_for_state(meta, state)
         submitter = str(meta.get("submitter") or "")
-        text = _issue_text(body, meta.get("note"), issue.get("title"), issue.get("comments"))
+        text = _issue_text(body, meta.get("note"), issue.get("title"), comments_raw)
+        text = issue_trust.with_note(text, left_out)
         labels = _label_names(issue.get("labels"))
         assignees = _assignee_logins(issue.get("assignees"))
         # Membership, not admission: under the blacklist model every issue in
@@ -2991,6 +3043,7 @@ class GitHubIssuesBackend:
 
         # Eligibility: three independent inputs, two derived predicates.
         #   auto_eligible   = auto_drain AND NOT no-auto-drain AND age >= grace_s
+        #                     AND (anyone's issues allowed OR this one trusted)
         #   manual_eligible = run_requested   (play beats all three of them)
         #   work_it         = auto_eligible OR manual_eligible
         no_auto_drain = self.no_auto_drain_label in labels
@@ -3005,6 +3058,7 @@ class GitHubIssuesBackend:
             and self.auto_drain
             and not no_auto_drain
             and _age_seconds(created_at) >= self.grace_s
+            and (not self.maintainers_only or bool(trust and trust[0]))
         )
         manual_eligible = bool(workable and run_requested)
         work_it = auto_eligible or manual_eligible
@@ -3115,6 +3169,10 @@ class GitHubIssuesBackend:
                 if isinstance(comments_raw, list) else []
             ),
         }
+        if trust is not None and status == "open":
+            item["auto_drain_trust"] = {"trusted": trust[0], "reason": trust[1]}
+        if left_out:
+            item["comments_left_out"] = left_out
         if status == "closed":
             item["closed_by"] = meta.get("closed_by") or item.get("claimed_by")
             item["closed_machine"] = meta.get("closed_machine") or item.get("claimed_machine")
@@ -3793,7 +3851,16 @@ class GitHubIssuesBackend:
                 return (not entry.get("tombstone")
                         and (entry.get("pending_answer") or {}).get("state") == "routing")
             issues = [issue for issue in issues if candidate(issue)]
-        items = [self._issue_to_item(issue, attach_usage=False) for issue in issues]
+        # A snapshot or blocked-only read decides no claim, so it never asks.
+        ask_trust = not (snapshot_only or blocked_only)
+        trust = self._trust(issues, ask=ask_trust)
+        if self.maintainers_only:
+            valid_until = min(valid_until, now + issue_trust.RETRY_S)
+        # Only a queue that limits its authors has verdicts to pass on.
+        items = [self._issue_to_item(issue, attach_usage=False,
+                                     **({"trust": trust.get(int(issue.get("number") or 0))}
+                                        if self.maintainers_only else {}))
+                 for issue in issues]
         if self.partition_by_label:
             # Two or more queues share this repo: each shows only its own
             # slice, because nothing but the legacy label can tell them apart.
@@ -3885,6 +3952,8 @@ class GitHubIssuesBackend:
             related_snapshots.remember(self.repo, issue)
         except (OSError, ValueError, KeyError, TypeError):
             pass
+        if self.maintainers_only:
+            return self._issue_to_item(issue, trust=self._trust([issue]).get(int(issue.get("number") or 0)))
         return self._issue_to_item(issue)
 
     def cached_dependency(self, ref: str) -> Optional[Dict[str, Any]]:
@@ -4514,13 +4583,20 @@ class GitHubIssuesBackend:
                     f"{ref} is not eligible to run "
                     f"(auto_drain={'on' if self.auto_drain else 'off'}, "
                     f"no-auto-drain={'yes' if item.get('no_auto_drain') else 'no'}, "
-                    f"grace={self.grace_s}s); run `wt run {ref}` to work it anyway"
+                    f"grace={self.grace_s}s"
+                    f"{self._trust_detail(item)}); run `wt run {ref}` to work it anyway"
                 )
             if item.get("blocked_by"):
                 by_ref = self._blocker_index([item], item["blocked_by"])
                 state, blocker = blocker_verdict(item, by_ref)
                 if state != "ok":
                     raise ValueError(f"{ref} {state} on {blocker}")
+            if self.maintainers_only and not item.get("manual_eligible"):
+                # After the read above, so an edit made since the label counts.
+                trusted, why = self._confirm_trust(item["number"])
+                if not trusted:
+                    raise ValueError(f"{ref} is not eligible to run: {why}; "
+                                     f"run `wt run {ref}` to work it anyway")
             number = str(item["number"])
             body, meta = _split_body(item.get("_github_body") or item.get("text", ""))
             # A fresh claim on an issue reopened outside wt drops the ended
@@ -4671,6 +4747,10 @@ class GitHubIssuesBackend:
             self._usage_history(meta, number, "reopen", reason=reason)
             release_labels = (["--add-label", self.run_requested_label]
                               if release_expect is not None and (extras or {}).get("run_requested") else [])
+            if release_labels and self.maintainers_only and not self._confirm_trust(number)[0]:
+                # The wait lives in the issue body, which its author can write.
+                # Reopen it, but leave the go to a human (WT-200).
+                release_labels = []
             self._edit_body(item, body, meta, "--remove-label", self.in_progress_label, *release_labels)
             if release_expect is not None and not self._release_edit_matches(number, extras):
                 return None

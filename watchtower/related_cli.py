@@ -3,7 +3,7 @@ import json
 import sys
 import urllib.error
 import sqlite3
-from . import related
+from . import issue_trust, related
 
 
 def render(result):
@@ -39,7 +39,8 @@ def claim_context(item, worker):
     try:
         result = related.lookup(item, worker=worker)
         # Keep JSON small; full candidate prose remains available via related.
-        result["hits"] = [{k: v for k, v in h.items() if k != "item"} for h in result["hits"]]
+        result["hits"] = issue_trust.scrub_hits(
+            [{k: v for k, v in h.items() if k != "item"} for h in result["hits"]])
         return result
     except (OSError, ValueError, sqlite3.Error) as exc:
         return {"hits": [], "error": str(exc),
@@ -75,7 +76,8 @@ def command(args):
                 if args.triage:
                     result["triage"] = related.triage(item, result["hits"])
                 result["commits"] = related.commit_hits(item)
-                result["hits"] = [{k: v for k, v in h.items() if k != "item"} for h in result["hits"]]
+                result["hits"] = issue_trust.scrub_hits(
+                    [{k: v for k, v in h.items() if k != "item"} for h in result["hits"]])
         if args.json:
             print(json.dumps(result, indent=2))
         elif "confirmation" in result:

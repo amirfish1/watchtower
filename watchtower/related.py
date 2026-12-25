@@ -19,7 +19,7 @@ import time
 import urllib.request
 import urllib.error
 
-from . import storage
+from . import issue_trust, storage
 from .refs import canonical_ref
 
 DAY = 86400
@@ -619,8 +619,10 @@ def links(item):
 
     active = {}
     texts = [(h.get("text", ""), h.get("at")) for h in item.get("history") or []]
-    texts += [(h.get("body", ""), h.get("createdAt")) for h in
-              (item.get("comments") or item.get("_github_comments") or []) if isinstance(h, dict)]
+    comments = item.get("comments") or item.get("_github_comments") or []
+    if issue_trust.limited(item.get("project")):
+        comments, _ = issue_trust.split_comments(comments)
+    texts += [(h.get("body", ""), h.get("createdAt")) for h in comments if isinstance(h, dict)]
     # GitHub may expose an older entry only in comments and a later correction
     # in metadata history. Replay both in timestamp order.
     for text, at in sorted(texts, key=lambda entry: instant(entry[1])):

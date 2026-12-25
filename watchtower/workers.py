@@ -9021,6 +9021,8 @@ def _reconcile_staffing_locked(dry_run, only_queue, result, reconcile_id, staffi
                 _bump("opted out of auto-drain")
             elif _age_seconds(it.get("created_at")) < grace:
                 _bump(f"within grace_s={grace}")
+            elif (it.get("auto_drain_trust") or {}).get("trusted") is False:
+                _bump("not from a maintainer")
             else:
                 # auto_eligible is False and neither the opt-out nor grace
                 # explains it. Name only what we know -- the predicate said
