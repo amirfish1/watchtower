@@ -124,6 +124,14 @@ for (const visibility of ['PUBLIC', ''])
     await ui.unmount()
   })
 
+test('opens the queue with the GitHub issues when a project has several', async ($, on) => {
+  const local = { ...shop, queue: 'A-LOCAL-LIST', github_repo: '' }
+  const ran = machine(on, { queues: [local, shop] })
+  await $.command.run({ command: 'issues', args: '' } as never)
+
+  expect(ran).toContain('wt ls -q SHOP --json')
+})
+
 test('sets up without taking over another project’s queue', async ($, on) => {
   const other = { ...shop, repo_path: '/elsewhere/shop', github_repo: 'them/shop' }
   const ran = machine(on, { queues: [other] })

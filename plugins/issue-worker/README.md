@@ -29,16 +29,17 @@ You need Claude Code 2.1.286 or later, macOS or Linux, Python 3.11+, and the
 
    Or use `pipx install` with the same address.
 
-2. Add the plugin. At the prompt of a Claude Code terminal session:
+2. Add the plugin, in your terminal:
 
+   ```bash
+   claude plugin install issue-worker --marketplace amirfish1/watchtower
    ```
-   /plugin install issue-worker --marketplace amirfish1/watchtower
-   ```
 
-   In Claude Desktop: click **+** next to the prompt box, then **Plugins**, **Add
-   marketplace**, enter `amirfish1/watchtower`, and add `issue-worker`.
+   Claude Code in the terminal and local Code sessions in Claude Desktop share this install,
+   so it covers both. The Plugins window in Claude Desktop's sidebar lists the plugins of your
+   Claude account, not this one. For an SSH session, install it on the remote machine.
 
-Then open a project and type `/issues`. The first time, press **Watch this project's issues**.
+Then start a new session in a project's folder and type `/issues`. The first time, press **Watch this project's issues**.
 `/issues NAME` shows another WatchTower queue.
 
 ## Before you press Fix

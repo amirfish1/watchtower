@@ -1,6 +1,6 @@
 {
   "name": "issue-worker",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Your GitHub issues beside the chat. Press Fix and a background Claude agent works on one, closes it when done, and asks you only when it needs a decision.",
   "author": {
     "name": "Amir Fish"

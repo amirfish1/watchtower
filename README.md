@@ -81,13 +81,13 @@ use.
 
 The `issue-worker` plugin shows a project's GitHub issues in a pane next to the chat. Press
 **Fix** and a background agent works on that issue, asks you in the pane if it needs a
-decision, and closes it when done. With `wt` installed, type this in a Claude Code session:
+decision, and closes it when done. With `wt` installed:
 
-```
-/plugin install issue-worker --marketplace amirfish1/watchtower
+```bash
+claude plugin install issue-worker --marketplace amirfish1/watchtower
 ```
 
-Then type `/issues`. Agents run commands without asking permission, so read
+Then type `/issues` in a new Claude Code session. Agents run commands without asking permission, so read
 [the plugin's README](plugins/issue-worker/README.md) first.
 
 ### Agent skills (Claude Code + Codex + Antigravity)

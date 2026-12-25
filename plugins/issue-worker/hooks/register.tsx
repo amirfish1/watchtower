@@ -126,6 +126,8 @@ const refresh = async ($: EngineInterface) => {
     const queues = await listQueues($)
     const found =
       queues.find(one => known.repo === repo.root && one.queue === known.queue) ??
+      // A project can have several queues; the one holding its GitHub issues wins.
+      queues.find(one => one.repo_path === repo.root && one.github_repo) ??
       queues.find(one => one.repo_path === repo.root) ??
       queues.find(one => slug !== '' && one.github_repo === slug)
     const queue = text(found?.queue)
