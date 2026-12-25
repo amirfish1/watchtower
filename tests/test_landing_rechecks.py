@@ -549,3 +549,43 @@ def test_landing_recheck_comment_is_not_a_citation(env, tmp_path, monkeypatch):
     assert len(scan()) == 1
     git(repo, "update-ref", main, tip)
     assert scan() == []
+
+
+def test_queued_recheck_is_dropped_once_its_ticket_closes(env, tmp_path, monkeypatch):
+    q, _, _, _, project = env
+    monkeypatch.setattr(landing_rechecks.config, "all_queues", lambda: {
+        "REPO-FIXER": {"auto_drain": True},
+        project: {"backend": "github", "github_repo": "test-owner/test-repo"} if project == "GHI" else {},
+    })
+
+    def recheck(ref, source=landing_rechecks.SOURCE):
+        return q.enqueue(project="REPO-FIXER", source=source, note="Fixture",
+                         title=f"Recheck {ref} after 123456789abc landed")["ref"]
+
+    closed, waiting, unreadable = (
+        q.enqueue(project=project, title=name, note=name)["ref"] for name in ("Closed", "Waiting", "Unreadable"))
+    claimed = recheck(closed)
+    q.claim_by_ref(claimed, "reviewer")
+    dropped = [recheck(closed), recheck(closed)]
+    kept = [recheck(waiting), recheck(unreadable), recheck(closed, source="wt")]
+    q.close(closed, resolution="Delivered")
+    q.close(unreadable, resolution="Delivered")
+    if project == "GHI":
+        from watchtower import github_backend
+        github_backend.refresh_persisted_list_cache("test-owner/test-repo")
+
+    real = q.get
+
+    def get(ref):
+        if ref == unreadable:
+            raise OSError("offline")
+        return real(ref)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(q, "get", get)
+        assert landing_rechecks.reconcile(store=tmp_path / "heads.json", force=True) == []
+    for ref in dropped:
+        assert q.get(ref)["status"] == "closed"
+        assert "closed before this recheck started" in q.get(ref)["resolution"]["summary"]
+    assert q.get(claimed)["status"] == "in_progress"
+    assert {q.get(ref)["status"] for ref in kept} == {"open"}

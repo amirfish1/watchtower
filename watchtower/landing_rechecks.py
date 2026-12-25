@@ -288,6 +288,40 @@ def _record_locked(item, repo, branches, tip, matched, queues, backend):
     return job["ref"]
 
 
+def _retire_closed():
+    """Close queued reviews whose ticket has closed since they were filed.
+
+    A burst of landings can queue one review per commit; the first may settle
+    the ticket while the rest still wait for a worker.
+    """
+    queued = {}
+    for job in q.list_items(status="open", project=_REVIEW_QUEUE, readonly=True):
+        found = re.match(r"Recheck (\S+) after ", str(job.get("title") or ""))
+        if found and job.get("source") == SOURCE and not job.get("needs_input"):
+            queued.setdefault(found[1], []).append(job["ref"])
+    if not queued:
+        return []
+    # The cached snapshot spares a remote read for every ticket still open.
+    items, _ = watches.inventory(open_only=True, include_closed_local=True)
+    still_open = {item["ref"] for item in items if item.get("status") != "closed"}
+    retired = []
+    for ref in sorted(queued.keys() - still_open):
+        try:
+            target = q.get(ref)
+        except Exception:  # noqa: BLE001 - an unreadable ticket keeps its review
+            continue
+        if not target or target.get("status") != "closed":
+            continue
+        for job in queued[ref]:
+            # A review claimed in the meantime stays with its worker.
+            if q.update_status(job, "closed", by_kind="system", require_status="open", resolution={
+                "summary": f"Not needed: {ref} closed before this recheck started.",
+                "no_code": True,
+            }):
+                retired.append(job)
+    return retired
+
+
 def reconcile(*, store=None, force=False):
     """Observe remote-tracking changes without fetching or touching working trees."""
     global _LAST_SCAN
@@ -299,6 +333,7 @@ def reconcile(*, store=None, force=False):
     review = queues.get(_REVIEW_QUEUE, {})
     if review.get("backend") == "github" or not review.get("auto_drain"):
         return []
+    _retire_closed()
     repos = {
         str(Path(cfg["repo_path"]).expanduser().resolve())
         for cfg in queues.values()
