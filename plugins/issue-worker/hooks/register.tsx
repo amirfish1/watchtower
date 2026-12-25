@@ -262,8 +262,11 @@ export const register: Register = on => {
 
   // Claude Desktop marks text that came from a link as pasted, so `/issues` in
   // a link would reach the model as a message instead of running the command.
+  // It shows every dropped prompt as an error, so the text says none happened.
   on('prompt.submit', async ($, e, next) =>
-    e.command || !isLinkedCommand(e.text) ? next(e) : { drop: await showPane($, '') },
+    e.command || !isLinkedCommand(e.text)
+      ? next(e)
+      : { drop: `${await showPane($, '')} Nothing went wrong: type /issues to avoid this notice.` },
   )
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {

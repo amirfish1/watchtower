@@ -13,7 +13,8 @@ when it is done, and asks you in the pane when it needs a decision.
 A project without a GitHub remote gets a local list instead.
 
 > **Early release.** The full loop (Fix, question, answer, closed issue) has been checked in
-> a terminal session on Linux. macOS and Claude Desktop have not been checked yet. Please
+> a terminal session on Linux. On macOS the pane has been seen listing issues in Claude
+> Desktop, but Fix has not been tried there yet. Please
 > [report what you see](https://github.com/amirfish1/watchtower/issues).
 
 ## Install
@@ -41,11 +42,11 @@ You need Claude Code 2.1.286 or later, macOS or Linux, Python 3.11+, and the
 
 ## Open the pane
 
-**In Claude Desktop**, run this in your project's folder. It opens a new session in the
-**Code** tab with `/issues` typed in; press Enter.
+**In Claude Desktop**, open the **Code** tab, start a new session in your project's folder
+and type `/issues`. To open that session from a terminal, run this in the folder:
 
 ```bash
-open "claude://code/new?folder=${PWD// /%20}&q=/issues"
+open "claude://code/new?folder=${PWD// /%20}"
 ```
 
 On Linux, use `xdg-open` instead of `open`.
