@@ -77,6 +77,21 @@ def hermetic_config_paths(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def hermetic_worker_registry(tmp_path, monkeypatch):
+    """A test that saves a worker record must never replace the host's registry.
+
+    WT-198: one did, and the live daemon lost track of every running worker.
+    The env var covers module reloads and subprocesses; the attribute covers
+    the already imported module.
+    """
+    from watchtower import workers
+
+    path = tmp_path / "worker-registry" / "workers.json"
+    monkeypatch.setenv("WATCHTOWER_WORKERS_FILE", str(path))
+    monkeypatch.setattr(workers, "WORKERS_FILE", path)
+
+
+@pytest.fixture(autouse=True)
 def hermetic_no_autostart(monkeypatch):
     """`wt drain on` must never spawn a real watcher from a test.
 

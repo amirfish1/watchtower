@@ -75,7 +75,9 @@ doesn't pay a full file rewrite every turn:
   `{queue}.md` (the audit below) only when `wt claim` returns
   `{"stop": true}` (recycle or release), or when you have been idle on a
   drained queue past the floor (~20 min) and `pending.md` is non-empty.
-  After folding, clear `pending.md` of the lines you merged.
+  Always fold with `wt learnings` (audit steps below). Never edit
+  `{queue}.md`, or clear or rename `pending.md`, by hand, and never make your
+  own lock file: a hand fold beside another worker's drops lines (WT-198).
 - **Skip rule:** on a merely-drained queue, if `pending.md` is empty and
   `{queue}.md` was modified within the floor, do nothing — end your turn.
 
@@ -91,10 +93,14 @@ stop, too.
 
 The audit (Tier 2):
 
-1. Read the queue's learnings file at `~/.watchtower/learnings/{queue}.md`
-   (create it if it doesn't exist) and `{queue}.pending.md`.
-2. Fold the pending lines plus anything else the next worker should know
-   from this session into `{queue}.md`: infra changes, recurring ticket
+1. Run `wt learnings fold -q {queue} --worker <your-id>`. It takes the
+   queue's one fold lock and prints the pending lines and the path of a draft
+   copy of `{queue}.md`. New lines other workers append meanwhile wait for the
+   next fold. If it says another worker is folding (exit 3), do not wait:
+   append what only you know to `{queue}.pending.md` and go to step 7. A
+   worker that dies mid-fold loses nothing; the next fold starts with its lines.
+2. In the draft, fold in the pending lines plus anything else the next worker
+   should know from this session: infra changes, recurring ticket
    patterns, gotchas, env quirks. Record VERIFIED facts only. Never record
    rules that tell future workers to distrust their own worker id or to
    treat their own commits, closes, or working-tree hunks as another
@@ -102,7 +108,7 @@ The audit (Tier 2):
    caused workers to destroy their own correct work (CCC-675/676; see
    Resume Check above).
 3. Keep the WHOLE FILE under ~60 lines. This cap is on the whole file, not
-   per-edit — read the current file before editing and prune, don't just
+   per-edit — read the whole draft before editing and prune, don't just
    append unboundedly.
 4. Keep a "Recent fixes" section (if any) to the last 2-3 entries, dropping
    the oldest when you add a new one. Old fixes are recoverable from
@@ -110,7 +116,11 @@ The audit (Tier 2):
 5. Durable design reasoning (why something is structured a certain way,
    multi-paragraph gotchas) belongs in `docs/*.md` with just a one-line
    pointer left in the learnings file — not inlined in full there.
-6. THEN follow the lifecycle for your engine:
+6. Run the `wt learnings save` command that step 1 printed. If it refuses, it
+   changed nothing: do what the message says. If it reports newer pending
+   lines, fold once more. To stop without saving, run the printed
+   `wt learnings release` command.
+7. THEN follow the lifecycle for your engine:
    - **Claude (stream-json over FIFO):** end your turn. Do NOT poll, do NOT
      sleep-loop, and do NOT exit the process yourself. Stdin is a live input
      channel; on a *drained* queue a new ticket arrives as a fresh instruction

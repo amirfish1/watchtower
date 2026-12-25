@@ -7378,6 +7378,49 @@ def cmd_skills(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_learnings(args: argparse.Namespace) -> int:
+    """Fold ``{queue}.pending.md`` into ``{queue}.md`` (worker-runbook Tier 2)."""
+    from . import learnings
+    try:
+        if args.learnings_command == "fold":
+            r = learnings.fold(args.queue, args.worker or os.environ.get("WT_WORKER_ID", ""))
+        elif args.learnings_command == "save":
+            r = learnings.save(args.queue, args.token, unchanged_ok=args.unchanged_ok)
+        else:
+            r = learnings.release(args.queue, args.token)
+    except (learnings.FoldError, OSError) as exc:
+        print(f"wt learnings: {exc}", file=sys.stderr)
+        return 1
+    busy = r["status"] == "busy"
+    if args.json:
+        print(json.dumps(r))
+    elif busy:
+        print(f"{r['holder']} is folding {r['queue']} now. Skip the fold and leave the "
+              f"pending lines for the next one.")
+    elif r["status"] == "folding":
+        q_name, token = r["queue"], r["token"]
+        print(f"Edit this draft: {r['draft']}")
+        if r["continued"]:
+            print("This continues your earlier fold; your draft was kept.")
+        if r["main_changed"]:
+            print(f"{r['main']} was edited since your draft was made: bring that edit into the draft.")
+        if r["recovered"]:
+            print("These lines are from a fold that did not finish. Some may already be in "
+                  "the draft; add only what is missing.")
+        print(f"Then: wt learnings save -q {q_name} --token {token}")
+        print(f"Or stop without saving: wt learnings release -q {q_name} --token {token}")
+        print(f"Finish within {r['expires_in_s'] // 60} minutes. Lines to fold in:\n")
+        print(r["lines"].rstrip("\n") or "(none pending)")
+    elif r["status"] == "saved":
+        print(f"saved {r['main']} ({r['total_lines']} lines)")
+        if r["pending_lines"]:
+            print(f"{r['pending_lines']} newer pending line(s) are waiting: run "
+                  f"`wt learnings fold -q {r['queue']}` again.")
+    else:
+        print(f"released {r['queue']}; its lines wait for the next fold")
+    return 3 if busy else 0
+
+
 def cmd_snapshot(args: argparse.Namespace) -> int:
     """Manage session snapshots ("token-sitter") and detached timers.
 
@@ -7689,6 +7732,7 @@ COMMAND_SECTIONS: List[Tuple[str, str]] = [
     ("Worker protocol", "landing-check"),
     ("Worker protocol", "wait-on"),
     ("Worker protocol", "defer"),
+    ("Worker protocol", "learnings"),
 ]
 # `install` is intentionally absent: it's a hidden alias folded into `wt start`
 # (see cmd_start's first-time auto-install), not a command users need to type.
@@ -7751,6 +7795,7 @@ COMMAND_HELP: Dict[str, str] = {
     "send": "push a message to a worker/agent/session",
     "ask": "ask a target and wait for its reply",
     "interrupt": "interrupt a worker's in-flight turn (the process stays alive)",
+    "learnings": "fold a queue's pending learnings under one lock: `fold`, then `save` or `release`",
     "critique": "spawn 2 cross-family critique agents on a goal",
     "spawn": "spawn one ad-hoc one-shot agent on a goal (WT Spawn)",
     "outbox": "inspect and manage undelivered messages",
@@ -9510,6 +9555,25 @@ def build_parser() -> argparse.ArgumentParser:
     ssub.add_parser("sync", help="symlink into every present harness (default; also runs on `wt install`)")
     ssub.add_parser("status", help="show sync state without changing anything")
     ssub.add_parser("remove", help="remove the managed symlinks")
+
+    s = sub.add_parser("learnings")
+    lsub = s.add_subparsers(dest="learnings_command", required=True)
+    for name, text in (("fold", "take the queue's fold lock and get the lines plus a draft to edit "
+                                "(exit 3: another worker is folding)"),
+                       ("save", "publish the draft as the learnings file and drop the folded lines"),
+                       ("release", "stop without saving; the lines wait for the next fold")):
+        lp = lsub.add_parser(name, help=text, description=text)
+        lp.add_argument("-q", "--queue", required=True)
+        if name == "fold":
+            lp.add_argument("--worker", default="",
+                            help="your session/worker id (default: $WT_WORKER_ID)")
+        else:
+            lp.add_argument("--token", required=True, help="the token `fold` printed")
+        if name == "save":
+            lp.add_argument("--unchanged-ok", action="store_true",
+                            help="save although the draft has no edits (no line was worth keeping)")
+        lp.add_argument("--json", action="store_true")
+        lp.set_defaults(func=cmd_learnings)
 
     s = sub.add_parser("snapshot")
     s.set_defaults(func=cmd_snapshot, snapshot_command=None)

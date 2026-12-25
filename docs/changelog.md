@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-25 — safe learnings folds (WT-198)
+
+- `wt learnings fold|save|release` folds a queue's pending learnings under one
+  lock per queue. Two workers folding at once, a line appended during a fold, or
+  a worker dying mid-fold no longer loses lines. See the Idle Protocol in the
+  [worker runbook](worker-runbook.md#idle-protocol).
+
 ## 2026-11-06 — bounded GitHub issue history (WT-47)
 
 - Move the oldest history entries into hash-chained comment segments, so a long

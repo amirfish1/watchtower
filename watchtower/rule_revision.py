@@ -13,10 +13,11 @@ stop or hold recorded on the ticket outlives any rule revision.
 from __future__ import annotations
 
 import hashlib
-import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+from .learnings import learnings_dir
 
 
 def rule_sources(queue: str) -> List[Tuple[str, Path]]:
@@ -25,9 +26,7 @@ def rule_sources(queue: str) -> List[Tuple[str, Path]]:
     out: List[Tuple[str, Path]] = [("worker runbook", Path(workers._WORKER_RUNBOOK_PATH))]
     name = str(queue or "").strip().upper()
     if name:
-        home = Path(os.environ.get("WATCHTOWER_LEARNINGS_DIR")
-                    or (Path.home() / ".watchtower" / "learnings"))
-        out.append((f"{name} learnings", home / f"{name}.md"))
+        out.append((f"{name} learnings", learnings_dir() / f"{name}.md"))
     return out
 
 
