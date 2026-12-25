@@ -87,7 +87,8 @@ decision, and closes it when done. With `wt` installed:
 claude plugin install issue-worker --marketplace amirfish1/watchtower
 ```
 
-Then type `/issues` in a new Claude Code session. Agents run commands without asking permission, so read
+Then type `/issues` in a new Claude Code session: in a terminal, or in the **Code** tab of
+Claude Desktop (not a regular chat). Agents run commands without asking permission, so read
 [the plugin's README](plugins/issue-worker/README.md) first.
 
 ### Agent skills (Claude Code + Codex + Antigravity)

@@ -39,8 +39,24 @@ You need Claude Code 2.1.286 or later, macOS or Linux, Python 3.11+, and the
    so it covers both. The Plugins window in Claude Desktop's sidebar lists the plugins of your
    Claude account, not this one. For an SSH session, install it on the remote machine.
 
-Then start a new session in a project's folder and type `/issues`. The first time, press **Watch this project's issues**.
-`/issues NAME` shows another WatchTower queue.
+## Open the pane
+
+**In Claude Desktop**, run this in your project's folder. It opens a new session in the
+**Code** tab with `/issues` typed in; press Enter.
+
+```bash
+open "claude://code/new?folder=${PWD// /%20}&q=/issues"
+```
+
+On Linux, use `xdg-open` instead of `open`.
+
+The pane works only in the **Code** tab, in a session that runs on your computer (**Local**).
+In a regular Claude chat `/issues` is just text, even with your project's folder attached.
+
+**In a terminal**, run `claude` in your project's folder and type `/issues`.
+
+The first time, press **Watch this project's issues**. `/issues NAME` shows another
+WatchTower queue.
 
 ## Before you press Fix
 
