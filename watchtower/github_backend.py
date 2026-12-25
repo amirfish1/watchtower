@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from . import body_trust
 from . import github_history_archive as gha
 from . import github_rest_reads
 from . import issue_trust
@@ -144,8 +145,8 @@ _FILER_MARKERS = (
 _FILER_DECLARED = re.compile(
     r"^<!--[ \t]*filed-by:[ \t]*([A-Za-z0-9][A-Za-z0-9 ._-]{0,39}?)[ \t]*-->", re.I | re.M
 )
-_META_START = "<!-- watchtower"
-_META_END = "-->"
+_META_START = body_trust.START
+_META_END = body_trust.END
 # `wt edit` fields the issue metadata never round-trips (OPS-201).
 _LOCAL_ONLY_EDIT_FIELDS = frozenset({
     "gates", "accept", "planner_model", "verifier_model", "model_floor", "placement",
@@ -390,6 +391,10 @@ def _read_persisted_list_cache() -> Dict[str, Any]:
         # list_items memo keys on its identity (WT-16).
         previous = _PERSISTED_LIST_MEM_CACHE["data"]
         for key, entry in data.items():
+            if isinstance(entry, dict) and not entry.get("vetted"):
+                # Saved before bodies were vetted (WT-201). Without its
+                # validator the next poll reads the list again.
+                entry["etag"] = ""
             old = previous.get(key)
             if (
                 isinstance(entry, dict)
@@ -481,6 +486,8 @@ def _publish_claim_change(repo: str, issue: Dict[str, Any], started: float) -> N
 
 
 def _write_persisted_list_entry(key: str, entry: Dict[str, Any], *, revalidated=False) -> None:
+    entry = {**entry, "vetted": True}
+
     def mutate(data: Dict[str, Any]) -> bool:
         old = data.get(key)
         # An in-flight list must not undo a newer verified claim or release.
@@ -2189,7 +2196,8 @@ def _split_body_uncached(body: str) -> tuple[str, Dict[str, Any]]:
 
 
 def _body_with_metadata(human_body: str, meta: Dict[str, Any], *, compact: bool = False) -> str:
-    human_body = (human_body or "").rstrip()
+    # Prose that quotes a state block must not be read back as one (WT-201).
+    human_body = body_trust.defuse((human_body or "").rstrip())
     if human_body:
         return f"{human_body}\n\n{_meta_block(meta, compact=compact)}"
     return _meta_block(meta, compact=compact)
@@ -2750,6 +2758,8 @@ class GitHubIssuesBackend:
                 return subprocess.CompletedProcess(
                     proc.args, 1, "", "REST issue response was not JSON")
             issue = _rest_issue_to_gh(raw_issue)
+            body_trust.note_author(p["repo"], raw_issue.get("user"),
+                                   raw_issue.get("author_association"))
             fields = [f for f in str(p["json"] or "").split(",") if f]
             if "comments" in fields and raw_issue.get("comments") == 0:
                 issue["comments"] = []
@@ -2847,6 +2857,10 @@ class GitHubIssuesBackend:
             and args[1] in _MUTATING_ISSUE_VERBS
         ):
             _invalidate_list_cache(self.repo)
+        if proc.returncode == 0:
+            # Every issue body enters here, so no reader sees ticket state
+            # that a stranger wrote into their own issue (WT-201).
+            return body_trust.vet_json(self, args, proc.stdout)
         return proc.stdout
 
     def _ensure_label(self, name: str, color: str, description: str) -> None:
@@ -3019,7 +3033,9 @@ class GitHubIssuesBackend:
         meta = _issue_metadata_for_state(meta, state)
         submitter = str(meta.get("submitter") or "")
         text = _issue_text(body, meta.get("note"), issue.get("title"), comments_raw)
-        text = issue_trust.with_note(text, left_out)
+        # Writers fall back to this text when the body is empty; a comment in
+        # it must not be parsed as state (WT-201).
+        text = body_trust.defuse(issue_trust.with_note(text, left_out))
         labels = _label_names(issue.get("labels"))
         assignees = _assignee_logins(issue.get("assignees"))
         # Membership, not admission: under the blacklist model every issue in

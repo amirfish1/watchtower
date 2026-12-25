@@ -385,6 +385,10 @@ an issue, it is not started. Workers on such a queue, including ones started by
 says how many were left out. An edit made after a worker has claimed the issue
 is not caught, so label only what you would run.
 
+WatchTower keeps ticket state in a comment block in the issue body, which the
+issue's author can edit. On an issue filed by someone outside the project it
+uses only the state another account wrote last, whatever `auto_drain_from` is.
+
 For an execution wait on a GitHub-backed ticket, use
 `wt edit MYAPP-123 --after RELEASE-45`. Blockers may belong to another
 configured GitHub queue or a local queue. The dependent stays out of

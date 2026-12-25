@@ -56,7 +56,7 @@ def coverage():
 
 
 def hydrate(*, repo=""):
-    from . import config, github_backend as gh
+    from . import body_trust, config, github_backend as gh
     repos = [repo] if repo else sorted({v.get("github_repo") for v in
         config.all_queues(include_archived=True).values() if isinstance(v, dict)
         and v.get("backend") == "github" and v.get("github_repo")})
@@ -89,6 +89,7 @@ def hydrate(*, repo=""):
                         raise RuntimeError(f"GitHub comments refresh failed for {name}#{raw['number']}: {detail.stderr[-500:]}")
                     comments = [gh._rest_comment_to_gh(c) for pg in json.loads(detail.stdout) for c in pg]
                 issue["comments"] = comments
+                body_trust.vet(gh.GitHubIssuesBackend(name, repo=name), [issue])
                 remember(name, issue)
                 changed += 1
         marker = directory() / _repo_key(name) / "coverage.json"

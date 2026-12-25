@@ -337,7 +337,7 @@ def test_transient_or_lost_cleanup_response_does_not_fail_finished_write(tmp_pat
     real_api = backend._gh_api
     calls = []
     def flaky_cleanup(method, path, *args, **kw):
-        if path == 'graphql':
+        if path == 'graphql' and 'deleteLabel' in args[0]['query']:
             calls.append(path)
             if len(calls) == 1:
                 return subprocess.CompletedProcess([], 1, '', 'gh: Internal Server Error (HTTP 500)')

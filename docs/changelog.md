@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-25 — forged ticket state in GitHub issues (WT-201)
+
+- An issue's author can write its body, where WatchTower keeps ticket state. On
+  an issue filed by someone outside the project, only state last written by
+  another account counts. A forged block starts, wakes or reopens nothing, and
+  the next write removes it. This applies with any `auto_drain_from` value.
+- If GitHub cannot say who wrote the state, the read fails and is retried.
+- Upgrade every host that works a public repo: an older version still believes
+  a forged block and writes it back as its own.
+
 ## 2026-12-25 — auto-drain only for maintainers' issues (WT-200)
 
 - `wt config -q Q --auto-drain-from maintainers` limits a GitHub queue's

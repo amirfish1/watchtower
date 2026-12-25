@@ -152,6 +152,34 @@ if args[:2] == ["api", "-X"]:
     if endpoint != "graphql" and os.environ.get("FAKE_LOCK_REST_PRIMARY_LIMIT"):
         print("gh: API rate limit exceeded for user ID 123 (HTTP 403)", file=sys.stderr)
         sys.exit(1)
+    if endpoint == "graphql" and "userContentEdits" in query:
+        # Who wrote each issue body (WT-201). Issues are the owner's unless
+        # the test gives them another "association".
+        import re
+        if os.environ.get("FAKE_GH_NO_EDIT_HISTORY"):
+            print("HTTP 502", file=sys.stderr)
+            sys.exit(1)
+        found = {}
+        for number in re.findall(r"i(\d+):issue", query):
+            issue = issue_by_number(data, number)
+            edits = issue.get("edits", [])
+            first = int(re.search(r"userContentEdits\(first:(\d+)", query).group(1))
+            after = re.search(r'after:"(\d+)"', query)
+            start = int(after.group(1)) if after else 0
+            author = issue.get("author")
+            found["i" + number] = {
+                "number": int(number), "body": issue["body"],
+                "authorAssociation": issue.get("association", "OWNER"),
+                "viewerDidAuthor": issue.get("viewer_did_author", False),
+                "author": author and dict(author, __typename="User"),
+                "userContentEdits": {
+                    "totalCount": len(edits), "nodes": edits[start:start + first],
+                    "pageInfo": {"hasNextPage": start + first < len(edits),
+                                 "endCursor": str(start + first)}}}
+        data["edit_reads"] = data.get("edit_reads", 0) + 1
+        save(data)
+        print(json.dumps({"data": {"repository": found}}))
+        sys.exit(0)
     if endpoint == "graphql" and "repository(" in query:
         name = payload["variables"]["label"]
         print(json.dumps({"data": {"repository": {"id": "R_test", "label": labels.get(name)}}}))
@@ -340,7 +368,10 @@ if args[:2] == ["issue", "edit"]:
             print(f"failed to update {issue['url']}: GraphQL: Body is too long "
                   "(updateIssue)\nfailed to update 1 issue", file=sys.stderr)
             sys.exit(1)
+        if not issue.get("edits"):
+            issue["edits"] = [{"editor": issue.get("author"), "diff": issue["body"]}]
         issue["body"] = opt(args, "--body")
+        issue["edits"].insert(0, {"editor": {"login": "watchtower"}, "diff": issue["body"]})
     issue["updatedAt"] = now()
     save(data)
     sys.exit(0)

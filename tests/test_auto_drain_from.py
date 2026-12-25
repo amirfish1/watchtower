@@ -97,7 +97,7 @@ def ghi(tmp_path, monkeypatch):
 
     def gh_api(self, method, path, payload=None, **kw):
         query = (payload or {}).get("query", "")
-        if path != "graphql" or "authorAssociation" not in query:
+        if path != "graphql" or "timelineItems" not in query:
             return real(self, method, path, payload, **kw)
         world.asked.append(query)
         if world.fail:

@@ -46,6 +46,13 @@ if args[:2] == ["issue", "view"] and os.environ.get("FAKE_GH_GRAPHQL_VIEW"):
     sys.exit(0)
 if args[:1] != ["api"]:
     save(); print("graphql path used: " + " ".join(args), file=sys.stderr); sys.exit(2)
+if "graphql" in args and os.environ.get("FAKE_GH_GRAPHQL_FILE"):
+    # Who wrote the issue body (WT-201): always the repo's owner here.
+    i = data["issues"][0]
+    save(); print(json.dumps({"data": {"repository": {"i1": {
+        "number": 1, "body": i["body"], "authorAssociation": "OWNER", "author": None,
+        "userContentEdits": {"totalCount": 0, "nodes": [], "pageInfo": {"hasNextPage": False}}}}}}))
+    sys.exit(0)
 method = args[args.index("-X") + 1] if "-X" in args else "GET"
 path = [a for a in args[1:] if a.startswith("repos/") or a == "user"][0]
 payload = json.loads(sys.stdin.read() or "{}") if "--input" in args else {}

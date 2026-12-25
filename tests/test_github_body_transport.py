@@ -196,7 +196,10 @@ def test_edit_body_round_trip_keeps_extra_args_and_full_history(gh, backend, mon
     assert len(edits) == 1, "no re-apply: the fresh read matched what we wrote"
     sent = edits[0]["body"].decode("utf-8")
     assert sent == github_backend._body_with_metadata(history, {"status": "open"})
-    assert history.rstrip() in sent  # _body_with_metadata trims the tail itself
+    # _body_with_metadata trims the tail itself, and defuses the quoted marker
+    # that used to be read back in place of the real state block (WT-201).
+    assert github_backend.body_trust.defuse(history.rstrip()) in sent
+    assert github_backend._split_body(sent)[1] == {"status": "open"}
     assert edits[0]["argv"] == ["issue", "edit", "--body-file", "-", "12",
                                 "--repo", REPO, "--title", "New"]
 
