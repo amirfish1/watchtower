@@ -227,6 +227,20 @@ const openSession = async ($: EngineInterface, ticket: Ticket) => {
   }
 }
 
+const showPane = async ($: EngineInterface, queue: string) => {
+  const root = (await $.session.repo())?.root ?? ''
+  if (queue) await update($, board, () => ({ ...EMPTY, queue, repo: root }))
+  const opened = await $.ui.open({ id: PANE, title: 'Issues' })
+  await refresh($)
+
+  return opened.isPlaced
+    ? 'Issue queue opened.'
+    : `The issue queue cannot be shown here: ${opened.reason}`
+}
+
+const isLinkedCommand = (text: string) =>
+  text.replace(/<\/?pasted_content[^>]*>/g, '').trim() === '/issues'
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -241,16 +255,16 @@ export const register: Register = on => {
     return next(e)
   })
 
-  on('command.run', { command: 'issues' }, async ($, e) => {
-    // `/issues NAME` shows that queue; alone, the one watching this project.
-    const queue = (e.args ?? '').trim()
-    const root = (await $.session.repo())?.root ?? ''
-    if (queue) await update($, board, () => ({ ...EMPTY, queue, repo: root }))
-    await $.ui.open({ id: PANE, title: 'Issues' })
-    await refresh($)
+  // `/issues NAME` shows that queue; alone, the one watching this project.
+  on('command.run', { command: 'issues' }, async ($, e) => ({
+    text: await showPane($, (e.args ?? '').trim()),
+  }))
 
-    return { text: 'Issue queue opened.' }
-  })
+  // Claude Desktop marks text that came from a link as pasted, so `/issues` in
+  // a link would reach the model as a message instead of running the command.
+  on('prompt.submit', async ($, e, next) =>
+    e.command || !isLinkedCommand(e.text) ? next(e) : { drop: await showPane($, '') },
+  )
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Button, Code, Input, Link, Text } = $.ui.resolve(e)

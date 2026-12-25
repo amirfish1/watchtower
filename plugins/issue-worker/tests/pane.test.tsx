@@ -154,3 +154,17 @@ test('says how to install WatchTower when `wt` is another program', async ($, on
   expect(ran.some(line => line.startsWith('wt queue'))).toBe(false)
   await ui.unmount()
 })
+
+test('opens from a link, which Claude Desktop hands over as pasted text', async ($, on) => {
+  const ran = machine(on, {})
+  on('prompt.submit', (_, e) => ({ text: e.text }))
+  const pasted = (text: string) => `\n<pasted_content id="4fff">\n${text}\n</pasted_content id="4fff">\n`
+
+  const other = await $.prompt.submit({ text: pasted('what do /issues do?') } as never)
+  expect(other.drop).toBe(undefined)
+  expect(ran).toEqual([])
+
+  const linked = await $.prompt.submit({ text: pasted('/issues') } as never)
+  expect(linked.drop === undefined).toBe(false)
+  expect(ran).toContain('wt ls -q SHOP --json')
+})
