@@ -6442,7 +6442,8 @@ def retained_parked_refs(queue: Optional[str], worker_id: str) -> List[str]:
 
 
 def retained_parked_ids(queue: Optional[str] = None,
-                        items: Optional[List[Dict[str, Any]]] = None) -> set:
+                        items: Optional[List[Dict[str, Any]]] = None,
+                        rows: Optional[List[Dict[str, Any]]] = None) -> set:
     """Worker ids kept alive (never STOPped, not counted against the spawn
     budget) because they own a parked ticket within the retention window.
 
@@ -6468,7 +6469,7 @@ def retained_parked_ids(queue: Optional[str] = None,
             if it.get("status") == "in_progress" and not it.get("needs_input")}
     ids -= busy
     try:
-        for w in list_workers(prune=False):
+        for w in (list_workers(prune=False) if rows is None else rows):
             if not w.get("alive") or _worker_released(w):
                 ids.discard(str(w.get("worker_id") or ""))
     except Exception:
@@ -8241,7 +8242,10 @@ def reopen_legacy_floor_parks(reconcile_id: str = "") -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     actor = reconcile_id or "watchtower-reconciler"
     try:
-        blocked = q.list_blocked() or []
+        # Cached GitHub lists: this runs every tick on the reconciler thread,
+        # and the background poller already refreshes them. The reopen below
+        # still writes against the live ticket.
+        blocked = q.list_blocked(snapshot_only=True) or []
     except Exception:
         return out
     for it in blocked:
@@ -8369,6 +8373,32 @@ def spawn_floor_routed_workers(
             )
             out.append({**entry, "worker_id": rec.get("worker_id")})
     return out
+
+
+class _RosterSnapshot:
+    """``list_workers(prune=False)`` shared by one fleet-wide staffing pass.
+
+    Each read takes workers.lock and probes every recorded pid, and a pass
+    visits ~100 queues that almost never change the roster. It is reread as
+    soon as workers.json changes (a spawn or release by this pass or by another
+    process), so capacity read under a staffing lock stays current.
+    """
+
+    def __init__(self) -> None:
+        self._stamp: Optional[tuple] = None
+        self._rows: List[Dict[str, Any]] = []
+
+    def __call__(self) -> List[Dict[str, Any]]:
+        try:
+            st = WORKERS_FILE.stat()
+            stamp: tuple = (str(WORKERS_FILE), st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            stamp = (str(WORKERS_FILE),)
+        if stamp != self._stamp:
+            # Stamped before the read: a write during it forces another read.
+            self._rows = list_workers(prune=False)
+            self._stamp = stamp
+        return [dict(row) for row in self._rows]
 
 
 def _reconcile_once_locked(dry_run: bool = False,
@@ -8623,16 +8653,18 @@ def _reconcile_once_locked(dry_run: bool = False,
         queues = (set(config.all_queues()) | seen |
                   {str(w.get("queue") or "") for w in staffing_before} |
                   {str(w.get("queue") or "") for w in result["released"]}) - {""}
+        roster = _RosterSnapshot()
         for queue in sorted(queues):
             with _staffing_lock(queue):
-                _reconcile_staffing_locked(*staffing_args, staff_queue=queue)
+                _reconcile_staffing_locked(*staffing_args, staff_queue=queue,
+                                           roster=roster)
     _log_reconcile_result(result, reconcile_id)
     return result
 
 
 def _reconcile_staffing_locked(dry_run, only_queue, result, reconcile_id, staffing_before,
                                eligible_before_by_q, dead_before_by_q,
-                               requeued_queues, *, staff_queue):
+                               requeued_queues, *, staff_queue, roster=None):
     """Read current capacity and register launches under the staffing lock."""
     from . import config, health
 
@@ -8674,7 +8706,7 @@ def _reconcile_staffing_locked(dry_run, only_queue, result, reconcile_id, staffi
     # Build live-worker counts keyed by queue.
     live_by_queue: Dict[str, List[Dict[str, Any]]] = {}
     _live_seen: Set[str] = set()
-    for w in list_workers(prune=False):
+    for w in (list_workers(prune=False) if roster is None else roster()):
         if w.get("alive") and not _worker_released(w):
             wid = str(w.get("worker_id") or "")
             if wid and wid in _live_seen:
@@ -8747,7 +8779,8 @@ def _reconcile_staffing_locked(dry_run, only_queue, result, reconcile_id, staffi
         _recover_claimed_claude_workers(live_by_queue.get(staff_queue, []), active_claims)
 
     try:
-        retained_parked = retained_parked_ids(items=_all_items)
+        retained_parked = retained_parked_ids(
+            items=_all_items, rows=None if roster is None else roster())
     except Exception:
         retained_parked = set()
 

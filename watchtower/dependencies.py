@@ -255,8 +255,10 @@ def local_snapshot(*, project=None, ident=None, session_id=None, refs=None, fres
     from . import queue as q
     if refs is not None and not refs:
         return []
-    items = q._load_unlocked(readonly=True).get("items", [])
-    selected = [it for it in items
+    data = q._load_unlocked(readonly=True)
+    items = data.get("items", [])
+    view = q._memo_view(data, "project") if project else None
+    selected = [it for it in (items if view is None else view.get(project, ()))
                 if (not project or it.get("project") == project)
                 and (ident is None or q._matches(it, ident))
                 and (session_id is None or it.get("claimed_session_id") == session_id

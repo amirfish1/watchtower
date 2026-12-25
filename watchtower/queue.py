@@ -87,6 +87,7 @@ from .dependencies import replacement as _replacement, supersession_ref as _supe
 import copy
 import hashlib
 import json
+import operator
 import os
 import re as _re
 import sys
@@ -1066,6 +1067,50 @@ def _item_is_normalized(it: Dict[str, Any]) -> bool:
     return seq > 0 and it.get("ref") == f"{proj}-{seq}"
 
 
+# db path -> (memoized store dict, {view name: index over its items}). A warm
+# process answers per-queue and per-ticket reads hundreds of times a tick;
+# scanning every row (~95% closed archive) each time pinned a core. The entry
+# is bound to one memo object by identity, so a reread, replaced or cleared
+# memo rebuilds it. Buckets keep store order; never hand one out without
+# copying the list.
+_READ_INDEX: Dict[str, tuple] = {}
+
+
+def _build_view(name: str, items: List[Dict[str, Any]]) -> Any:
+    if name == "blocked":
+        return [it for it in items if _is_blocked(it)]
+    if name == "ident":
+        numbers: Dict[int, tuple] = {}
+        refs: Dict[str, tuple] = {}
+        for pos, it in enumerate(items):
+            numbers.setdefault(int(it.get("number", 0)), (pos, it))
+            refs.setdefault(str(it.get("ref", "")).upper(), (pos, it))
+        return numbers, refs
+    fields = name.split("+")
+    buckets: Dict[Any, List[Dict[str, Any]]] = {}
+    for it in items:
+        key = (it.get(fields[0]) if len(fields) == 1
+               else tuple(it.get(field) for field in fields))
+        buckets.setdefault(key, []).append(it)
+    return buckets
+
+
+def _memo_view(data: Dict[str, Any], name: str) -> Any:
+    """Index ``name`` over ``data["items"]``, or None unless ``data`` is the
+    shared memoized snapshot (private copies and JSON stores are scanned)."""
+    key = str(_db_path())
+    memo = _READ_DB_MEMO.get(key)
+    if memo is None or memo[2] is not data:
+        return None
+    hit = _READ_INDEX.get(key)
+    if hit is None or hit[0] is not data:
+        hit = _READ_INDEX[key] = (data, {})
+    view = hit[1].get(name)
+    if view is None:
+        view = hit[1][name] = _build_view(name, data["items"])
+    return view
+
+
 def _cold_db_query(
     sql: str,
     params: tuple = (),
@@ -1171,6 +1216,19 @@ def _read_db_refresh(db: Path, key: str, strict: bool) -> tuple:
         if strict:
             raise
         return ("data", None)
+    # The file stamp also moves when SQLite merely creates or removes its WAL.
+    # Every row reused and the same counter means the snapshot is still exact:
+    # keep it (and its indexes) instead of renormalizing the whole store.
+    if (memo is not None and len(items) == len(memo[2]["items"])
+            and all(map(operator.is_, items, memo[2]["items"]))
+            and max(counter, int(items[-1].get("number", 0)) if items else 0)
+            == memo[2]["counter"]):
+        _READ_DB_ROWS[key] = rows
+        if _db_stamp(db) != stamp:
+            return ("data", memo[2])
+        memo = ((stamp, memo[2]["counter"], revision), memo[1], memo[2])
+        _READ_DB_MEMO[key] = memo
+        return ("memo", memo)
     _normalize_items(items)
     _READ_DB_ROWS[key] = rows
     if items:
@@ -2889,6 +2947,18 @@ def list_items(
         data = _load_unlocked(strict=strict or raise_on_error,
                               **({"readonly": True} if blocked_only or scoped or readonly else {}))
         items = data.get("items", [])
+        view = None
+        if project:
+            if status:
+                view, bucket = _memo_view(data, "project+status"), (_norm_project(project), status)
+            else:
+                view, bucket = _memo_view(data, "project"), _norm_project(project)
+        elif status:
+            view, bucket = _memo_view(data, "status"), status
+        if view is not None:
+            items = list(view.get(bucket, ()))
+        elif blocked_only and (blocked := _memo_view(data, "blocked")) is not None:
+            items = blocked
         if readonly and not (blocked_only or scoped):
             items = list(items)  # GitHub rows are appended below; never to the memo
         if blocked_only:
@@ -3091,12 +3161,18 @@ def get(ident: Any) -> Optional[Dict[str, Any]]:
             return None
         from . import usage
         return usage.attach(rows[0])
-    for it in _load_unlocked(readonly=True).get("items", []):
-        if _matches(it, ident):
-            import copy
-            from . import usage
-            return usage.attach(copy.deepcopy(it))
-    return None
+    data = _load_unlocked(readonly=True)
+    view = _memo_view(data, "ident")
+    if view is None:
+        found = next((it for it in data.get("items", []) if _matches(it, ident)), None)
+    else:
+        hits = [hit for hit in (view[0].get(number), view[1].get(upper)) if hit]
+        found = min(hits, key=lambda hit: hit[0])[1] if hits else None
+    if found is None:
+        return None
+    import copy
+    from . import usage
+    return usage.attach(copy.deepcopy(found))
 
 
 _EXTERNAL_ID = _re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9]+)+$")
@@ -4230,20 +4306,31 @@ def floor_routed_candidates(
     if _github_backend_for_project(project) is not None:
         return []
     proj = _norm_project(project)
+    from . import config
+
+    def above_model(data: Dict[str, Any]) -> List[Dict[str, Any]]:
+        view = _memo_view(data, "project+status")
+        rows = data["items"] if view is None else view.get((proj, "open"), ())
+        return [
+            it for it in rows
+            if it.get("project") == proj and it.get("status") == "open"
+            and it.get("model_floor")
+            and not config.model_meets_floor(queue_model, it["model_floor"])
+        ]
+
+    # Read-only snapshot: the reconciler calls this once per queue per tick,
+    # and a private copy each time was ~4 s of CPU (WT-12). Almost no queue has
+    # a ticket above its model, so answer that before resolving dependencies.
+    if not above_model(_load_unlocked(readonly=True)):
+        return []
     dependencies = _dependency_snapshot(project=proj, fresh=False)
     with _FileLock(_lock_path()):
-        # Read-only snapshot: the reconciler calls this once per queue per
-        # tick, and a private copy each time was ~4 s of CPU (WT-12).
         data = _load_unlocked(readonly=True)
         every = _claim_candidates(
-            data["items"], project=proj, item_types=item_types,
+            above_model(data), project=proj, item_types=item_types,
             all_items=data["items"] + dependencies,
         )
-        from . import config
-        return [
-            dict(it) for it in every
-            if not config.model_meets_floor(queue_model, it.get("model_floor") or "")
-        ]
+        return [dict(it) for it in every]
 
 
 def _normalize_resolution(resolution: Any) -> Optional[Dict[str, Any]]:
@@ -11022,6 +11109,7 @@ def list_blocked(
     *,
     strict: bool = False,
     include_closed: bool = False,
+    snapshot_only: bool = False,
 ) -> List[Dict[str, Any]]:
     """Tickets parked for a human (``needs_input`` truthy), optionally scoped to
     one queue. The CLI's ``wt blocked`` and CCC both read this.
@@ -11033,7 +11121,8 @@ def list_blocked(
     the reconciler's staffing math (see ``list_active_claims``), so a queue
     stuck entirely behind blocked tickets never got replacement workers."""
     from . import config
-    src = (list_items(project=project, blocked_only=True, **({"raise_on_error": True} if strict else {}))
+    src = (list_items(project=project, blocked_only=True, **({"raise_on_error": True} if strict else {}),
+                      **({"snapshot_only": True} if snapshot_only else {}))
            if items is None else items)
     return [it for it in src
             if not config.ticket_is_archived(it)
