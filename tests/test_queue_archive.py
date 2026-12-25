@@ -197,3 +197,15 @@ def test_queue_ls_filters(env, capsys):
     assert [r["queue"] for r in json.loads(capsys.readouterr().out)] == ["DEAD"]
     cli.cmd_queue_ls(_ns(json=True, all=True))
     assert len(json.loads(capsys.readouterr().out)) == 2
+
+
+def test_queue_ls_names_the_project_each_queue_watches(env, capsys):
+    """The issue-worker plugin finds a project's queue from this one call."""
+    config.set_repo_path("LIVE", "/work/shop")
+    config.set_github_repo("LIVE", "me/shop")
+    config.set_backend("LIVE", "github")
+    config.set_auto_drain("LIVE", False)
+    capsys.readouterr()
+    cli.cmd_queue_ls(_ns(json=True))
+    row = next(r for r in json.loads(capsys.readouterr().out) if r["queue"] == "LIVE")
+    assert (row["repo_path"], row["github_repo"], row["auto_drain"]) == ("/work/shop", "me/shop", False)

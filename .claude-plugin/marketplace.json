@@ -6,6 +6,11 @@
       "name": "token-sitter",
       "source": "./plugins/token-sitter",
       "description": "Sits your session while you step away — auto-snapshots long idle sessions before the prompt-cache cliff so you can /clear and resume a 300K-token session for pennies."
+    },
+    {
+      "name": "issue-worker",
+      "source": "./plugins/issue-worker",
+      "description": "Your GitHub issues beside the chat. Press Fix and a background Claude agent works on one, closes it when done, and asks you only when it needs a decision."
     }
   ]
 }

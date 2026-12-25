@@ -1,0 +1,62 @@
+# Issue Worker
+
+Your GitHub issues in a pane beside the chat, in Claude Code. Press **Fix** and a Claude
+agent works on that issue in the background while you keep working. It closes the issue
+when it is done, and asks you in the pane when it needs a decision.
+
+- **Needs you**: a question from an agent, with a box to answer it.
+- **Working**: issues an agent has right now.
+- **Waiting**: open issues, each with a Fix button.
+- **Done this week**: finished issues, each with a button that opens the agent's session in
+  Claude Desktop.
+
+A project without a GitHub remote gets a local list instead.
+
+> **Early release.** The full loop (Fix, question, answer, closed issue) has been checked in
+> a terminal session on Linux. macOS and Claude Desktop have not been checked yet. Please
+> [report what you see](https://github.com/amirfish1/watchtower/issues).
+
+## Install
+
+You need Claude Code 2.1.286 or later, macOS or Linux, Python 3.11+, and the
+[GitHub CLI](https://cli.github.com) signed in (`gh auth login`).
+
+1. Install WatchTower, which runs the agents:
+
+   ```bash
+   uv tool install git+https://github.com/amirfish1/watchtower.git
+   ```
+
+   Or use `pipx install` with the same address.
+
+2. Add the plugin. At the prompt of a Claude Code terminal session:
+
+   ```
+   /plugin install issue-worker --marketplace amirfish1/watchtower
+   ```
+
+   In Claude Desktop: click **+** next to the prompt box, then **Plugins**, **Add
+   marketplace**, enter `amirfish1/watchtower`, and add `issue-worker`.
+
+Then open a project and type `/issues`. The first time, press **Watch this project's issues**.
+`/issues NAME` shows another WatchTower queue.
+
+## Before you press Fix
+
+- **Agents run commands without asking permission.** They have the same access to your
+  computer as you do. Read an issue and its comments first, above all when someone else
+  wrote them: that text is what the agent acts on.
+- **Agents work in your project's main folder**, not in a copy, and may commit there.
+- **On a public repo, agents start only when you press Fix.** Anyone can file an issue
+  there, so the pane does not offer automatic fixing. A repo whose visibility cannot be
+  checked is treated as public.
+- **On a private repo, "Automatic fixing: on"** works through every open issue, including the
+  ones already waiting. It also starts WatchTower's background service, which keeps
+  running after you close Claude. `wt stop` stops it.
+- Agents use your Claude plan, one at a time. Their questions and results are posted as
+  comments on the issue.
+
+## License
+
+Part of WatchTower and under the same [license](../../LICENSE): free for personal,
+non-commercial use. Commercial use needs a separate license.

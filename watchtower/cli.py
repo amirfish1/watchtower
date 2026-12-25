@@ -610,7 +610,12 @@ def cmd_queue_ls(args: argparse.Namespace) -> int:
             continue
         at = entry.get("archived_at", "") if isinstance(entry, dict) else ""
         group = entry.get("queue_group", "") if isinstance(entry, dict) else ""
-        rows.append({"queue": name, "group": group, "archived": arch, "archived_at": at})
+        rows.append({
+            "queue": name, "group": group, "archived": arch, "archived_at": at,
+            "repo_path": config.repo_path(name),
+            "github_repo": config.github_repo(name) if config.backend(name) == "github" else "",
+            "auto_drain": config.auto_drain(name),
+        })
     if args.json:
         print(json.dumps(rows, indent=2))
     else:
