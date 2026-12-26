@@ -166,3 +166,70 @@ def test_reap_drops_malformed_entries(wt):
     wt.messages._save_resume_ledger([{"pid": 0, "sid": ""}, "not-a-dict-entry"])
     out = wt.messages.reap_resume_children()
     assert out["cleared"] == 2 and _ledger(wt) == []
+
+
+# ------------------------------------------- children that died mid-turn (WT-203)
+INIT_LINE = {"type": "system", "subtype": "status", "status": "compacting"}
+
+
+def _outbox(wt):
+    return wt.messages._load_outbox()["messages"]
+
+
+def _died(wt, monkeypatch, text, lines=(INIT_LINE,)):
+    log = wt.tmp / "msg-dead.log"
+    log.write_text("".join(json.dumps(l) + "\n" for l in lines))
+    wt.messages._resume_ledger_add(PID, SID_B, str(log), text)
+    _fake_kill(monkeypatch, wt, alive=frozenset())
+    return wt.messages.reap_resume_children()
+
+
+def _claimed(wt):
+    ref = wt.q.enqueue(project="RQ", note="change the spreadsheet", source="test")["ref"]
+    wt.q.update_status(ref, "in_progress", session_id="rq-1", session_uuid=SID_B)
+    assert wt.q.get(ref)["claimed_session_id"] == SID_B
+    return ref
+
+
+def test_child_that_died_midturn_is_redelivered_once(wt, monkeypatch):
+    ref = _claimed(wt)
+    out = _died(wt, monkeypatch, f"new comment on {ref}")
+    assert [d["outcome"] for d in out["died"]] == ["redelivering once"]
+    (row,) = _outbox(wt)
+    assert row["to"] == SID_B and row["status"] == "pending" and row["ticket"] == ref
+    assert row["text"].startswith(f"new comment on {ref}")
+    resume = wt.q.get(ref)["resume"]
+    assert resume["state"] == "queued" and resume["outbox_id"] == row["id"]
+    # The second child dies the same way: no third delivery, and the claim says so.
+    out = _died(wt, monkeypatch, row["text"])
+    assert [d["outcome"] for d in out["died"]] == ["resume failed"]
+    assert len(_outbox(wt)) == 1
+    assert wt.q.get(ref)["resume"]["state"] == "failed"
+
+
+def test_finished_child_is_not_redelivered(wt, monkeypatch):
+    out = _died(wt, monkeypatch, "hello", lines=(INIT_LINE, RESULT_LINE))
+    assert out["cleared"] == 1 and out["died"] == [] and _outbox(wt) == []
+
+
+def test_dead_child_with_a_missing_log_proves_nothing(wt, monkeypatch):
+    wt.messages._resume_ledger_add(PID, SID_B, str(wt.tmp / "pruned.log"), "hello")
+    _fake_kill(monkeypatch, wt, alive=frozenset())
+    assert wt.messages.reap_resume_children()["died"] == [] and _outbox(wt) == []
+
+
+def test_displaced_session_is_not_woken_again(wt, monkeypatch):
+    monkeypatch.setattr(wt.messages, "_displaced_claim_for_session",
+                        lambda sid: {"ref": "RQ-1", "reason": "taken over"})
+    out = _died(wt, monkeypatch, "hello")
+    assert "lost its claim" in out["died"][0]["outcome"] and _outbox(wt) == []
+
+
+def test_boot_death_leaves_nothing_for_the_reaper(wt, monkeypatch):
+    """The caller already parks a message whose child died at boot."""
+    _write_transcript(wt, SID_B, age_s=600)
+    monkeypatch.setattr(wt.messages.subprocess, "Popen", _fake_popen([]))
+    monkeypatch.setattr(wt.messages.resume_verify, "verify_resume_child",
+                        lambda proc: (True, 1))
+    assert wt.messages.send(SID_B, "track me")["ok"] is False
+    assert _ledger(wt) == []

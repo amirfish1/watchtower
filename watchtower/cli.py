@@ -1804,7 +1804,7 @@ def _resume_env(engine: str, sid: str) -> dict:
     home = workers._codex_spawn_home(engine, sid)
     if home:
         env["CODEX_HOME"] = home
-    return env
+    return workers.claude_login_env(env, engine)
 
 
 def _spawn_plan_role(item: dict, role: str, goal: str = "", name: str = "") -> bool:
@@ -3919,6 +3919,9 @@ def _resume_session_headless(
             )
         finally:
             logf.close()
+        # WT-203: `wt answer` inside a systemd oneshot would otherwise take the
+        # resumed session down with it.
+        workers._protect_spawned_worker_cgroup(proc.pid, worker_id or sid[:8], queue)
         died, _ = resume_verify.verify_resume_child(proc)
         if died:
             return False
