@@ -663,6 +663,20 @@ a total delivery failure releases the claim instead of asking a human to resume
 manually. `drain_outbox` writes delivery / dead-letter outcomes back to the
 ticket's `resume` state, and the sweep also reads the outbox row itself.
 
+### Resumed sessions outlive their caller (WT-203)
+
+`wt answer`, `wt comment` and `wt reopen` may run inside a systemd oneshot, whose
+end kills everything in its cgroup. Every headless resume is therefore moved into
+`watchtower.service` right after it starts, as spawned workers are
+(`SPAWN_CGROUP` in the activity log when a move was needed). A Claude child also
+does not inherit the caller's `ANTHROPIC_API_KEY` when Claude Code is signed in;
+the key stays if nothing is signed in or `ANTHROPIC_BASE_URL` is set.
+
+A message landing in the transcript proves delivery, not work. When a resumed
+child exits with no result in its log, the daemon redelivers the message once and
+marks the ticket's resume `queued`. If the second child dies too, the resume is
+`failed` and the sweep above recovers the claim. Each case logs `RESUME_DIED`.
+
 ## Sent-back claims (WT-34)
 
 A rejection (`wt reject`, verifier FAIL, `wt reopen --resume`) re-binds the

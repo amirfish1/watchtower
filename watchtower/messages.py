@@ -1116,6 +1116,7 @@ def _deliver_resume(resolved: Dict[str, Any], text: str) -> Dict[str, Any]:
     # so the revived worker drops the stale work and re-claims instead. We still
     # deliver -- the worker must wake to act on the STOP. Never blocks a normal
     # (non-displaced) resume, so human/chat/orchestrator messages pass through.
+    message = text
     _stop_prefix = _stale_claim_stop_prefix(sid)
     if _stop_prefix:
         text = _stop_prefix + text
@@ -1163,13 +1164,16 @@ def _deliver_resume(resolved: Dict[str, Any], text: str) -> Dict[str, Any]:
                 stdout=logf,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
-                env=envelope.child_env(),
+                env=workers.claude_login_env(envelope.child_env()),
                 cwd=cwd or None,
             )
         finally:
             logf.close()
     except OSError as e:
         return {"ok": False, "error": f"claude resume spawn failed: {e}"}
+    # WT-203: a caller inside a systemd oneshot takes its whole cgroup down
+    # when it finishes; move the child out before it starts any helper.
+    workers._protect_spawned_worker_cgroup(proc.pid, f"resume:{sid[:8]}", "")
     # One-shot delivery: write the message, then CLOSE stdin so the child
     # sees EOF and exits once its turn completes. This is deliberately NOT
     # the workers' keep-alive FIFO pattern: wt never reuses a resume child,
@@ -1187,13 +1191,16 @@ def _deliver_resume(resolved: Dict[str, Any], text: str) -> Dict[str, Any]:
     # WT-82: record the child in the wt-owned ledger so the daemon's reap
     # pass can terminate it if it ever outlives its completed turn. The EOF
     # above is the primary exit mechanism; the ledger is defense-in-depth.
-    _resume_ledger_add(proc.pid, sid, str(log_path))
+    _resume_ledger_add(proc.pid, sid, str(log_path), message)
     # Boot verification: a resume that can't load the session (wrong cwd,
     # missing transcript) exits within a second or two. Reporting ok on a
     # dead child silently drops the message — watch the verify window and
     # surface the death so send() parks the text for retry instead.
     died, rc = resume_verify.verify_resume_child(proc)
     if died:
+        # The caller parks or hands off this message itself; the reaper must
+        # not redeliver it as well.
+        _resume_ledger_drop(proc.pid, str(log_path))
         return {
             "ok": False,
             "error": f"claude resume exited rc={rc} at boot "
@@ -1302,7 +1309,7 @@ def _save_resume_ledger(entries: List[Dict[str, Any]]) -> None:
     os.replace(tmp, path)
 
 
-def _resume_ledger_add(pid: int, sid: str, log_path: str) -> None:
+def _resume_ledger_add(pid: int, sid: str, log_path: str, text: str = "") -> None:
     """Best-effort: a ledger write failure must never fail the delivery."""
     try:
         with queue_mod._FileLock(_resume_ledger_lock()):
@@ -1312,10 +1319,61 @@ def _resume_ledger_add(pid: int, sid: str, log_path: str) -> None:
                 "sid": sid,
                 "log": log_path,
                 "spawned_at": _now_iso(),
+                "text": text,
             })
             _save_resume_ledger(entries)
     except OSError:
         pass
+
+
+def _resume_ledger_drop(pid: int, log_path: str) -> None:
+    try:
+        with queue_mod._FileLock(_resume_ledger_lock()):
+            entries = _load_resume_ledger()
+            kept = [e for e in entries if not (
+                isinstance(e, dict) and e.get("pid") == int(pid) and e.get("log") == log_path)]
+            if len(kept) != len(entries):
+                _save_resume_ledger(kept)
+    except OSError:
+        pass
+
+
+_RESUME_RETRY_MARK = "[WATCHTOWER] Second delivery:"
+RESUME_RETRY_MAX_AGE_S = 6 * 3600.0
+
+
+def _recover_dead_resume(entry: Dict[str, Any], now: float) -> str:
+    """A resume child exited without finishing its turn (WT-203).
+
+    The message is in the transcript, so its delivery reads as confirmed, but
+    nobody acted on it. Send it once more from the daemon; when that is not
+    possible, or the second child died too, mark the claim's resume failed so
+    recovery treats the session as gone. Returns what was done."""
+    sid = str(entry.get("sid") or "")
+    text = str(entry.get("text") or "")
+    if _displaced_claim_for_session(sid):
+        return "session lost its claim; not redelivered"
+    ref = next((str(it.get("ref") or "") for it in queue_mod.list_items()
+                if it.get("status") == "in_progress"
+                and str(it.get("claimed_session_id") or "") == sid), "")
+    age = now - _parse_iso(entry.get("spawned_at"))
+    if text and _RESUME_RETRY_MARK not in text and age <= RESUME_RETRY_MAX_AGE_S:
+        # Appended, so the sender header stays on top.
+        again = (f"{text}\n\n{_RESUME_RETRY_MARK} the process that first received the "
+                 "message above died before finishing its turn. Check what is already "
+                 "done, do only what is missing, and ignore this if nothing is.")
+        bound = ref if ref and ref in text else ""
+        row = outbox_add(sid, again, engine="claude", delay_s=0, now=now,
+                         error="resumed process died before finishing",
+                         ticket_ref=bound, ticket_session=sid if bound else "",
+                         dedupe_key=f"resume-died:{entry.get('log')}:{entry.get('pid')}")
+        if ref:
+            queue_mod.set_resume_state(ref, sid, "queued", outbox_id=str(row.get("id") or ""))
+        return "redelivering once"
+    if ref:
+        queue_mod.set_resume_state(ref, sid, "failed",
+                                   error="resumed process died before finishing its turn")
+    return "resume failed"
 
 
 def _pid_command(pid: int) -> str:
@@ -1376,6 +1434,7 @@ def reap_resume_children(now: Optional[float] = None) -> Dict[str, Any]:
     now = time.time() if now is None else float(now)
     idle_s = _reap_idle_s()
     reaped: List[Dict[str, Any]] = []
+    gone: List[Dict[str, Any]] = []
     cleared = 0
     with queue_mod._FileLock(_resume_ledger_lock()):
         remaining: List[Dict[str, Any]] = []
@@ -1396,9 +1455,11 @@ def reap_resume_children(now: Optional[float] = None) -> Dict[str, Any]:
                 os.kill(pid, 0)
             except ProcessLookupError:
                 cleared += 1  # exited on its own — the normal EOF path
+                gone.append(e)
                 continue
             except PermissionError:
                 cleared += 1  # pid reused by another user's process
+                gone.append(e)
                 continue
             except OSError:
                 remaining.append(e)
@@ -1406,6 +1467,7 @@ def reap_resume_children(now: Optional[float] = None) -> Dict[str, Any]:
             cmd = _pid_command(pid)
             if "claude" not in cmd or sid not in cmd:
                 cleared += 1  # pid reused — clear the entry, never signal
+                gone.append(e)
                 continue
             if not _log_shows_terminal(log):
                 remaining.append(e)  # mid-turn (or log unreadable): hands off
@@ -1430,7 +1492,20 @@ def reap_resume_children(now: Optional[float] = None) -> Dict[str, Any]:
             "REAP", f"resume child pid={r['pid']} sid={r['sid']} "
                     "outlived its completed turn"
         )
-    return {"reaped": reaped, "cleared": cleared, "kept_count": len(remaining)}
+    died: List[Dict[str, Any]] = []
+    for e in gone:
+        log = str(e.get("log") or "")
+        # A missing log proves nothing either way.
+        if not os.path.isfile(log) or _log_shows_terminal(log):
+            continue
+        try:
+            outcome = _recover_dead_resume(e, now)
+        except Exception as exc:  # noqa: BLE001 - one bad row must not stop the rest
+            outcome = f"recovery failed: {exc}"
+        died.append({"pid": e.get("pid"), "sid": str(e.get("sid"))[:8], "outcome": outcome})
+        queue_mod._log("RESUME_DIED", f"pid={e.get('pid')} sid={str(e.get('sid'))[:8]} "
+                                      f"ended with no result: {outcome} (log {log})")
+    return {"reaped": reaped, "cleared": cleared, "kept_count": len(remaining), "died": died}
 
 
 def _delegate_timeout_s(override: Optional[float] = None) -> float:
@@ -1713,7 +1788,7 @@ def _deliver_gemini_resume(resolved: Dict[str, Any], text: str) -> Dict[str, Any
     argv = [bin_path, "--approval-mode", "yolo", "--resume", sid, "-p", text]
     try:
         with open(log_path, "ab") as logf:
-            subprocess.Popen(
+            proc = subprocess.Popen(
                 argv,
                 stdin=subprocess.DEVNULL,
                 stdout=logf,
@@ -1721,6 +1796,7 @@ def _deliver_gemini_resume(resolved: Dict[str, Any], text: str) -> Dict[str, Any
                 start_new_session=True,
                 env=envelope.child_env(),
             )
+        workers._protect_spawned_worker_cgroup(proc.pid, f"resume:{sid[:8]}", "")
     except OSError as e:
         return {"ok": False, "error": f"gemini resume spawn failed: {e}"}
     return {"ok": True, "transport": "gemini-resume", "log": str(log_path)}

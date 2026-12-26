@@ -178,6 +178,37 @@ def _codex_spawn_home(engine: str, session_id: str = "") -> str:
         return ""
 
 
+def _claude_login_present() -> bool:
+    """True when Claude Code on this machine is signed in to an account."""
+    if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+        return True
+    custom = os.environ.get("CLAUDE_CONFIG_DIR")
+    home = Path(custom) if custom else Path.home() / ".claude"
+    settings = home / ".claude.json" if custom else Path.home() / ".claude.json"
+    for path, key in ((home / ".credentials.json", "claudeAiOauth"),
+                      (settings, "oauthAccount")):
+        try:
+            if json.loads(path.read_text(encoding="utf-8")).get(key):
+                return True
+        except (OSError, ValueError, AttributeError):
+            continue
+    return False
+
+
+def claude_login_env(env: Dict[str, str], engine: str = "claude") -> Dict[str, str]:
+    """Drop a caller's ``ANTHROPIC_API_KEY`` from a Claude child's environment.
+
+    Claude Code prefers that variable over the signed-in account, so a script
+    that sourced an app's ``.env`` before running ``wt`` billed the session to
+    the app's key (WT-203). Kept when nothing is signed in, or when
+    ``ANTHROPIC_BASE_URL`` names a gateway: there the key is the setup."""
+    if (engine == "claude" and env.get("ANTHROPIC_API_KEY")
+            and not env.get("ANTHROPIC_BASE_URL") and _claude_login_present()):
+        env = dict(env)
+        env.pop("ANTHROPIC_API_KEY")
+    return env
+
+
 def _spawn_env(worker_id: str = "", verify: bool = False, *, session_id: str = "",
                ref: str = "", queue: str = "", role: str = "",
                codex_home: str = "", engine: str = "",
@@ -256,7 +287,7 @@ def _spawn_env(worker_id: str = "", verify: bool = False, *, session_id: str = "
         account = antigravity_account_id or (antigravity_accounts.session_account(session_id)
                                              if session_id else antigravity_accounts.worker_account())
         env = antigravity_accounts.launch_env(account, env)
-    return env
+    return claude_login_env(env, engine)
 
 
 # Codex approval/sandbox policy is per-turn, not per-thread: the spawn's
@@ -3646,6 +3677,8 @@ def _watchtower_cgroup_procs_path() -> str:
 
 def protect_spawned_worker_cgroup(pid: int) -> str:
     """Move one just-spawned worker into watchtower.service. Never raises."""
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return "skipped:pytest"  # fake pids may name real, unrelated processes
     pid = int(pid or 0)
     if pid <= 0:
         return "skipped:no-pid"
@@ -10503,16 +10536,19 @@ def spawn_adhoc(
             stderr=subprocess.STDOUT,
             start_new_session=True,
             cwd=repo_path,
-            env=_spawn_env(worker_id, verify=verify, session_id=session_id,
+            env=claude_login_env(
+                _spawn_env(worker_id, verify=verify, session_id=session_id,
                            ref=ticket_ref, queue=ticket_queue,
                            role=stage or "adhoc", codex_home=worker_codex_home,
                            antigravity_account_id=agy_account,
                            engine=engine if engine == "antigravity" else ""),
+                engine),
         )
     finally:
         logf.close()
         if prompt_stdin:
             stdin.close()
+    _protect_spawned_worker_cgroup(proc.pid, worker_id, ticket_queue or label.upper())
     rec = record_worker(
         proc.pid, label.upper(), engine, worker_id, repo_path, str(log_path),
         model=model, kind="adhoc", session_id=session_id,

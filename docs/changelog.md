@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-26 — resumed sessions survive the script that woke them (WT-203)
+
+- `wt answer`, `wt comment` and `wt reopen` from a systemd oneshot no longer lose
+  the message when the unit finishes. A resume that dies before finishing is
+  redelivered once, then marked failed on the ticket.
+- Claude workers and resumed sessions ignore a caller's `ANTHROPIC_API_KEY` when
+  Claude Code is signed in. It is kept with `ANTHROPIC_BASE_URL` or no login. See
+  [worker lifecycle](worker-lifecycle.md#resumed-sessions-outlive-their-caller-wt-203).
+
 ## 2026-12-25 — forged ticket state in GitHub issues (WT-201)
 
 - An issue's author can write its body, where WatchTower keeps ticket state. On
