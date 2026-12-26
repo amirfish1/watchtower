@@ -482,8 +482,9 @@ WAIT_TARGET_CONTRACT = (
 # A pushed commit is not a shipped fix. Wording only. No braces (see above).
 INTEGRATION_CONTRACT = (
     "INTEGRATION: a commit pushed to a feature branch is not integrated. "
-    "Before you close a ticket as fixed, or say a fix is waiting for a "
-    "release, confirm the commit (or the same patch) is on the branch "
+    "Unless the documented host-local deployment check applies, before you close "
+    "a ticket as fixed or say a fix is waiting for a release, confirm the commit "
+    "(or the same patch) is on the branch "
     "releases are cut from: `git fetch` then `git merge-base --is-ancestor "
     "SHA origin/BRANCH`. Never switch the branch of a shared checkout to get "
     "there; use your own worktree off the fresh release branch. To park a "
@@ -621,16 +622,22 @@ DEPTH_CONTRACT = (
     "block only for a genuine decision, access or authorization gap. "
 )
 
-# Push contract injected into both goal templates. Deployment pulls from
-# origin, so a commit that stays local is undeployed work; the default is
-# push-after-commit, and a ticket's worker instructions may opt out.
+# Push contract injected into both goal templates. A documented service that
+# executes directly from a host-local checkout uses local deployment evidence.
 # No braces: safe for the templates' .format() calls.
 PUSH_CONTRACT = (
     "After each commit, push it: `git push origin HEAD` (the branch you are "
     "on -- never switch branches, never force, never `--no-verify`). If the "
     "push is rejected as non-fast-forward, `git fetch && git merge "
     "origin/<branch>` and push again. Skip pushing only when the claimed "
-    "ticket's worker instructions explicitly say not to push."
+    "ticket's worker instructions explicitly say not to push or the documented "
+    "host-local deployment check applies. That check requires maintained repo "
+    "or service documentation identifying this checkout as intentionally local-only, "
+    "no configured Git remote, and proof that the installed service runs directly "
+    "from that checkout. A missing or inaccessible remote alone is insufficient. "
+    "For a qualifying service, verify commit ancestry and changed paths in the "
+    "serving checkout, then verify live adoption before closing with the SHA. "
+    "See worker-runbook.md 'Host-local deployment check'."
 )
 
 # Appended to a worker's goal when its queue has product_gate on (2026-09-01
