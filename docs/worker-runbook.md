@@ -468,7 +468,9 @@ landing recheck must say which it is: `--fyi` or `--wake`. Without either,
 A commit pushed to a feature branch is not integrated, and a release never
 carries it. Before closing a ticket as fixed, or parking it until a release,
 check the commit is on the branch releases are cut from (`git fetch`, then
-`git merge-base --is-ancestor SHA origin/BRANCH`). Say which case you are in:
+`git merge-base --is-ancestor SHA origin/BRANCH`). Services that qualify for the
+[host-local deployment check](#host-local-deployment-check) use evidence from
+their serving checkout. Say which case you are in:
 
 ```bash
 # Merged, waiting to ship: no timer. The release target must report the build.
@@ -499,6 +501,27 @@ wt await-release REF --worker ID --commit SHA --release-branch origin/BRANCH \
 - Preserve actual approval and named-person holds with `wt block`; use
   `--after` for ticket dependencies. Future natural evidence uses permanent
   watches on a close, never a source/data timer.
+
+### Host-local deployment check
+
+Use this path when maintained repository documentation or the service inventory
+identifies the repository as intentionally local-only, `git remote` lists no
+remotes, and the installed service runs directly from that checkout on its host.
+An absent or unreachable remote by itself is insufficient. For other checkouts,
+follow the normal push and release-branch requirements.
+
+1. Read the installed service configuration and resolve the executable and its
+   source checkout. For a launchd job, use `launchctl print` and inspect the loaded
+   arguments and any wrapper that selects the source files.
+2. In the serving checkout, verify `git merge-base --is-ancestor SHA HEAD` and
+   `git diff --exit-code SHA -- <changed paths>`. Keep concurrent edits out of the
+   worker commit.
+3. Verify the service has adopted the fix using its normal entry point and the
+   required acceptance checks. Preserve approval requirements for sends and other
+   consequential actions. Attach a permanent check for evidence that requires a
+   future natural invocation.
+4. Close with `--commit SHA` and record the host, serving checkout, documentation
+   of the local deployment, and adoption evidence in the resolution.
 
 ### Say who a block waits on
 

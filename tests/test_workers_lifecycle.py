@@ -3823,6 +3823,20 @@ def test_run_once_goal_uses_ticket_push_policy(wt):
     assert "leave commits local" not in goal
 
 
+def test_worker_goals_preserve_remote_gates_and_document_local_deployment(wt):
+    for goal in (
+        wt.workers.drain_goal("OPS", "ops-1", "/repo"),
+        wt.workers.run_once_goal("OPS", "ops-2", "OPS-12", "/repo"),
+    ):
+        assert "git push origin HEAD" in goal
+        assert "SHA origin/BRANCH" in goal
+        assert "intentionally local-only" in goal
+        assert "no configured Git remote" in goal
+        assert "installed service runs directly from that checkout" in goal
+        assert "A missing or inaccessible remote alone is insufficient" in goal
+        assert "verify live adoption before closing with the SHA" in goal
+
+
 def test_goals_tell_worker_to_announce_the_ticket(wt):
     # WATCHTOWER-28: a transcript that jumps from claim JSON to tool calls is
     # unreadable; both goals must ask for a plain-language restatement first.
