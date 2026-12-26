@@ -1503,6 +1503,99 @@ def test_answered_nudge_is_not_escalated(lv, monkeypatch):
     assert _at(lv, ref, again)["action"] == "nudge_claim"
 
 
+def _late(lv):
+    return time.time() + 61 * 60
+
+
+def _nudged_transcript(lv, monkeypatch, tmp_path, engine="claude"):
+    """Nudged; the nudge lands in the transcript seconds later (WT-202)."""
+    from watchtower import receipts
+    ref, clock, sent = _silent_claim(lv, monkeypatch, time.time())
+    lv.liveness.sweep(now=time.time())
+    assert len(sent) == 1
+    clock["t"] = time.time() + 20
+    path = tmp_path / "session.jsonl"
+    path.write_text("")
+    monkeypatch.setattr(receipts, "_transcript_stat",
+                        lambda sid, eng="claude": {"path": str(path)})
+    return ref, clock, path
+
+
+def _rec(after_s, **fields):
+    from datetime import datetime, timezone
+    at = datetime.fromtimestamp(time.time() + after_s, timezone.utc)
+    return json.dumps(dict(fields, timestamp=at.isoformat().replace("+00:00", "Z"))) + "\n"
+
+
+def _said(after_s, *types, **fields):
+    return _rec(after_s, type="assistant", message={
+        "model": "claude-x", "content": [{"type": t} for t in types]}, **fields)
+
+
+def test_fast_model_reply_to_silent_nudge_counts(lv, monkeypatch, tmp_path):
+    """WT-202: a reply 20 s after the nudge, then quiet (a background wait)."""
+    ref, clock, path = _nudged_transcript(lv, monkeypatch, tmp_path)
+    path.write_text(_rec(1, type="user", message={"content": "nudge"}) + _said(20, "text"))
+    # Silent for a full threshold again: a fresh nudge, never a release.
+    assert _at(lv, ref, _late(lv))["action"] == "nudge_claim"
+    assert _at(lv, ref, time.time() + 40 * 60)["evidence"].endswith(
+        "answered the silent-claim nudge")
+
+
+@pytest.mark.parametrize("line", [
+    lambda: _said(-600, "text"),                              # before the nudge
+    lambda: _said(20, "text", isApiErrorMessage=True),        # the turn errored
+    lambda: _said(20, "thinking"),                            # died before acting
+    lambda: _rec(20, type="user", message={"content": "x"}),  # the nudge itself
+])
+def test_non_replies_still_release_a_stuck_worker(lv, monkeypatch, tmp_path, line):
+    ref, clock, path = _nudged_transcript(lv, monkeypatch, tmp_path)
+    path.write_text(line())
+    assert _at(lv, ref, _late(lv))["action"] == "release_silent_worker"
+
+
+@pytest.mark.parametrize("by,action", [
+    ({"kind": "worker", "worker": "w1"}, "nudge_claim"),
+    ({"kind": "worker", "worker": SID}, "nudge_claim"),
+    ({"kind": "worker", "worker": "someone-else"}, "release_silent_worker"),
+    ({"kind": "system"}, "release_silent_worker"),
+    (None, "nudge_claim"),                       # GitHub shape: actor on the entry
+])
+def test_fast_ticket_comment_by_the_claimant_counts(lv, monkeypatch, tmp_path, by, action):
+    ref, clock, _path = _nudged_transcript(lv, monkeypatch, tmp_path)
+    hist = lv.q.get(ref)["history"] + [
+        dict({"event": "comment", "at": _iso(time.time() + 14), "text": "waiting"},
+             **({"by": by} if by else {"kind": "worker", "worker": "w1"}))]
+    if by:
+        _patch(lv, ref, history=hist)
+        assert _at(lv, ref, _late(lv))["action"] == action
+    else:   # the local store would normalize the shape away
+        item = dict(lv.q.get(ref), history=hist)
+        got = lv.liveness._silent_claim(
+            item, lv.liveness.ResolverContext(_late(lv)), _late(lv))
+        assert got["action"] == action
+
+
+def test_model_output_records_of_other_engines(lv):
+    out = lv.liveness._model_output_at
+    at = "2026-12-26T01:18:15Z"
+    def codex(**p):
+        return out({"type": "response_item", "timestamp": at, "payload": p}, "codex")
+    assert codex(type="message", role="assistant") and codex(type="custom_tool_call")
+    assert not codex(type="message", role="user") and not codex(type="reasoning")
+    def kimi(**e):
+        return out({"type": "context.append_loop_event", "time": 5000, "event": e}, "kimi")
+    assert kimi(type="tool.call") == 5.0 == kimi(type="content.part", part={"type": "text"})
+    assert not kimi(type="content.part", part={"type": "think"}) and not kimi(type="step.begin")
+
+
+def test_silent_release_is_marked_for_the_reaper(lv, monkeypatch, tmp_path):
+    ref, clock, _path = _nudged_transcript(lv, monkeypatch, tmp_path)
+    lv.liveness.sweep(now=_late(lv))
+    row = next(w for w in lv.workers._load()["workers"] if w["worker_id"] == "w1")
+    assert row["released_at"] and row["release_reason"] == lv.workers.RELEASE_SILENT_CLAIM
+
+
 def test_recently_active_or_unclocked_claims_are_left_alone(lv, monkeypatch):
     base = time.time()
     ref, clock, sent = _silent_claim(lv, monkeypatch, base, silent_s=1200)

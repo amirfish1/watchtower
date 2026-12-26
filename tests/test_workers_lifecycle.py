@@ -3057,6 +3057,30 @@ def test_launch_leaves_a_helper_only_without_a_service(wt, monkeypatch, service)
     assert all(kw["start_new_session"] for _, kw in launched)
 
 
+@pytest.mark.parametrize("reason,quiet_s,spared", [
+    ("silent_claim", 60, True),     # working again after the release
+    ("silent_claim", 7200, False),  # really stuck
+    ("", 60, False),                # other releases keep the plain TTL
+])
+def test_reaper_spares_a_silent_release_that_works_again(wt, reason, quiet_s, spared):
+    """WT-202: SIGTERM landed 9 minutes into a resumed turn."""
+    rec, proc = _released_worker(wt, "Q", released_age_s=7200)
+    try:
+        log = wt.tmp / f"{proc.pid}.log"
+        log.write_text("{}")
+        os.utime(log, (time.time() - quiet_s,) * 2)
+        with wt.workers._WorkersFileLock():
+            data = wt.workers._load()
+            data["workers"][0]["release_reason"] = reason
+            wt.workers._save(data)
+        actions = wt.workers.reap_released_workers(ttl_s=3600, kill_grace_s=30)
+        assert [a["action"] for a in actions] == ([] if spared else ["sigterm"])
+        assert wt.workers._load()["workers"][0]["released_at"]
+    finally:
+        proc.terminate()
+        proc.wait()
+
+
 def test_reap_released_workers_signals_duplicate_rows_once(wt):
     """Two registry rows for one worker/pid must yield one SIGTERM and one
     action (the activity log showed every GC_RELEASED line twice)."""

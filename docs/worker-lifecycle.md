@@ -229,7 +229,11 @@ The reaper checks process identity before either signal and defers when
 identity is unknown. A reused PID is skipped and logged. It signals the whole
 process group only when the worker leads that group; otherwise it signals the
 worker PID. Fresh parked-ticket and answer ownership keep their existing grace
-window. `GC_RELEASED` records the action, signal scope and release age;
+window. A worker released only because its claim went silent
+(`release_reason: silent_claim`) still holds its ticket, so its TTL also runs
+from its last session write: one that resumes work after the release is left to
+finish, and is ended once it has been quiet for the full TTL (WT-202).
+`GC_RELEASED` records the action, signal scope and release age;
 `GC_SKIPPED` records PID reuse. The adjacent sentinel sweep removes stop files
 whose workers are gone. This bounds released-worker lifetime; active staffing
 continues to use each queue's desired worker count.
@@ -937,7 +941,7 @@ before its caller blocks the ticket.
 |---|---|---|
 | stage (`plan.*`, `review.verify`, `assess.*`) | `stage_session` worker alive, or a launch cooldown | `stage`: `reconcile_stages(only_ref)` |
 | `assess.filing` | idle | `assessment_run_ops` (the idempotent op replay) |
-| claim (`work.claimed`, sent-back) | `claim_owner` | dead: `resume` if resume-first applies, else `reopen`; unproven: `escalate`; GitHub (any verdict but alive, either host): `route_owner_host`; alive: none, unless a WatchTower queue worker's session (transcript/log) has written nothing for `WATCHTOWER_SILENT_CLAIM_S` (50 min, so the wake-up lands before Claude's one-hour prompt cache expires; WT-194): `nudge_claim` (verified nudge, ledger meta `silent_claim`), then `release_silent_worker` (stop sentinel; reaper + dead-owner reopen follow) if no session write within `WATCHTOWER_SILENT_RESPONSE_S` (30 min) and the session has been silent for at least 60 min. Ambient/interactive claims only show the silence (WT-153) |
+| claim (`work.claimed`, sent-back) | `claim_owner` | dead: `resume` if resume-first applies, else `reopen`; unproven: `escalate`; GitHub (any verdict but alive, either host): `route_owner_host`; alive: none, unless a WatchTower queue worker's session (transcript/log) has written nothing for `WATCHTOWER_SILENT_CLAIM_S` (50 min, so the wake-up lands before Claude's one-hour prompt cache expires; WT-194): `nudge_claim` (verified nudge, ledger meta `silent_claim`), then `release_silent_worker` (stop sentinel; reaper + dead-owner reopen follow) if no reply within `WATCHTOWER_SILENT_RESPONSE_S` (30 min; a ticket entry by the claimant or model output after the nudge is a reply at once, an API error is not; WT-202) and the session has been silent for at least 60 min. Ambient/interactive claims only show the silence (WT-153) |
 | `work.unowned` (in_progress, no claimer, e.g. `update_status(in_progress, worker='')`) | owner `reconciler`; only a bound session `claim_owner` proves alive vetoes | `reopen` to the pool; GitHub: `route_owner_host` (never a block, WT-39) |
 | `work.open` (staffing) | a live, unreleased queue worker | `spawn` one worker (auto_drain on, no launch-failure cooldown; one per queue per sweep) |
 | `dep.stuck` | stuck blocker not yet escalated | `escalate_stuck_blockers`; `BACKSTOP_NO_ESCALATION` if it still is not flagged |

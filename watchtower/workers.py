@@ -1187,6 +1187,8 @@ RELEASED_TTL_S = int(os.environ.get("WATCHTOWER_RELEASED_TTL_S") or 1 * 3600)
 # still reaps it at RELEASED_TTL_S.
 STALE_IDLE_S = int(os.environ.get("WATCHTOWER_STALE_IDLE_S") or 15 * 60)
 _RELEASED_KILL_GRACE_S = 30
+# release_reason of a worker released only because its claim went silent.
+RELEASE_SILENT_CLAIM = "silent_claim"
 
 # A live worker that has never claimed a ticket and whose queue is stuck can be
 # released sooner than the normal idle floor. The classic failure mode is an
@@ -3438,7 +3440,7 @@ def _save(data: Dict[str, Any]) -> None:
     os.replace(tmp, WORKERS_FILE)
 
 
-def _mark_worker_released(worker_id: str) -> str:
+def _mark_worker_released(worker_id: str, reason: str = "") -> str:
     """Persist queue detachment after the one-shot stop sentinel is consumed."""
     with _WorkersFileLock():
         data = _load()
@@ -3451,6 +3453,8 @@ def _mark_worker_released(worker_id: str) -> str:
                 "%Y-%m-%dT%H:%M:%SZ"
             )
             row["released_at"] = released_at
+            if reason:
+                row["release_reason"] = reason
             changed = True
         if changed:
             _save(data)
@@ -3781,6 +3785,10 @@ def reap_released_workers(
     stop-signal sentinel is dropped once the process is confirmed dead, so
     ``stop-signals/`` does not accumulate orphans for it.
 
+    A worker released only for a silent claim (``release_reason``) still holds
+    its ticket, so its TTL also runs from its last session write: one that
+    resumed work after the release is not killed mid-turn (WT-202).
+
     Older releases and an interrupted ``request_stop`` may have only a stop
     sentinel. Recover their missing ``released_at`` from the sentinel mtime
     and persist it, so consuming that one-shot file cannot reset the TTL.
@@ -3865,6 +3873,9 @@ def reap_released_workers(
             kill_sent_at = str(row.get("gc_kill_sent_at") or "")
             if kill_sent_at and _iso_age_s(kill_sent_at, now) < kill_grace_s:
                 continue  # SIGTERM was just sent -- give it the grace window
+            if (not kill_sent_at and row.get("release_reason") == RELEASE_SILENT_CLAIM
+                    and _worker_idle_s(row) < ttl_s):
+                continue  # WT-202: it works again; the TTL runs from its last write
             identity = _worker_pid_identity(row, pid)
             if identity == "unknown":
                 continue  # ps could not answer; never signal blind -- next tick
@@ -7077,7 +7088,7 @@ def consume_claim_stop(worker_id: str) -> bool:
     return True
 
 
-def request_stop(worker_id: str) -> Path:
+def request_stop(worker_id: str, reason: str = "") -> Path:
     """Release a running worker from queue staffing via a sentinel file.
 
     The worker's next ``wt claim`` call will detect the file, delete it, and
@@ -7085,13 +7096,14 @@ def request_stop(worker_id: str) -> Path:
     underlying conversation/process is preserved and may continue unrelated
     work until the released-worker TTL expires. Persists ``released_at`` in
     workers.json so detachment and the TTL survive sentinel consumption.
+    ``reason`` is kept on the row as ``release_reason``.
     """
     stop_dir = STOP_SIGNALS_DIR
     stop_dir.mkdir(parents=True, exist_ok=True)
     signal_path = stop_dir / worker_id
     signal_path.touch()
     try:
-        _mark_worker_released(worker_id)
+        _mark_worker_released(worker_id, reason)
     except Exception:
         try:
             signal_path.unlink()

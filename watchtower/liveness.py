@@ -1381,10 +1381,11 @@ def _answer_floor(item: Dict[str, Any], row: Row, ctx: "ResolverContext",
 # whose turn ended (or wedged) keeps its registry row and its claim forever.
 # A claim whose session transcript / worker log has been quiet for
 # silent_claim_s is nudged once per silence (purpose "nudge", ledger meta kind
-# silent_claim). If the nudge gets no session write within silent_response_s
+# silent_claim). If the nudge gets no reply within silent_response_s
 # and the session has been silent for at least SILENT_RELEASE_S,
 # the WatchTower worker is released (stop sentinel): the released-worker
-# reaper ends it at RELEASED_TTL_S, the dead-owner reopen hands the ticket
+# reaper ends it after RELEASED_TTL_S without a session write (WT-202), the
+# dead-owner reopen hands the ticket
 # back, and staffing spawns a fresh worker that inherits the worktree.
 
 # Claude's prompt cache lives one hour after the session's last call. A nudge
@@ -1395,8 +1396,11 @@ SILENT_RESPONSE_S = 1800.0
 # Releasing keeps the full hour of silence, so nudging sooner does not take
 # claims away sooner from a worker that read the nudge.
 SILENT_RELEASE_S = 3600.0
-# The nudge itself lands in the transcript; only later writes are a reply.
+# The nudge itself lands in the transcript, so a bare file write this soon after
+# it proves nothing. Inside the window only the claimant's own ticket entry or
+# model output is a reply (WT-202); any later write is one.
 SILENT_REPLY_GRACE_S = 120.0
+_REPLY_TAIL_BYTES = 2 << 20
 _SILENT_ACTIONS = ("nudge_claim", "release_silent_worker")
 
 
@@ -1473,6 +1477,84 @@ def _silent_nudges(ref: str, claimed_at: str) -> List[Dict[str, Any]]:
             and (r.get("meta") or {}).get("claimed_at") == claimed_at]
 
 
+def _claimant_wrote_since(item: Dict[str, Any], sid: str, since: float) -> bool:
+    """The claimant itself added a ticket event (comment, progress) after ``since``."""
+    ids = {str(item.get("claimed_by") or ""), sid} - {""}
+    for h in (item.get("history") or [])[-20:]:
+        if not isinstance(h, dict):
+            continue
+        by = h.get("by") or h  # GitHub history keeps the actor on the entry itself
+        if (isinstance(by, dict) and by.get("kind") == "worker"
+                and ids & {str(by.get("worker") or ""), str(by.get("session_id") or "")}
+                and q._iso_ts(h.get("at")) > since):
+            return True
+    return False
+
+
+def _model_output_at(ev: Dict[str, Any], engine: str) -> float:
+    """When this transcript record is the model's own text or tool call: its
+    time, else 0. API-error stand-ins are not output: a worker that only hit
+    an error is the stuck case the nudge exists for."""
+    if engine == "claude":
+        msg = ev.get("message")
+        if (ev.get("type") != "assistant" or ev.get("isApiErrorMessage") or ev.get("error")
+                or not isinstance(msg, dict) or msg.get("model") == "<synthetic>"):
+            return 0.0
+        content = msg.get("content")
+        if isinstance(content, list) and not any(
+                isinstance(c, dict) and c.get("type") in ("text", "tool_use") for c in content):
+            return 0.0
+        return q._iso_ts(ev.get("timestamp")) if content else 0.0
+    if engine == "codex":
+        p = ev.get("payload")
+        if ev.get("type") != "response_item" or not isinstance(p, dict):
+            return 0.0
+        kind = str(p.get("type") or "")
+        if (kind == "message" and p.get("role") == "assistant") or kind.endswith("_call"):
+            return q._iso_ts(ev.get("timestamp"))
+        return 0.0
+    e = ev.get("event")
+    if ev.get("type") == "context.append_loop_event" and isinstance(e, dict) and (
+            e.get("type") == "tool.call"
+            or (e.get("type") == "content.part"
+                and (e.get("part") or {}).get("type") == "text")):
+        try:
+            return float(ev.get("time") or 0) / 1000.0
+        except (TypeError, ValueError):
+            return 0.0
+    return 0.0
+
+
+def _model_replied_since(engine: str, sid: str, since: float) -> bool:
+    """The session's transcript holds model output newer than ``since``."""
+    import glob
+    import json
+    from . import receipts
+    if engine == "kimi":
+        home = os.environ.get("KIMI_CODE_HOME") or os.path.expanduser("~/.kimi-code")
+        paths = glob.glob(os.path.join(glob.escape(home), "sessions", "*", glob.escape(sid),
+                                       "agents", "*", "wire.jsonl"))
+    else:
+        paths = [str(receipts._transcript_stat(sid, engine).get("path") or "")]
+    for path in filter(None, paths):
+        try:
+            with open(path, "rb") as f:
+                start = os.fstat(f.fileno()).st_size - _REPLY_TAIL_BYTES
+                if start > 0:
+                    f.seek(start)
+                    f.readline()  # partial first line
+                for raw in f:
+                    try:
+                        ev = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if isinstance(ev, dict) and _model_output_at(ev, engine) > since:
+                        return True
+        except OSError:
+            continue
+    return False
+
+
 def _silent_claim(item: Dict[str, Any], ctx: "ResolverContext",
                   now: float) -> Dict[str, Any]:
     """WT-153 decision for a claim whose owner reads alive: ``action`` ''
@@ -1499,11 +1581,14 @@ def _silent_claim(item: Dict[str, Any], ctx: "ResolverContext",
     nudges = _silent_nudges(ref, claimed_at)
     nudge = max(nudges, key=lambda r: float(r.get("sent_at") or 0)) if nudges else None
     nudged_at = float(nudge.get("sent_at") or 0) if nudge else 0.0
-    answered = bool(nudge) and last > nudged_at + SILENT_REPLY_GRACE_S
+    engine = str((row or {}).get("engine") or (claim_proc_of(item) or {}).get("engine")
+                 or "claude")
+    answered = bool(nudge) and (last > nudged_at + SILENT_REPLY_GRACE_S
+                                or _claimant_wrote_since(item, sid, nudged_at)
+                                or _model_replied_since(engine, sid, nudged_at))
     out.update(silent_s=silent, session_id=sid, claimed_at=claimed_at,
                worker_id=str((row or {}).get("worker_id") or item.get("claimed_by") or ""),
-               engine=str((row or {}).get("engine") or (claim_proc_of(item) or {}).get("engine")
-                          or "claude"),
+               engine=engine,
                fifo=str((row or {}).get("fifo") or ""), has_worker=bool(row))
     mins = int(silent // 60)
     if row is not None and workers._worker_released(row):
@@ -1569,7 +1654,7 @@ def _release_silent_worker(item: Dict[str, Any], silent: Dict[str, Any]) -> str:
     wid = str(silent.get("worker_id") or "")
     if not wid or not silent.get("has_worker"):
         return "no worker record"
-    workers.request_stop(wid)
+    workers.request_stop(wid, reason=workers.RELEASE_SILENT_CLAIM)
     q._log("SILENT_CLAIM_RELEASE", f"{item.get('ref')} {wid} released: silent-claim nudge "
            "unanswered; the reaper ends it and the dead-owner backstop reopens the claim",
            queue=str(item.get("project") or ""))
