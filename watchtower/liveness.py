@@ -1458,6 +1458,18 @@ def _session_writes(item: Dict[str, Any], sid: str,
     return max(ts)
 
 
+def _entry_actor(h: Dict[str, Any]) -> Dict[str, Any]:
+    """Who wrote a history entry. The local store nests it under ``by``; GitHub
+    keeps it on the entry, mostly as a bare ``worker`` whose ``kind`` is absent
+    or means something else (a block's ``input``)."""
+    if isinstance(h.get("by"), dict):
+        return h["by"]
+    kind = h.get("kind")
+    if kind not in ("worker", "human", "system"):
+        kind = "worker" if h.get("worker") or h.get("session_id") else "system"
+    return dict(h, kind=kind)
+
+
 def _claim_progress(item: Dict[str, Any]) -> float:
     """Store-side progress by a person or worker: the claim, an answer, a
     resume, or any non-system history event. System writes (heartbeats,
@@ -1465,7 +1477,7 @@ def _claim_progress(item: Dict[str, Any]) -> float:
     ts = [q._iso_ts(item.get("claimed_at")), q._iso_ts(item.get("answered_at")),
           q._iso_ts((claim_proc_of(item) or {}).get("resumed_at"))]
     for h in (item.get("history") or [])[-20:]:
-        if isinstance(h, dict) and (h.get("by") or {}).get("kind") not in (None, "system"):
+        if isinstance(h, dict) and _entry_actor(h).get("kind") not in (None, "system"):
             ts.append(q._iso_ts(h.get("at")))
     return max(ts)
 
@@ -1483,8 +1495,8 @@ def _claimant_wrote_since(item: Dict[str, Any], sid: str, since: float) -> bool:
     for h in (item.get("history") or [])[-20:]:
         if not isinstance(h, dict):
             continue
-        by = h.get("by") or h  # GitHub history keeps the actor on the entry itself
-        if (isinstance(by, dict) and by.get("kind") == "worker"
+        by = _entry_actor(h)
+        if (by.get("kind") == "worker"
                 and ids & {str(by.get("worker") or ""), str(by.get("session_id") or "")}
                 and q._iso_ts(h.get("at")) > since):
             return True

@@ -1732,3 +1732,24 @@ def test_github_handback_needs_live_work_by_original_builder(lv, monkeypatch):
     assert _owner(lv, item, now + resolver.RECENT_SESSION_S + 1).verdict != "alive"
     item["history"][0]["machine"] = "elsewhere"
     assert _owner(lv, item, now).verdict != "alive"
+
+
+# GitHub-backed history keeps the actor flat on the entry (WT-204).
+@pytest.mark.parametrize("entry,progress,claimant", [
+    ({"event": "progress", "worker": "w1"}, True, True),
+    ({"event": "block", "kind": "input", "worker": "w1"}, True, True),
+    ({"event": "claim", "session_id": SID}, True, True),
+    ({"event": "comment", "kind": "human"}, True, False),
+    ({"event": "progress", "worker": "someone-else"}, True, False),
+    ({"event": "comment", "kind": "system", "worker": "w1"}, False, False),
+    ({"event": "reopen", "reason": "release observed"}, False, False),
+    ({"event": "filing_hint", "kind": "duplicate"}, False, False),
+    ({"event": "progress", "by": {"kind": "worker", "worker": "w1"}}, True, True),
+    ({"event": "comment", "by": {"kind": "system"}}, False, False),
+])
+def test_flat_github_history_names_its_actor(lv, entry, progress, claimant):
+    now = time.time()
+    item = {"claimed_by": "w1", "claimed_at": _iso(now - 7200),
+            "history": [dict(entry, at=_iso(now - 60))]}
+    assert (lv.liveness._claim_progress(item) > now - 120) is progress
+    assert lv.liveness._claimant_wrote_since(item, SID, now - 120) is claimant
