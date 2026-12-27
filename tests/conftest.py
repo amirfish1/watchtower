@@ -249,6 +249,9 @@ def inert_engine_binaries(tmp_path, monkeypatch):
     gh.write_text(_INERT_GH)
     gh.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    # Spawned sessions get ~/.local/bin added to PATH. On a fleet machine that
+    # holds the real `claude` and `ccc`, and a test would start real sessions.
+    monkeypatch.setenv("WT_USER_BIN", str(tmp_path / "no-user-bin"))
 
 
 @pytest.fixture(autouse=True)

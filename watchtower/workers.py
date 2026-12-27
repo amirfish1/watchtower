@@ -210,17 +210,20 @@ def claude_login_env(env: Dict[str, str], engine: str = "claude") -> Dict[str, s
 
 
 def user_bin_env(env: Dict[str, str]) -> Dict[str, str]:
-    """Put ``~/.local/bin`` first on a session's PATH when it is missing.
+    """Add ``~/.local/bin`` to the end of a session's PATH when it is missing.
 
     A session is spawned by whoever runs `wt`, not only the daemon. A service
     with a narrow PATH (the EVE gateway filing a ticket) passed that PATH to
     the worker it started, and to every worker that one started, so `ccc`,
-    `desk` and `q-next` were not found. A PATH that has the folder is kept."""
-    user_bin = os.path.expanduser("~/.local/bin")
+    `desk` and `q-next` were not found. Last, so every command the caller
+    could already find still resolves to the same file.
+    ``WT_USER_BIN`` replaces the folder; the test sandbox uses it to
+    keep the real CLIs out of reach."""
+    user_bin = os.path.expanduser(env.get("WT_USER_BIN") or "~/.local/bin")
     parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
     if user_bin in parts or not os.path.isdir(user_bin):
         return env
-    return dict(env, PATH=os.pathsep.join([user_bin] + (parts or os.defpath.split(os.pathsep))))
+    return dict(env, PATH=os.pathsep.join((parts or os.defpath.split(os.pathsep)) + [user_bin]))
 
 
 def _spawn_env(worker_id: str = "", verify: bool = False, *, session_id: str = "",
