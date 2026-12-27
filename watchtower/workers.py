@@ -209,6 +209,20 @@ def claude_login_env(env: Dict[str, str], engine: str = "claude") -> Dict[str, s
     return env
 
 
+def user_bin_env(env: Dict[str, str]) -> Dict[str, str]:
+    """Put ``~/.local/bin`` first on a session's PATH when it is missing.
+
+    A session is spawned by whoever runs `wt`, not only the daemon. A service
+    with a narrow PATH (the EVE gateway filing a ticket) passed that PATH to
+    the worker it started, and to every worker that one started, so `ccc`,
+    `desk` and `q-next` were not found. A PATH that has the folder is kept."""
+    user_bin = os.path.expanduser("~/.local/bin")
+    parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    if user_bin in parts or not os.path.isdir(user_bin):
+        return env
+    return dict(env, PATH=os.pathsep.join([user_bin] + (parts or os.defpath.split(os.pathsep))))
+
+
 def _spawn_env(worker_id: str = "", verify: bool = False, *, session_id: str = "",
                ref: str = "", queue: str = "", role: str = "",
                codex_home: str = "", engine: str = "",
@@ -287,7 +301,7 @@ def _spawn_env(worker_id: str = "", verify: bool = False, *, session_id: str = "
         account = antigravity_account_id or (antigravity_accounts.session_account(session_id)
                                              if session_id else antigravity_accounts.worker_account())
         env = antigravity_accounts.launch_env(account, env)
-    return claude_login_env(env, engine)
+    return user_bin_env(claude_login_env(env, engine))
 
 
 # Codex approval/sandbox policy is per-turn, not per-thread: the spawn's
@@ -10292,7 +10306,7 @@ def compact_env() -> Dict[str, str]:
     compact = _config.worker_auto_compact_tokens()
     if compact > 0:
         env.setdefault("CLAUDE_CODE_AUTO_COMPACT_WINDOW", str(compact))
-    return env
+    return user_bin_env(env)
 
 
 def codex_app_worker_command(

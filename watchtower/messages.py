@@ -1164,7 +1164,7 @@ def _deliver_resume(resolved: Dict[str, Any], text: str) -> Dict[str, Any]:
                 stdout=logf,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
-                env=workers.claude_login_env(envelope.child_env()),
+                env=workers.user_bin_env(workers.claude_login_env(envelope.child_env())),
                 cwd=cwd or None,
             )
         finally:
@@ -1794,7 +1794,7 @@ def _deliver_gemini_resume(resolved: Dict[str, Any], text: str) -> Dict[str, Any
                 stdout=logf,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
-                env=envelope.child_env(),
+                env=workers.user_bin_env(envelope.child_env()),
             )
         workers._protect_spawned_worker_cgroup(proc.pid, f"resume:{sid[:8]}", "")
     except OSError as e:

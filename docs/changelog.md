@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-27 — workers find `~/.local/bin` whoever starts them
+
+- A worker started by a service with a narrow PATH (the EVE gateway filing a
+  ticket) inherited that PATH, so `ccc`, `desk` and `q-next` were not found.
+  Spawned and resumed sessions now get `~/.local/bin` first when it is missing.
+  A PATH that already has it is unchanged. Running sessions keep their old PATH.
+
 ## 2026-12-26 — resumed sessions survive the script that woke them (WT-203)
 
 - `wt answer`, `wt comment` and `wt reopen` from a systemd oneshot no longer lose
