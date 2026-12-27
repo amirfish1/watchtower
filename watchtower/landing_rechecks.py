@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -31,6 +32,10 @@ _DUPLICATE = re.compile(rf"\bDUP:(?:{_REF.pattern})")
 _PARENT = re.compile(rf"\b(follow[- ]?up (?:from|to) (?:closed )?){_REF.pattern}", re.I)
 _REVIEW_QUEUE = "REPO-FIXER"
 SOURCE = "landing-recheck"
+_TITLE = re.compile(r"Recheck (\S+) after ")
+# One review per waiting ticket starts at once; landings in the next day share one.
+_WINDOW_S = 24 * 3600
+_HELD = "needs-shaping"  # Workers skip this readiness, so it holds a review back.
 _REMOTE_REFS = tuple(f"refs/remotes/origin/{name}" for name in ("HEAD", "main", "master", "next"))
 # A commit already here is live, so reaching another branch ships nothing new.
 _LIVE_REFS = ("refs/remotes/origin/main", "refs/remotes/origin/master")
@@ -267,8 +272,11 @@ def _record_locked(item, repo, branches, tip, matched, queues, backend):
     evidence_text = ", ".join(evidence[:20])
     if len(evidence) > 20:
         evidence_text += f" (+{len(evidence) - 20} more)"
+    started = _last_started(ref)
+    held = started is not None and time.time() - started < _WINDOW_S
     job = q.enqueue(
         project=_REVIEW_QUEUE, source=SOURCE, placement=q.machine_placement(),
+        readiness=_HELD if held else "",
         dedupe_key=f"landing-recheck:{key}",
         title=f"Recheck {ref} after {tip[:12]} landed",
         note=(
@@ -288,6 +296,55 @@ def _record_locked(item, repo, branches, tip, matched, queues, backend):
     return job["ref"]
 
 
+def _is_held(job):
+    return job.get("status") == "open" and job.get("readiness") == _HELD
+
+
+def _last_started(ref):
+    """When the latest review of ``ref`` started: now if one is still queued."""
+    started = []
+    for job in q._load_unlocked(readonly=True)["items"]:
+        if job.get("project") != _REVIEW_QUEUE or job.get("source") != SOURCE or _is_held(job):
+            continue
+        found = _TITLE.match(str(job.get("title") or ""))
+        if not found or found[1] != ref:
+            continue
+        if job.get("claimed_at"):
+            started.append(datetime.fromisoformat(job["claimed_at"].replace("Z", "+00:00")).timestamp())
+        elif job.get("status") != "closed":
+            started.append(time.time())
+    return max(started, default=None)
+
+
+def _release_held():
+    """Once a ticket's window ends, combine its held reviews into the newest one."""
+    held = {}
+    for job in q.list_items(status="open", project=_REVIEW_QUEUE, readonly=True):
+        found = _TITLE.match(str(job.get("title") or ""))
+        if found and job.get("source") == SOURCE and _is_held(job) and not job.get("needs_input"):
+            held.setdefault(found[1], []).append(job)
+    released = []
+    for ref, jobs in held.items():
+        started = _last_started(ref)
+        if started is not None and time.time() - started < _WINDOW_S:
+            continue
+        *older, newest = sorted(jobs, key=lambda job: job["number"])
+        note = str(newest.get("note") or "")
+        if older:
+            note += (f" This review also covers the earlier landings held in "
+                     f"{', '.join(job['ref'] for job in older)}; read their notes for the commits.")
+        # Release first: an interruption then costs a spare review, never a lost one.
+        if not q.update(newest["ref"], note=note, readiness=""):
+            continue
+        released.append(newest["ref"])
+        for job in older:
+            q.update_status(job["ref"], "closed", by_kind="system", require_status="open", resolution={
+                "summary": f"Combined into {newest['ref']}, which covers these commits too.",
+                "no_code": True,
+            })
+    return released
+
+
 def _retire_closed():
     """Close queued reviews whose ticket has closed since they were filed.
 
@@ -296,7 +353,7 @@ def _retire_closed():
     """
     queued = {}
     for job in q.list_items(status="open", project=_REVIEW_QUEUE, readonly=True):
-        found = re.match(r"Recheck (\S+) after ", str(job.get("title") or ""))
+        found = _TITLE.match(str(job.get("title") or ""))
         if found and job.get("source") == SOURCE and not job.get("needs_input"):
             queued.setdefault(found[1], []).append(job["ref"])
     if not queued:
@@ -334,6 +391,7 @@ def reconcile(*, store=None, force=False):
     if review.get("backend") == "github" or not review.get("auto_drain"):
         return []
     _retire_closed()
+    _release_held()
     repos = {
         str(Path(cfg["repo_path"]).expanduser().resolve())
         for cfg in queues.values()

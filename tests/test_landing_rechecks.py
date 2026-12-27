@@ -589,3 +589,72 @@ def test_queued_recheck_is_dropped_once_its_ticket_closes(env, tmp_path, monkeyp
         assert "closed before this recheck started" in q.get(ref)["resolution"]["summary"]
     assert q.get(claimed)["status"] == "in_progress"
     assert {q.get(ref)["status"] for ref in kept} == {"open"}
+
+
+def test_later_landings_in_a_day_share_one_recheck(env, tmp_path, monkeypatch):
+    q, _, _, _, project = env
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "config", "user.email", "test@example.test")
+    git(repo, "remote", "add", "origin", "git@github.com:test-owner/test-repo.git")
+    git(repo, "commit", "--allow-empty", "-qm", "baseline")
+    branch = "refs/remotes/origin/main"
+    git(repo, "update-ref", branch, "HEAD")
+    monkeypatch.setattr(landing_rechecks.config, "all_queues", lambda: {
+        "REPO-FIXER": {"auto_drain": True},
+        project: {"repo_path": str(repo), **(
+            {"backend": "github", "github_repo": "test-owner/test-repo"} if project == "GHI" else {}
+        )},
+    })
+    store = tmp_path / "heads.json"
+
+    def waiting(title):
+        cause = q.enqueue(project=project, title=f"{title} cause", note="Fixture")["ref"]
+        ref = q.enqueue(project=project, title=title, note=f"Depends on {cause}")["ref"]
+        q.claim_by_ref(ref, "worker")
+        q.block(ref, "worker", "Which one?", wait_on="owner")
+        return cause
+
+    def scan():
+        if project == "GHI":
+            from watchtower import github_backend
+            github_backend.refresh_persisted_list_cache("test-owner/test-repo")
+        return landing_rechecks.reconcile(store=store, force=True)
+
+    def land(ref):
+        git(repo, "commit", "--allow-empty", "-qm", f"Part ({ref})",
+            "-m", f"Agent-Machine: {q.machine_tag()}")
+        git(repo, "update-ref", branch, "HEAD")
+        [job] = scan()
+        return job
+
+    def claimable():
+        return q.count_claimable(project="REPO-FIXER")
+
+    ref, other = waiting("First"), waiting("Second")
+    assert scan() == []
+    first = land(ref)
+    assert claimable() == 1
+    # Still queued, so the next landing waits; another ticket is not affected.
+    second = land(ref)
+    assert claimable() == 1
+    land(other)
+    assert claimable() == 2
+    q.claim_by_ref(first, "reviewer")
+    q.close(first, resolution="Still waiting")
+    third = land(ref)
+    assert claimable() == 1
+    assert scan() == []
+    assert claimable() == 1
+
+    real = landing_rechecks.time.time
+    monkeypatch.setattr(landing_rechecks.time, "time", lambda: real() + 24 * 3600 + 60)
+    assert scan() == []
+    assert claimable() == 2
+    assert second in q.get(third)["note"]
+    assert third in q.get(second)["resolution"]["summary"]
+    assert q.get(second)["status"] == "closed"
+    # The combined review opens a new window; the closed copy does not.
+    assert landing_rechecks._is_held(q.get(land(ref)))
