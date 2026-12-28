@@ -818,13 +818,13 @@ def test_ccc_worker_model_override_used_when_queue_unset(store, tmp_path, monkey
     ccc_file = tmp_path / "ccc-spawn-defaults.json"
     ccc_file.write_text(json.dumps({
         "worker_engine": "claude",
-        "worker_model": "sonnet-4-8",
+        "worker_model": "sonnet-5",
         "models": {"claude": "opus-5"},
     }))
     monkeypatch.setenv("WATCHTOWER_CCC_SPAWN_DEFAULTS_FILE", str(ccc_file))
     importlib.reload(config)
     try:
-        assert config.model("DEMO") == "claude-sonnet-4-8"
+        assert config.model("DEMO") == "claude-sonnet-5"
         config.set_engine("DEMO", "codex")
         assert config.model("DEMO") == ""
     finally:
