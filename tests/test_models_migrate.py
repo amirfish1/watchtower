@@ -106,3 +106,61 @@ def test_unpin_clears_explicit_model(env):
 def test_unpin_requires_selector(env):
     assert cli.cmd_models_unpin(argparse.Namespace(queues=None, all_matching=None,
                                                    apply=False, json=False)) == 2
+
+
+@pytest.fixture
+def retired(env, monkeypatch):
+    # Retire both the builder pin and its inherited fallback after configuration.
+    for role in config.ROLE_KEYS:
+        config.set_role("B", role, "claude", "opus-5-5")
+    config.set_role("A", "planner", "claude", "opus-5-5")
+    config.set_engine("A", "codex")
+    config.set_model("A", "gpt-5.5")
+    config.set_engine("OLD", "claude")
+    config.set_model("OLD", "opus-5-5")
+    config.set_archived("OLD", True)
+    catalog = mm.models.catalog
+    monkeypatch.setattr(mm.models, "catalog", lambda eng: (
+        ("claude-opus-5-6", "claude-sonnet-5-6") if eng == "claude" else catalog(eng)))
+    return env
+
+
+def test_retired_pins_preview_and_scoped_apply(retired, capsys):
+    before = config.CONFIG_FILE.read_bytes(), retired.defaults.read_bytes()
+    assert cli.cmd_models_migrate(_ns(from_model="opus-5-5", to_model="opus-5-6",
+                                      json=True)) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert before == (config.CONFIG_FILE.read_bytes(), retired.defaults.read_bytes())
+    assert not plan["refused"]
+    assert {(r["queue"], r["source"]) for r in plan["rows"]} == {
+        ("A", "planner"), ("B", "pinned"), *(("B", role) for role in config.ROLE_KEYS)}
+    assert all(r["model"] == "claude-opus-5-5" and r["engine"] == "claude"
+               for r in plan["rows"])
+    assert any("claude-sonnet-5" in w and "claude-opus-5-5" in w for w in plan["warnings"])
+    assert len(mm.apply_migrate(plan)) == 1
+    assert config.model("B") == "claude-opus-5-6"
+    assert config.model("A") == "gpt-5.5"
+    assert config.get_queue_config("OLD")["model"] == "claude-opus-5-5"
+    for role in config.ROLE_KEYS:
+        assert config.role_override("B", role) == ("claude", "claude-opus-5-5")
+
+
+def test_retired_defaults_do_not_mask_pins_or_become_fallbacks(retired):
+    assert config.model("B") == config.raw_model("C") == config.fallback_model("claude") == ""
+    assert "claude-sonnet-5" in config.model_pin_warning("C")
+    assert config.policy_fallback_model("claude") == "claude-opus-5-6"
+    plan = mm.plan_migrate("sonnet-5", "sonnet-5-6", include_default=True)
+    assert [(r["queue"], r["source"]) for r in plan["rows"]] == [("C", "default")]
+    assert {ch["key"] for ch in plan["default_changes"]} == {"worker_model", "models.claude"}
+    assert mm.plan_unpin(queues=["B"])["rows"][0]["after"] == "(engine ambient default)"
+    data = json.loads(retired.defaults.read_text())
+    data["models"]["claude"] = "sonnet-5-6"
+    retired.defaults.write_text(json.dumps(data))
+    assert config.model("B") == "claude-sonnet-5-6"
+    assert not mm.plan_migrate("sonnet-5-6", "opus-5-6", queues=["B"])["rows"]
+    assert config.get_queue_config("B")["model"] == "claude-opus-5-5"
+
+
+def test_retired_default_cannot_receive_cross_engine_target(retired):
+    with pytest.raises(ValueError, match="different engine"):
+        mm.plan_migrate("claude-sonnet-5", "gpt-5.5", engine="codex", include_default=True)

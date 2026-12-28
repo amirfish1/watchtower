@@ -2,10 +2,9 @@
 host worker default) from one model to another, or clear pins so queues follow
 the default. Dry-run unless ``apply=True`` (WT-7).
 
-A queue's *effective* model is ``config.raw_model`` (explicit pin, else CCC's
-worker default), the same resolution ``wt config`` uses -- never the legacy
-queue-config.json. Only queues with an explicit pin are rewritten; queues that
-merely inherit the default move when the default does (``include_default``).
+Match stored builder and role pins before runtime validation can hide them.
+Role pins are diagnostic only. Only explicit builder pins are rewritten;
+inherited queues move with the default when requested (include_default).
 """
 from __future__ import annotations
 
@@ -56,11 +55,13 @@ def _floor_warnings(queue_name: str, items: List[dict], new_model: str) -> List[
 
 
 def _row(queue_name: str, entry: dict, items: List[dict]) -> dict:
+    eng = config.engine(queue_name)
+    pin = str(entry.get("model") or "").strip()
     return {
         "queue": queue_name,
-        "engine": config.engine(queue_name),
-        "model": config.raw_model(queue_name),
-        "source": "pinned" if entry.get("model") else "default",
+        "engine": eng,
+        "model": config.canonical_model(eng, pin) if pin else config.raw_model(queue_name),
+        "source": "pinned" if pin else "default",
         "auto_drain": config.auto_drain(queue_name),
         "open": sum(1 for i in items if i.get("status") == "open"),
         "in_progress": sum(1 for i in items if i.get("status") == "in_progress"),
@@ -75,13 +76,15 @@ def _default_changes(frm: str, to: str) -> List[dict]:
         data = json.loads(Path(path).read_text())
     except (OSError, ValueError):
         return []
-    eng = _engine_of(frm)
+    eng = _engine_of(frm) or ("claude" if frm.startswith("claude-") else "")
     changes = []
 
     def consider(keypath, cur, cur_engine):
         cur = str(cur or "").strip()
         if not cur or cur == to or config.canonical_model(cur_engine, cur) != frm:
             return
+        if cur_engine and _engine_of(to, prefer=cur_engine) != cur_engine:
+            raise ValueError(f"cannot set {keypath} to a different engine's model")
         changes.append({"key": keypath, "from": cur, "to": to})
 
     consider("worker_model", data.get("worker_model"),
@@ -122,6 +125,8 @@ def plan_migrate(frm: str, to: str, *, queues: Optional[List[str]] = None,
     to_m = config.canonical_model(to_eng, to_raw)
     if config.is_blocked_model(to_m):
         raise ValueError(f"{to_m!r} is blocked by model policy; refusing to migrate onto it")
+    if not frm_raw:
+        raise ValueError("source model must not be empty")
     frm_m = config.canonical_model(_engine_of(frm_raw) or to_eng, frm_raw)
     wanted = set(queues) if queues else None
     open_items = _counts_and_items()
@@ -129,10 +134,27 @@ def plan_migrate(frm: str, to: str, *, queues: Optional[List[str]] = None,
     for name, entry in sorted(config.all_queues().items()):
         if wanted is not None and name not in wanted:
             continue
-        if config.raw_model(name) != frm_m:
-            continue
         items = open_items.get(name, [])
         row = _row(name, entry, items)
+        for role in config.ROLE_KEYS:
+            eng = entry.get(f"{role}_engine") or row["engine"]
+            pin = config.canonical_model(eng, entry.get(f"{role}_model"))
+            if pin == frm_m:
+                rows.append({**row, "engine": eng, "model": pin, "source": role,
+                             "action": "report only (role pin)"})
+                if not config.is_approved_model(eng, pin):
+                    warnings.append(f"{name}: {role} pin {pin} is not approved for {eng}")
+        if row["source"] == "default" and row["model"] != frm_m:
+            # Surface a retired inherited source even if runtime skipped it.
+            stored = (config._ccc_worker_model_default(row["engine"])
+                      or config.default_model(row["engine"]))
+            if config.canonical_model(row["engine"], stored) == frm_m:
+                row["model"] = frm_m
+        if row["model"] != frm_m:
+            continue
+        warning = config.model_pin_warning(name)
+        if warning:
+            warnings.append(f"{name}: {warning}")
         row["action"] = "set model" if row["source"] == "pinned" else "follows default"
         if row["engine"] != to_eng:
             if engine == to_eng:
@@ -194,9 +216,10 @@ def plan_unpin(*, queues: Optional[List[str]] = None, matching: str = "") -> dic
         if match_m and config.canonical_model(config.engine(name), entry["model"]) != match_m:
             continue
         row = _row(name, entry, open_items.get(name, []))
-        row["after"] = config.canonical_model(
-            row["engine"], config._ccc_worker_model_default(row["engine"])
-            or config.default_model(row["engine"])) or "(engine ambient default)"
+        after = config.inherited_model(row["engine"])
+        if config.is_blocked_model(after):
+            after = config.policy_fallback_model(row["engine"])
+        row["after"] = after or "(engine ambient default)"
         rows.append(row)
     return {"rows": rows}
 

@@ -130,7 +130,7 @@ def policy_fallback_model(eng: str) -> str:
     eng = str(eng or "").strip().lower()
     for candidate in (_ccc_worker_model_default(eng), default_model(eng)):
         candidate = canonical_model(eng, candidate)
-        if candidate and not is_blocked_model(candidate):
+        if candidate and is_approved_model(eng, candidate):
             return candidate
     for candidate in _models.catalog(eng) or ():
         if not is_blocked_model(candidate):
@@ -1503,7 +1503,7 @@ def fallback_model(eng: str) -> str:
             if row["engine"] == eng:
                 return row["model"]
         return ""
-    resolved = canonical_model(eng, _ccc_worker_model_default(eng) or default_model(eng))
+    resolved = inherited_model(eng)
     if resolved and is_blocked_model(resolved):
         return policy_fallback_model(eng)
     return resolved
@@ -1534,17 +1534,37 @@ def _usable_pin(queue: str, eng: str) -> str:
     return ""
 
 
-def model_pin_warning(queue: str) -> str:
-    """Why the queue's stored model pin is being ignored, or ""."""
-    eng = engine(queue)
-    pin = str(_queue_entry(queue).get("model", "") or "").strip()
-    if pin and not _usable_pin(queue, eng):
-        return (
-            f"pinned model {pin!r} is not approved for {eng}; ignored, "
-            f"running {model(queue) or '(engine default)'!r} "
-            f"(`wt models --engine {eng}`)"
-        )
+def inherited_model(eng: str, rejected: Optional[list] = None) -> str:
+    """Skip retired defaults, retaining blocked IDs for the policy gate."""
+    for value in (_ccc_worker_model_default(eng), default_model(eng)):
+        candidate = canonical_model(eng, value)
+        if not candidate:
+            continue
+        if is_blocked_model(candidate) or is_approved_model(eng, candidate):
+            return candidate
+        if rejected is not None and candidate not in rejected:
+            rejected.append(candidate)
     return ""
+
+
+def model_pin_warning(queue: str) -> str:
+    """Describe ignored builder pins and defaults without changing storage."""
+    eng = engine(queue)
+    if _usable_pin(queue, eng):
+        return ""
+    pin = str(_queue_entry(queue).get("model", "") or "").strip()
+    rejected = []
+    inherited_model(eng, rejected)
+    ignored = ([f"pinned model {pin!r}"] if pin else []) + [
+        f"default model {m!r}" for m in rejected
+    ]
+    if not ignored:
+        return ""
+    return (
+        f"{', '.join(ignored)} not approved for {eng}; ignored, "
+        f"running {model(queue) or '(engine default)'!r} "
+        f"(`wt models --engine {eng}`)"
+    )
 
 
 def raw_model(queue: str) -> str:
@@ -1555,7 +1575,7 @@ def raw_model(queue: str) -> str:
     explicit = _usable_pin(queue, eng)
     if explicit:
         return canonical_model(eng, explicit)
-    return canonical_model(eng, _ccc_worker_model_default(eng) or default_model(eng))
+    return inherited_model(eng)
 
 
 ROLE_KEYS = ("planner", "plan_reviewer", "verifier", "assessor")
@@ -1616,11 +1636,7 @@ def model(queue: str) -> str:
     Supported aliases are resolved to their canonical engine-CLI identifiers.
     """
     eng = engine(queue)
-    explicit = _usable_pin(queue, eng)
-    if explicit:
-        resolved = canonical_model(eng, explicit)
-    else:
-        resolved = canonical_model(eng, _ccc_worker_model_default(eng) or default_model(eng))
+    resolved = raw_model(queue)
     if resolved and is_blocked_model(resolved):
         # A pin that predates the policy, or an inherited CCC default that
         # policy now blocks: never spawn it. Substitute rather than fail so
