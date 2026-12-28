@@ -120,11 +120,19 @@ def test_live_check_reopen_beats_the_queue_type_restriction(env, repo, path):
     assert q.claim_next("w3", project=name, item_types=["bug"])["ref"] == plain
 
 
-def test_legacy_bym_waits_follow_app_deployments_with_original_acceptance(env, repo, monkeypatch):
+@pytest.mark.parametrize("suffix", ["", " – bookyourmat"])
+def test_legacy_bym_waits_follow_app_deployments_with_original_acceptance(env, repo, monkeypatch, suffix):
     q, _cli, _a, _ov, name, r = env
     old_target = "github:amirfish1/BYM-Finie:Production"
     app_target = f"{old_target} – bookyourmat-app"
     marketing_target = f"{old_target} – bookyourmat-marketing"
+    monkeypatch.setattr(r, "served_spec", lambda t: {"pages": ["https://site"]} if t == marketing_target else None)
+
+    def environment(path):
+        assert path == "repos/amirfish1/BYM-Finie/environments/Production%20%E2%80%93%20bookyourmat-app"
+        return {"name": "Production – bookyourmat-app"}
+
+    monkeypatch.setattr(r, "_gh", environment)
     wait_options = dict(repo=repo["path"], commit=repo["merged"], branch="origin/next",
                         reason="waiting for production", summary="Fixed", verified="Focused test passed")
     current = _ticket(q, name)
@@ -132,7 +140,7 @@ def test_legacy_bym_waits_follow_app_deployments_with_original_acceptance(env, r
     current_wait = q.get(current)["release_wait"]
     assert current_wait["target"] == app_target
     # An existing stored generation predates normalization at the CLI.
-    legacy_wait = dict(current_wait, target=old_target, live_check=True)
+    legacy_wait = dict(current_wait, target=old_target + suffix, live_check=True)
     legacy = _ticket(q, name)
     q.await_release(legacy, "w1", legacy_wait)
     other = _ticket(q, name)
@@ -372,6 +380,30 @@ def test_legacy_release_defer_is_retired_even_when_target_is_known(env, repo, mo
                      "--awaits", "release", "--commit", repo["merged"],
                      "--release-branch", "origin/next", "--repo", repo["path"], "--json"]) == 1
     assert "wt await-release" in capsys.readouterr().err
+    assert q.get(ref) == before
+
+
+def test_unknown_github_target_preserves_claim(env, repo, monkeypatch, capsys):
+    q, cli, _a, _ov, name, r = env
+    ref = _ticket(q, name)
+    before = q.get(ref)
+    args = ["await-release", ref, "--worker", "w1", "--commit", repo["merged"],
+            "--release-branch", "origin/next", "--repo", repo["path"],
+            "--reason", "adoption", "--live-check", "--summary", "Fixed",
+            "--verified", "focused test passed", "--target"]
+    monkeypatch.setattr(r, "_gh", lambda path: {"name": "Production"})
+    for target in ("github:amirfish1/BYM-Finie:Production – bookyourmat",
+                   "github:other/repo:production"):
+        assert cli.main(args + [target]) == 1
+        assert target in capsys.readouterr().err
+        assert q.get(ref) == before
+
+    def unavailable(path):
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(r, "_gh", unavailable)
+    assert cli.main(args + ["github:other/repo:Production"]) == 1
+    assert "unreachable" in capsys.readouterr().err
     assert q.get(ref) == before
 
 

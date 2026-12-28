@@ -38,6 +38,15 @@ def _canonical_target(target):
     return target
 
 
+# WT-207: only stored waits may follow this misspelling. New waits must
+# specify a real environment, even when we know how to repair the old one.
+_BYM_MISSPELLED_TARGET = "github:amirfish1/BYM-Finie:Production – bookyourmat"
+
+
+def _stored_target(target):
+    return _BYM_APP_TARGET if target == _BYM_MISSPELLED_TARGET else _canonical_target(target)
+
+
 def _legacy_defer(item):
     """Read retired fields only for explicit migration, never admission."""
     if item.get("_github_body"):
@@ -83,6 +92,23 @@ def validate_target(target):
     raise ValueError("--target needs github:OWNER/REPO:ENV, ccc:dashboard, watchtower:local, or a build JSON URL")
 
 
+def _require_known_target(target):
+    """Check admission only. An environment can exist before its first build."""
+    match = _GITHUB.fullmatch(target)
+    if not match or served_spec(target):
+        return
+    if target == _BYM_MISSPELLED_TARGET:
+        raise ValueError(f"unknown --target {target!r}. Use {_BYM_APP_TARGET!r}")
+    repo, env = match.groups()
+    try:
+        result = _gh(f"repos/{repo}/environments/{urllib.parse.quote(env, safe='')}")
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"Unknown or unreachable --target {target!r}. Check the exact "
+                         "GitHub environment name and gh access, then retry.") from exc
+    if not isinstance(result, dict) or result.get("name") != env:
+        raise ValueError(f"unknown --target {target!r}. Use the exact GitHub environment name.")
+
+
 def validate_wait(item, wait):
     """A release generation cannot turn into a future-evidence holding pen."""
     reason = str(wait.get("reason") or "")
@@ -93,7 +119,7 @@ def validate_wait(item, wait):
         )
     prior = (item.get("release_event") or {}).get("wait") or {}
     commit = str(wait.get("commit") or "")
-    if (commit and _canonical_target(prior.get("target")) == _canonical_target(wait.get("target"))
+    if (commit and _stored_target(prior.get("target")) == _canonical_target(wait.get("target"))
             and str(prior.get("commit") or "").startswith(commit)):
         raise ValueError("this release was already observed: complete its one live check; do not repark it")
 
@@ -136,6 +162,7 @@ def park(ref, worker, *, repo, commit, branch, target, reason, summary="", verif
         # Required gates run through wt close, not through an automatic event.
         if q.effective_gates(item):
             raise ValueError("ticket has required gates; use --live-check and complete via wt close")
+    _require_known_target(target)
     wait = dict(commit=full, branch=branch, repo=repo, target=target,
                 reason=reason, entered_at=q._now_iso(), live_check=live_check,
                 summary=summary, verified=verified, worker=worker, branch_proof=proof["tag"])
@@ -163,7 +190,7 @@ def observe(target, build, *, evidence, items=None):
         if item.get("release_sweep"):
             continue  # already observed; the sweep (or its fallback) owns it now
         wait = item.get("release_wait") or {}
-        if _canonical_target(wait.get("target")) != target:
+        if _stored_target(wait.get("target")) != target:
             continue
         # Refresh remote tracking once per repo/event. A new deployment often
         # names a merge created after the ticket was parked. Never treat failed
@@ -316,7 +343,7 @@ def reconcile(*, force=False):
     _LAST_SCAN = time.monotonic()
     items = q.list_items(status=STATUS)
     out = reopen_stale_sweeps(items)
-    targets = sorted({_canonical_target((i.get("release_wait") or {}).get("target", "")) for i in items
+    targets = sorted({_stored_target((i.get("release_wait") or {}).get("target", "")) for i in items
                       if not config.ticket_is_archived(i) and not i.get("release_sweep")})
     for target in targets:
         try:

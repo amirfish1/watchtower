@@ -234,7 +234,9 @@ so plainly ("not reproduced, not browser-checked"). On GitHub queues the pair
 is posted as an issue comment, so a parked fix never leaves a silent thread.
 
 Targets: `github:OWNER/REPO:EXACT_ENVIRONMENT` observes the latest successful
-GitHub deployment; BYM's environment is `Production – bookyourmat-app`.
+GitHub deployment. BYM's environment is `Production – bookyourmat-app`.
+Unless configured below, GitHub targets must match an environment name exactly.
+If WatchTower cannot verify the name through gh, the ticket stays with you.
 A project with no GitHub deployments keeps its target name and gets an entry in
 `release-targets.json` beside `queue-config.json`:
 `{"TARGET": {"vercel_project": "NAME", "vercel_scope": "TEAM", "branch": "main",
