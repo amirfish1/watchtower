@@ -4248,6 +4248,35 @@ def cmd_answer_receipt(args: argparse.Namespace) -> int:
         return 2
 
 
+def cmd_authorize_private(args: argparse.Namespace) -> int:
+    from . import eve_delivery
+    item = q.get(args.ref)
+    policy = q._db_path().with_suffix(".eve-delivery.json")
+    if (not item or item.get("status") == "closed" or not policy.exists()
+            or not eve_delivery.internal_candidate(policy, item)):
+        print("Ineligible for internal private resolution.", file=sys.stderr)
+        return 1
+    ref = item["ref"]
+    print(f"{ref} {item['client_id']} {item['title']!r}\n{item['text']!r}")
+    if args.check:
+        print("Eligible for review. Current close basis:",
+              eve_delivery.close_basis(q._db_path(), item) or "none")
+        return 0
+    if not q.direct_human_terminal():
+        print("Requires a direct human terminal outside an agent session.", file=sys.stderr)
+        return 1
+    try:
+        reason = input("What evidence verifies that the internal task is resolved? ").strip()
+        phrase = f"{ref} internal only, no customer request, no outreach"
+        if not reason or input(f"Confirm private resolution by typing '{phrase}': ") != phrase:
+            return 1
+    except EOFError:
+        return 1
+    q.authorize_private(ref, item, reason)
+    print("Private resolution authorized. The holder must still close the ticket.")
+    return 0
+
+
 def cmd_answer(args: argparse.Namespace) -> int:
     """Persist the answer now; the daemon owns session routing and delivery."""
     return _answer_and_deliver(args, by_kind=_answer_by_kind(args))[0]
@@ -8991,6 +9020,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--expected-store-id", default=None)
     s.add_argument("--json", action="store_true", help="JSON is always emitted")
     s.set_defaults(func=cmd_answer_receipt)
+
+    s = sub.add_parser("authorize-private", help="human approval for resolved internal coordinator tracking")
+    s.add_argument("ref")
+    s.add_argument("--check", action="store_true", help="read-only eligibility and current basis")
+    s.set_defaults(func=cmd_authorize_private)
 
     s = sub.add_parser("answer")
     s.add_argument("ref")

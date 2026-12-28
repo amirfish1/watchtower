@@ -61,8 +61,13 @@ def check_close(store, before, after):
             return
         if _basis(policy, before):
             return
+        internal = internal_candidate(policy, before)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error) as exc:
         raise ValueError(f"{ref}: cannot verify Eve delivery. Reconcile privately before closing.") from exc
+    if internal:
+        raise ValueError(f"{ref}: missing confirmed private authorization. Do not send. "
+                         f"Review with wt authorize-private {ref} --check. "
+                         "Only a human may authorize a verified internal resolution.")
     raise ValueError(f"{ref}: missing confirmed final customer delivery. Check the original chat and "
                      "receipt before any send. Use --final only for an authorized, verified result. "
                      "If a sent message already gave that result, record it: "
@@ -92,7 +97,7 @@ def _eve_managed(policy, tenant):
 
 
 def close_basis(store, ticket):
-    """Read-only close reason: owner-handled, receipt, final, staff, private, or ''."""
+    """Read-only close reason including internal-private, or empty when unproven."""
     policy = store.with_suffix(".eve-delivery.json")
     if not policy.exists() or not ticket.get("client_id"):
         return ""
@@ -112,6 +117,8 @@ def _basis(policy, ticket):
     if not requests and seed.exists():
         requests = [r for r in json.loads(seed.read_text())["requests"]
                     if r.get("tenantId") == tenant and (r.get("ticketRef") or "").split(":")[0] == ref]
+    if not requests and _internal_authorized(ticket) and internal_candidate(policy, ticket):
+        return "internal-private"
     if not requests and _scheduled_receipt(data, ticket):
         return "receipt"
     if not requests and _worker_filed_receipt(data, ticket):
@@ -121,6 +128,64 @@ def _basis(policy, ticket):
     if len(requests) != 1:
         return ""
     return _request_basis(data, ticket, requests[0])
+
+
+def _internal_tracking(ticket):
+    """Only coordinator tracking with original local filing provenance."""
+    history = ticket.get("history") or []
+    filed = history[0] if history else {}
+    submitter = ticket.get("submitter") or ""
+    text = ticket.get("text") or ""
+    return bool(
+        ticket.get("source") == "wt" and not ticket.get("submitter_explicit")
+        and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", submitter)
+        and filed.get("event") == "filed" and _kind(filed) == "system"
+        and filed.get("source") == "wt" and filed.get("submitter") == submitter
+        and filed.get("project") == ticket.get("project")
+        and filed.get("at") == ticket.get("created_at")
+        and not ticket.get("dedupe_key")
+        and "Coordinator session owns this; no worker needed." in text
+        and not re.search(r"send one follow-up|origin:|REQ-|WT_TICKET_REF|PILOT_DELIVERY", text, re.I)
+        and not _owner_claim(ticket, ticket)
+    )
+
+
+def internal_candidate(policy, ticket):
+    """Check again at close, including conflicting tenant rows and late seeds."""
+    if not _internal_tracking(ticket):
+        return False
+    config = json.loads(policy.read_text())
+    if ticket.get("client_id") not in config["clients"]:
+        return False
+    data = Path(config["data"])
+
+    def matches(row):
+        return (row.get("ticketRef") or "").split(":")[0] == ticket["ref"]
+
+    if any(matches(r) for r in _rows(data / "requests.jsonl")):
+        return False
+    return not any(matches(r) for path in (data / "intake-seeds").glob("*.json")
+                   for r in json.loads(path.read_text())["requests"])
+
+
+def internal_scope(ticket):
+    keys = ("ref", "client_id", "created_at", "submitter", "title", "note", "text")
+    payload = json.dumps([ticket.get(k) for k in keys], ensure_ascii=True)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _internal_authorized(ticket):
+    # A comment or answer can carry a caller-selected attribution. Only the
+    # dedicated interactive action writes this event. Later directions win.
+    for event in reversed(ticket.get("history") or []):
+        kind = event.get("event")
+        if kind == "authorize_private":
+            return (event.get("by") == {"kind": "human"} and bool(event.get("at"))
+                    and event.get("scope") == internal_scope(ticket)
+                    and isinstance(event.get("text"), str) and bool(event["text"].strip()))
+        if kind in (*_BOUNDARY, "answer", "comment", "block", "edit", "reject"):
+            return False
+    return False
 
 
 def _scheduled_receipt(data, ticket):

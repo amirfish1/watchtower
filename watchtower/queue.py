@@ -11309,6 +11309,34 @@ def gate_nack(
     return None
 
 
+def direct_human_terminal() -> bool:
+    return sys.stdin.isatty() and not any(os.environ.get(key) for key in (
+        "WT_ROLE", "WT_WORKER_ID", "WT_WORKER", "CODEX_THREAD_ID", "CODEX_CI",
+        "CLAUDE_CODE_SESSION_ID", "CLAUDECODE",
+    ))
+
+
+def authorize_private(ref: str, snapshot: dict, reason: str) -> None:
+    """Record a local decision without answering, closing or dispatching."""
+    from . import eve_delivery
+    if not direct_human_terminal():
+        raise ValueError("Requires a direct human terminal outside an agent session.")
+    with _FileLock(_lock_path()):
+        data = _load_ticket_unlocked(ref, strict=True)
+        item = next((i for i in data["items"] if i.get("ref") == ref), None)
+        policy = _db_path().with_suffix(".eve-delivery.json")
+        if (not item or item.get("status") == "closed" or not reason.strip()
+                or item.get("history") != snapshot.get("history")
+                or eve_delivery.internal_scope(item) != eve_delivery.internal_scope(snapshot)
+                or not eve_delivery.internal_candidate(policy, item)):
+            raise ValueError("Ticket changed or ineligible. Review it again.")
+        now = _now_iso()
+        _append_history(item, "authorize_private", by=_by("human"), at=now,
+                        text=reason.strip(), scope=eve_delivery.internal_scope(item))
+        item["updated_at"] = now
+        _save_unlocked(data)
+
+
 def comment(ident: Any, text: str, by: str = "human", session_id: str = "",
             fyi: bool = False) -> Optional[Dict[str, Any]]:
     """Append a plain ticket activity comment without changing ticket state.
