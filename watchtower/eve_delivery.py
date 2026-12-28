@@ -480,6 +480,34 @@ def _held_findings_report(text):
     ))
 
 
+def _owner_takeover(history):
+    """Only a direct, unconditional handoff ends outreach without a receipt."""
+    for event in reversed(history):
+        if not isinstance(event, dict):
+            continue
+        text = event.get("text")
+        if event.get("event") == "comment" and _kind(event) == "human":
+            # The owner conversation bridge echoes the answer as a comment.
+            # Any other human follow-up may change the instruction.
+            if not isinstance(text, str) or not text.startswith("From the owner, in his conversation: "):
+                return False
+            text = text.removeprefix("From the owner, in his conversation: ")
+        elif event.get("event") == "answer":
+            if not _is_direct_human_answer(event) or not isinstance(text, str):
+                return False
+        else:
+            continue
+        normalized = " ".join(text.lower().replace("’", "'").split())
+        if not re.fullmatch(
+            r"(?:\[q\d+:[a-z0-9-]+\] )?(?:don't|do not) (?:answer|reply)"
+            r"[,.;!]? i(?: will|'ll) handle(?: it| this)?[.!]?", normalized,
+        ):
+            return False
+        if event.get("event") == "answer":
+            return True
+    return False
+
+
 def _private_resolution(ticket):
     """Direct human stop/no-outreach answer, or same [Qtag] on a worker-free human comment and routed answer."""
     history = ticket.get("history") or []
@@ -507,7 +535,7 @@ def _private_resolution(ticket):
             human.update(tags)
         elif event.get("event") == "answer":
             answered.update(tags)
-    if human & answered:
+    if human & answered or _owner_takeover(current):
         return True
     # Only the latest direct answer can authorize a findings report under hold.
     for event in reversed(current):

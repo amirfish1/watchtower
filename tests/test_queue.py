@@ -1402,6 +1402,42 @@ def test_eve_private_resolution_accepts_direct_owner_stop_answers(wt, tmp_path):
         assert q.get(bad_ref)["status"] == "open"
 
 
+def test_eve_private_owner_takeover_requires_current_direct_answer(wt, tmp_path):
+    from watchtower.eve_delivery import close_basis
+
+    q = wt.q
+    answer = dict(event="answer", by={"kind": "human"}, text="Don’t answer, I will handle")
+    echo = dict(answer, event="comment", text="From the owner, in his conversation: " + answer["text"])
+    for history in (
+        [answer, echo, dict(event="reopen", by={"kind": "system"})],
+        [dict(answer, text="Don't answer, I will handle")],
+        [dict(answer, by={"kind": "human", "worker": "ccc"}, text="[Q123:reply] Do not reply. I'll handle it.")],
+    ):
+        ref, _ = _eve_fixture(q, tmp_path, title="Who will reply?", history=history)
+        assert close_basis(q._db_path(), q.get(ref)) == "private"
+        assert q.close(ref)["status"] == "closed"
+
+    for history in (
+        [echo],
+        [dict(answer, event="comment", by={"kind": "worker"})],
+        [dict(answer, by={"kind": "human", "worker": "worker-123"})],
+        [dict(answer, text="Don’t answer yet, I will handle it")],
+        [dict(answer, text="Don’t answer, I will handle if needed")],
+        [dict(answer, text="I will handle")],
+        [dict(answer, text="Don’t answer")],
+        [dict(answer, text=answer["text"] + ". Message ABCDEFGHIJKLMNOP covers this ticket.")],
+        [answer, dict(answer, text="Please send the reply.")],
+        [answer, dict(answer, event="comment", text="Wait for approval.")],
+        [answer, dict(answer, by={"kind": "worker"}, text="Message ABCDEFGHIJKLMNOP covers this ticket.")],
+        [answer, dict(event="reopen", by={"kind": "human"})],
+    ):
+        ref, _ = _eve_fixture(q, tmp_path, title="Who will reply?", history=history)
+        assert close_basis(q._db_path(), q.get(ref)) == ""
+        with pytest.raises(ValueError, match="final customer delivery"):
+            q.close(ref)
+    assert not (tmp_path / "whatsapp-outbox.jsonl").read_text()
+
+
 def test_eve_direct_findings_report_preserves_named_outbound_hold(wt, tmp_path):
     from watchtower.eve_delivery import close_basis
 
