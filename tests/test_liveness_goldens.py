@@ -472,3 +472,40 @@ def test_done_parent_member_reopen_and_reclose_keeps_the_proof(wt, tmp_path):
     import time
     later = time.time() + 2 * wt.liveness.STALL_S
     assert wt.liveness.sweep(now=later, only_ref=g.ref) == [] and wt.q.group_sweep() == []
+
+
+@pytest.mark.parametrize("mode", ["direct", "next", "plan"])
+def test_session_reservation_survives_both_sweeps(wt, mode):
+    ref = _claimed(wt)
+    item = wt.q.release(ref, reserve_for=SID2, ttl=86400)
+    until = wt.q._iso_ts(item["pending_answer"]["affinity_until"])
+    if mode == "plan":
+        _gate_on(wt, ref)
+    # No matching worker is registered, even well past the routing lease.
+    assert not wt.liveness.assess(wt.q.get(ref), now=until - 1)["action"]
+    assert not wt.answers.route_pending_answers(now=until - 1, only=ref)
+    if mode == "plan":
+        wt.answers.route_pending_answers(now=until, only=ref)
+        assert wt.q.get(ref)["pending_answer"]["state"] == "handed_off"
+        return
+    assert wt.q.claim_next("other", project=PQ, session_uuid=SID) is None
+    with pytest.raises(ValueError, match="reserved"):
+        wt.q.claim_by_ref(ref, "other", session_uuid=SID)
+    if mode == "direct":
+        got = wt.q.claim_by_ref(ref, "coordinator", session_uuid=SID2)
+    else:
+        got = wt.q.claim_next("coordinator", project=PQ, session_uuid=SID2)
+    assert got["ref"] == ref and got["pending_answer"]["state"] == "delivered"
+
+
+def test_dead_parked_worker_still_hands_off_before_deadline(wt, monkeypatch):
+    g = Golden(wt, _claimed(wt))
+    _parked_routing(wt, g)
+    monkeypatch.setattr(wt.answers, "worker_alive", lambda wid: True)
+    monkeypatch.setattr(wt.answers, "affinity_s", lambda: 86400)
+    wt.answers.route_answer(g.ref, _gen(wt, g.ref))
+    monkeypatch.setattr(wt.answers, "worker_alive", lambda wid: False)
+    item = wt.q.get(g.ref)
+    now = wt.q._iso_ts(item["pending_answer"]["affinity_until"]) - 1
+    assert wt.liveness.assess(item, now=now)["action"] == "answer_handoff"
+    g.step(wt.answers.route_pending_answers, edge="E11", row="work.open")

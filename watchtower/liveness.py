@@ -1334,6 +1334,8 @@ def _answer_floor(item: Dict[str, Any], row: Row, ctx: "ResolverContext",
     lease = float(answers.ROUTE_LEASE_S)
     if row.id == "answer.parked_bare":
         return "none", "parked with no answer record", "reopen", "parked with no answer (handoff)"
+    if q._release_reserved(item, now):
+        return "reserved", f"explicit reservation until {pa.get('affinity_until')}", "", ""
     if row.id == "answer.plan_conflict":
         return "conflict", f"answer {pa.get('state')} under an active plan gate", \
             "answer_plan_conflict", answers.PLAN_ACTIVE_REASON

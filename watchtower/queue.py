@@ -9705,8 +9705,17 @@ def _affinity_reserved(it: Dict[str, Any], now: float) -> bool:
                 and _iso_ts(pa.get("affinity_until")) > now)
 
 
+def _release_reserved(it: Dict[str, Any], now: float) -> bool:
+    """E18 reserves until the deadline, independent of parked-worker liveness."""
+    return (_affinity_reserved(it, now)
+            and it["pending_answer"].get("route") == "release_reserve")
+
+
 def _affinity_owner(it: Dict[str, Any], worker_id: str, real_sid: str) -> bool:
     pa = it.get("pending_answer") or {}
+    # --reserve-for accepts either identity in one field, including on old rows.
+    if real_sid and pa.get("route") == "release_reserve" and real_sid == pa.get("prior_worker_id"):
+        return True
     return bool((worker_id and worker_id == str(pa.get("prior_worker_id") or ""))
                 or (real_sid and real_sid == str(pa.get("prior_session_id") or "")))
 

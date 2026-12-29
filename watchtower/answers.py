@@ -463,6 +463,8 @@ def route_pending_answers(now: Optional[float] = None, only: str = "") -> List[s
             if q._github_backend_for_project(str(it.get("project") or "")) is not None:
                 continue
             gen, state = int(pa.get("gen") or 0), pa.get("state")
+            if q._release_reserved(it, now):
+                continue  # Explicit reservation, no parked answer to reroute.
             if q._plan_active_unlocked(it) and state in ("delivering", "queued", "affinity"):
                 # WT-31 D1a: the gate turned on mid-flight; hand the answer to
                 # the plan stage (E10 / E11).
