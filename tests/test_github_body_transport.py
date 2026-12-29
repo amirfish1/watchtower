@@ -368,7 +368,7 @@ def test_no_body_writer_builds_a_body_flag_on_argv():
 
 
 _LABELS = ["--body", "--body-file", "-b", "-F", "--", "--body=x"]
-# Enqueue clips the inputs by character count, so use a fixed byte floor for
+# Enqueue limits inputs by character count, so use a fixed byte floor for
 # these fixtures. The Linux-only exec test checks the actual kernel limit.
 _OVERSIZED_ENQUEUE_MIN_BYTES = 128 * 1024
 
@@ -441,7 +441,7 @@ def test_enqueue_with_flag_shaped_title_keeps_title_and_body(gh, backend, monkey
     title into --body-file and left the generated body on argv."""
     monkeypatch.setattr(backend, "_ensure_labels", lambda: None)
     monkeypatch.setattr(backend, "get", lambda ident: {"number": 7})
-    # Within enqueue's own clipping bounds (note 4000, text 24000 chars).
+    # Within enqueue's own size limits (note 4000, text 24000 chars).
     text = {"empty": "", "short": f"{_SENTINEL} t \"q\"\r\n",
             "oversized": _SENTINEL + "\U0001F600" * 23000}[size]
     note = f"{_SENTINEL} n" if size != "oversized" else _SENTINEL + "\U0001F600" * 3970
