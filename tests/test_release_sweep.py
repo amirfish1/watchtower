@@ -272,3 +272,29 @@ def test_no_parking_audit_allows_only_current_saved_check(env, repo, monkeypatch
     assert audit()["status"] == "fail"
     del item["release_sweep"]
     assert audit()["status"] == "fail"
+
+
+def test_cross_host_release_uses_queue_checkout_without_rewriting_wait(env, repo, tmp_path):
+    q, *_rest, name, r = env
+    ref = park(env, repo, "test -f base.txt")
+    saved = q.get(ref)["release_wait"]
+    local = tmp_path / "other-host"
+    os.rename(repo["path"], local)
+    r.config.set_repo_path(name, str(local))
+    assert release(env, repo)
+    assert q.get(ref)["release_wait"] == saved
+    assert r.sweep()["results"][0]["outcome"] == "passed"
+    assert q.get(ref)["status"] == "closed"
+
+
+def test_sweep_does_not_run_in_unrelated_queue_checkout(env, repo, tmp_path):
+    q, *_rest, name, r = env
+    ref = park(env, repo, "touch wrong-checkout")
+    assert release(env, repo)
+    os.rename(repo["path"], tmp_path / "unavailable")
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    r.config.set_repo_path(name, str(unrelated))
+    assert r.sweep()["results"][0]["outcome"] == "failed"
+    assert not (unrelated / "wrong-checkout").exists()
+    assert q.get(ref)["status"] == "open"

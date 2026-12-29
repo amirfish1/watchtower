@@ -173,6 +173,22 @@ def park(ref, worker, *, repo, commit, branch, target, reason, summary="", verif
     return q.await_release(ref, worker, wait, progress=progress, expected_defer=expected_defer)
 
 
+def _release_repo(item, *, refreshing=False):
+    """Resolve the checkout on this host without changing the saved CAS token."""
+    wait = item["release_wait"]
+    saved = os.path.expanduser(str(wait.get("repo") or ""))
+    if not saved or os.path.isdir(saved):
+        return saved
+    local = os.path.expanduser(config.repo_path(item.get("project", "")) or "")
+    if not os.path.isdir(local):
+        return saved
+    # Observation fetches and proves ancestry itself. A sweep may run on a
+    # different host, so verify the parked commit before running its command.
+    if refreshing or release_wait._git(local, "cat-file", "-e", f"{wait['commit']}^{{commit}}")[0] == 0:
+        return local
+    return saved
+
+
 def observe(target, build, *, evidence, items=None):
     """Apply a successful release/adoption report once to each matching wait.
 
@@ -195,7 +211,7 @@ def observe(target, build, *, evidence, items=None):
         # Refresh remote tracking once per repo/event. A new deployment often
         # names a merge created after the ticket was parked. Never treat failed
         # refresh as evidence that the old branch still contains the patch.
-        repo = wait["repo"]
+        repo = _release_repo(item, refreshing=True)
         if repo not in refreshed:
             rc, remotes = release_wait._git(repo, "remote")
             if rc or "origin" not in remotes.splitlines():
@@ -207,9 +223,9 @@ def observe(target, build, *, evidence, items=None):
         if not refreshed[repo]:
             continue
         # Both release branch reachability and actual running build are checked.
-        if release_wait.on_branch(wait["repo"], wait["commit"], wait["branch"], item["ref"])["state"] not in ("contained", "equivalent"):
+        if release_wait.on_branch(repo, wait["commit"], wait["branch"], item["ref"])["state"] not in ("contained", "equivalent"):
             continue
-        found = release_wait.on_branch(wait["repo"], wait["commit"], build, item["ref"])
+        found = release_wait.on_branch(repo, wait["commit"], build, item["ref"])
         if found["state"] not in ("contained", "equivalent"):
             continue
         event = dict(target=target, build=build, evidence=evidence, observed_at=q._now_iso(),
@@ -366,7 +382,7 @@ def owner_rows(items, *, now=None):
         wait = item.get("release_wait") or {}
         try:
             age = (now - datetime.fromisoformat(wait["entered_at"].replace("Z", "+00:00"))).total_seconds()
-            branch = release_wait.on_branch(wait["repo"], wait["commit"], wait["branch"], item["ref"])["state"]
+            branch = release_wait.on_branch(_release_repo(item), wait["commit"], wait["branch"], item["ref"])["state"]
         except (KeyError, ValueError):
             age, branch = 0, "unknown"
         rows.append(dict(ref=item["ref"], target=_canonical_target(wait.get("target", "")),
@@ -578,7 +594,7 @@ def sweep(*, dry_run=False, queue=None, log=print):
             command = wait["check_cmd"]
             if dry_run:
                 report["results"].append(dict(ref=ref, outcome="would_run", cmd=command))
-                log(f"{ref}: would run `{command}` in {wait.get('repo')}")
+                log(f"{ref}: would run `{command}` in {_release_repo(item)}")
                 continue
             try:
                 row = _sweep_one(item)
@@ -600,7 +616,7 @@ def _sweep_one(item):
     build = str(event.get("build") or "?")
     command = wait["check_cmd"]
     timeout = int(wait.get("check_timeout") or DEFAULT_CHECK_TIMEOUT)
-    repo = os.path.expanduser(str(wait.get("repo") or ""))
+    repo = _release_repo(fresh)
     started = time.time()
     if not repo or not os.path.isdir(repo):
         code, tail, note = None, "", f"could not start: repository {repo or '(none)'} is missing"
