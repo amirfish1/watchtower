@@ -1192,7 +1192,7 @@ def _cmd_add(args: argparse.Namespace) -> int:
         from . import related
         args._related_warnings = related.filing_matches({
             "ref": "", "title": q._clip(args.title, 200), "note": q._clip(note, 4000),
-            "text": q._clip(ticket_text or note, 24000),
+            "text": q._clip(ticket_text or note, q.TICKET_TEXT_MAX),
         })
         if args._related_warnings:
             hints["duplicate"] = [hit["ref"] for hit in args._related_warnings]
@@ -8202,8 +8202,10 @@ def build_parser() -> argparse.ArgumentParser:
     def _add_common_ticket_args(subparser: argparse.ArgumentParser) -> None:
         subparser.add_argument("-q", "--queue", required=True)
         subparser.add_argument("--title", default="")
-        subparser.add_argument("--note", default="")
-        subparser.add_argument("--text", default="")
+        subparser.add_argument("--note", default="",
+                               help="ticket note, also used as the body if --text is omitted")
+        subparser.add_argument("--text", default="",
+                               help=f"ticket body (up to {q.TICKET_TEXT_MAX:,} characters)")
         subparser.add_argument("--url", default="")
         subparser.add_argument("--customer-report", default="", metavar="ID_OR_LINK",
                                help="reference to the original customer report, without its message text")
