@@ -680,6 +680,32 @@ def test_github_backend_enqueue_claim_close_round_trip(tmp_path, monkeypatch):
     assert any("fixed it" in c["body"] for c in issue["comments"])
 
 
+@pytest.mark.parametrize("use_github", [False, True], ids=["local", "github"])
+def test_add_preserves_long_note_as_ticket_body(tmp_path, monkeypatch, capsys, use_github):
+    from watchtower import cli
+
+    state = _install_fake_gh(tmp_path, monkeypatch) if use_github else None
+    config, _ = _reload_isolated(tmp_path, monkeypatch)
+    if use_github:
+        config.set_backend("GHI", "github")
+        config.set_github_repo("GHI", "test-owner/test-repo")
+    note = "Filing instructions\n\n" + "é" * 4100 + "\n\nVerify with notification permission denied."
+    args = ["add", "-q", "GHI", "--title", "Long filing notes", "--json"]
+    assert cli.main([*args, "--note", note]) == 0
+    item = json.loads(capsys.readouterr().out)
+    assert item["text"] == note
+    assert len(item["note"]) < len(note)
+    assert cli.main(["find", item["ref"], "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["text"] == note
+    if use_github:
+        assert json.loads(state.read_text())["issues"][0]["body"].startswith(note + "\n\n")
+
+    assert cli.main([*args, "--note", "x" * 24001]) == 1
+    assert "24,000" in capsys.readouterr().err
+    assert cli.main(["ls", "-q", "GHI", "--json"]) == 0
+    assert [row["ref"] for row in json.loads(capsys.readouterr().out)] == [item["ref"]]
+
+
 def test_github_backend_close_records_session_and_machine(tmp_path, monkeypatch):
     """S8a parity: a GitHub-backed close must attribute the same way as a
     file-backed one (machine always, session_id when a claim/close supplied

@@ -1853,6 +1853,17 @@ def _clip(value: Any, max_len: int) -> str:
     return s if len(s) <= max_len else s[:max_len].rstrip() + "…"
 
 
+TICKET_TEXT_MAX = 24000
+
+
+def _filing_body(note: str, text: str) -> str:
+    body = str(text or note or "")
+    if len(body) > TICKET_TEXT_MAX:
+        raise ValueError(f"ticket body exceeds {TICKET_TEXT_MAX:,} characters; "
+                         "include a link workers can access to read the full source")
+    return body
+
+
 _MACHINE_TAG_CACHE: Optional[str] = None
 
 
@@ -2585,7 +2596,7 @@ def _new_item_unlocked(data: Dict[str, Any], *, note: str, text: str, source: st
         "lane": lane,
         "source": str(source or "wt"),
         "note": note,
-        "text": _clip(text or note, 24000),
+        "text": _clip(text or note, TICKET_TEXT_MAX),
         "url": _clip(url, 1000),
         "title": _clip(title, 200),
         "slug": ticket_slug(title or note),
@@ -2774,6 +2785,7 @@ def enqueue(
     --subscribe``) opts into the queue-configured status events."""
     from . import config as _config
 
+    text = _filing_body(note, text)
     note = _clip(note, 4000)
     if not note and not text:
         raise ValueError("note or text is required")

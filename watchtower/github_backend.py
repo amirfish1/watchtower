@@ -34,7 +34,8 @@ from . import issue_trust
 from .config import CATCH_ALL_LABEL
 from .dependencies import local_host, supersession_ref
 from .queue import (
-    UNCLAIMABLE_READINESS, _FileLock, _refs_index, _validate_blocked_by, _validate_dependency_fields,
+    TICKET_TEXT_MAX, UNCLAIMABLE_READINESS, _FileLock, _filing_body, _refs_index,
+    _validate_blocked_by, _validate_dependency_fields,
     blocker_verdict, machine_tag,
 )
 
@@ -3111,7 +3112,7 @@ class GitHubIssuesBackend:
             "lane": _norm_choice(meta.get("lane", "normal"), VALID_LANES, "normal"),
             "source": str(meta.get("source") or "github"),
             "note": _clip(meta.get("note") or _first_line(body) or issue.get("title", ""), 4000),
-            "text": _clip(text, 24000),
+            "text": _clip(text, TICKET_TEXT_MAX),
             "url": str(issue.get("url") or ""),
             "title": _clip(title, 200),
             "slug": ticket_slug(meta.get("slug") or title),
@@ -3678,8 +3679,8 @@ class GitHubIssuesBackend:
         filing_hints: Optional[Dict[str, List[str]]] = None,
         depth_fields: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        text = _filing_body(note, text)
         note = _clip(note, 4000)
-        text = _clip(text or note, 24000)
         if not note and not text:
             raise ValueError("note or text is required")
         self._ensure_labels()
