@@ -2,6 +2,7 @@ import json
 import argparse
 import sqlite3
 import time
+import zlib
 from datetime import datetime, timezone
 
 import pytest
@@ -335,6 +336,29 @@ def test_full_detail_retention_enriches_shallow_list(tmp_path):
     assert items[0]["text"] == "newer body"
     assert "comments-only booking recovery" in related.full_text(items[0])
     assert not next(c for c in coverage if c["source"].endswith(":closed"))["comments_complete"]
+
+
+def test_shared_commit_index_prefers_default_branch_and_skips_stale_hits(tmp_path, monkeypatch):
+    p = tmp_path / "ship.db"
+    monkeypatch.setenv("WATCHTOWER_SHIP_GRAPH", str(p))
+    with sqlite3.connect(p) as conn:
+        conn.executescript("""
+            CREATE TABLE commit_index(id INTEGER PRIMARY KEY, hash TEXT, subject TEXT, ts REAL);
+            CREATE VIRTUAL TABLE commit_index_fts USING fts5(subject);
+            CREATE VIRTUAL TABLE commit_index_vocab USING fts5vocab(commit_index_fts,'row');
+            CREATE TABLE repos(name TEXT, commit_marks BLOB, indexed_at REAL);
+        """)
+        for n, age in [(1, 40), (2, 0), (3, 0), (4, 0)]:
+            conn.execute("INSERT INTO commit_index VALUES(?,?,?,?)",
+                         (n, str(n)*40, "voucher", time.time()-age*related.DAY))
+            conn.execute("INSERT INTO commit_index_fts(rowid, subject) VALUES(?, 'voucher')", (n,))
+        conn.executemany("INSERT INTO repos VALUES(?,?,?)", [
+            ("fork", zlib.compress(bytes([2, 1, 1])), 1),
+            ("home", zlib.compress(bytes([2, 2])), 2),
+        ])
+    hits = related.commit_hits(item("A-1", "voucher recovery"))["hits"]
+    assert sorted((h["commit"], h["repo"], h["on_main"]) for h in hits) == [
+        ("2"*40, "home", True), ("3"*40, "fork", False)]
 
 
 def test_recent_commit_search_uses_existing_fts_and_deduplicates_clones(tmp_path, monkeypatch):

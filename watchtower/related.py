@@ -18,6 +18,7 @@ import sqlite3
 import time
 import urllib.request
 import urllib.error
+import zlib
 
 from . import issue_trust, storage
 from .refs import canonical_ref
@@ -480,6 +481,39 @@ def lookup(item, *, limit=10, worker=""):
     return result
 
 
+def _shared_commit_rows(conn, expression, cutoff):
+    candidates = conn.execute("""
+        SELECT c.id, c.hash, c.subject, c.ts FROM commit_index_fts
+        JOIN commit_index c ON c.id = commit_index_fts.rowid
+        WHERE commit_index_fts MATCH ? AND c.ts >= ?
+        ORDER BY rank LIMIT 30""", (expression, cutoff)).fetchall()
+    if not candidates:
+        return
+    # CCC ship_graph._commit_marks stores one byte per id, starting at id 1.
+    # Prefer a checkout with the commit on its default branch (2) over local (1).
+    homes = {}
+    for repo, blob in conn.execute("""SELECT name, commit_marks FROM repos
+            WHERE commit_marks IS NOT NULL ORDER BY indexed_at"""):
+        marks = zlib.decompress(blob)
+        for cid, *_ in candidates:
+            if 0 < cid <= len(marks) and marks[cid-1] > homes.get(cid, (0, None))[0]:
+                homes[cid] = (marks[cid-1], repo)
+    for cid, sha, subject, ts in candidates:
+        if cid in homes:
+            mark, repo = homes[cid]
+            yield repo, sha, subject, mark == 2, ts
+
+
+def _legacy_commit_rows(conn, expression, cutoff):
+    shortlist = conn.execute("""SELECT commit_id FROM commits_fts
+        WHERE commits_fts MATCH ? ORDER BY rank LIMIT 30""", (expression,)).fetchall()
+    for candidate in shortlist:
+        row = conn.execute("SELECT repo,hash,subject,on_main,ts FROM commits "
+                           "WHERE commit_id=? AND ts>=?", (candidate[0], cutoff)).fetchone()
+        if row:
+            yield row
+
+
 def commit_hits(item, limit=3):
     """Optional read of CCC's existing FTS, never a cold rebuild on claim.
 
@@ -500,17 +534,16 @@ def commit_hits(item, limit=3):
             slots = ",".join("?" for _ in terms)
             # Common words fan out across 100k+ commits. Select discriminative
             # terms from the full query using the existing FTS vocabulary.
-            rare = conn.execute(f"SELECT term FROM commits_vocab WHERE term IN ({slots}) "
+            shared = conn.execute("SELECT 1 FROM sqlite_master WHERE name='commit_index'").fetchone()
+            vocab = "commit_index_vocab" if shared else "commits_vocab"
+            rare = conn.execute(f"SELECT term FROM {vocab} WHERE term IN ({slots}) "
                                 "AND doc>=1 ORDER BY doc LIMIT 3", terms).fetchall()
             if rare:
                 expression = " OR ".join('"'+r[0]+'"' for r in rare)
-            shortlist = conn.execute("""SELECT commit_id FROM commits_fts
-              WHERE commits_fts MATCH ? ORDER BY rank LIMIT 30""", (expression,)).fetchall()
+            lookup = _shared_commit_rows if shared else _legacy_commit_rows
             rows, seen = [], set()
-            for candidate in shortlist:
-                row = conn.execute("SELECT repo,hash,subject,on_main,ts FROM commits "
-                                   "WHERE commit_id=? AND ts>=?", (candidate[0], time.time()-30*DAY)).fetchone()
-                if row and row[1] not in seen:
+            for row in lookup(conn, expression, time.time()-30*DAY):
+                if row[1] not in seen:
                     rows.append(row)
                     seen.add(row[1])
                 if len(rows) >= limit:
@@ -518,7 +551,7 @@ def commit_hits(item, limit=3):
             return {"hits": [dict(repo=r[0], commit=r[1], title=r[2],
                                   on_main=bool(r[3]), timestamp=r[4]) for r in rows],
                     "warning": "Indexed commit presence does not prove deployment"}
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, zlib.error) as exc:
         return {"hits": [], "warning": f"CCC commit search unavailable ({exc})"}
 
 
