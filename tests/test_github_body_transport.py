@@ -368,6 +368,9 @@ def test_no_body_writer_builds_a_body_flag_on_argv():
 
 
 _LABELS = ["--body", "--body-file", "-b", "-F", "--", "--body=x"]
+# Enqueue clips the inputs by character count, so use a fixed byte floor for
+# these fixtures. The Linux-only exec test checks the actual kernel limit.
+_OVERSIZED_ENQUEUE_MIN_BYTES = 128 * 1024
 
 
 @pytest.mark.parametrize("label", _LABELS + ["-l", "--title", "-", "bug", "queue:é"])
@@ -397,7 +400,7 @@ def test_enqueue_with_flag_shaped_queue_label_reaches_gh(gh, monkeypatch, label,
     assert sent == github_backend._body_with_metadata(text or note, _sent_meta(sent))
     assert not any(_SENTINEL in a for a in call["argv"])
     if size == "oversized":
-        assert len(call["body"]) > _arg_limit()
+        assert len(call["body"]) > _OVERSIZED_ENQUEUE_MIN_BYTES
 
 
 @pytest.mark.parametrize("label", _LABELS)
@@ -456,7 +459,7 @@ def test_enqueue_with_flag_shaped_title_keeps_title_and_body(gh, backend, monkey
     assert sent == github_backend._body_with_metadata(text or note, _sent_meta(sent))
     assert not any(_SENTINEL in a for a in call["argv"]), "no body or note text on argv"
     if size == "oversized":
-        assert len(call["body"]) > _arg_limit()
+        assert len(call["body"]) > _OVERSIZED_ENQUEUE_MIN_BYTES
 
 
 def _sent_meta(sent):
