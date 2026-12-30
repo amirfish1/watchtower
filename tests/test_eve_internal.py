@@ -174,3 +174,81 @@ def test_linked_build_rejects_unrelated_evidence(build):
         path.write_text(raw)
     (root / "worker-updates.sqlite").unlink()
     assert not eve.internal_candidate(policy, t)
+
+
+@pytest.fixture
+def lookup(tracking):
+    q, _, root = tracking
+    rid = "REQ-abcdef"
+    title = "Verify current operation for " + rid
+    key = "live-check:" + "a" * 64
+    details = ("Check current records and report evidence privately. No changes or outreach "
+               "authorized. Client question follows.\nIs this live?")
+    t = q.enqueue(project="TEST", title=title, note=title, client_id="sample",
+                  submitter="site-agent-pilot", submitter_explicit=True, dedupe_key=key,
+                  text="Request from A at B (kind: other), filed by their assistant.\n\nRequest\n"
+                       + details + "\n\nWorker instructions\n- Deliver a reply.\n\nRequest: " + rid)
+    row = dict(id=rid, tenantId="sample", ticketRef=t["ref"], title=title, kind="other",
+               details=details, idempotencyKey=key, transport="whatsapp", chatId="123",
+               status="open", createdAt=t["created_at"])
+    (root / "whatsapp-links.json").write_text(json.dumps({"123": "sample"}))
+    (root / "requests.jsonl").write_text(json.dumps(row))
+    return q, t["ref"], root, row
+
+
+def approve_lookup(run_cli, monkeypatch, ref):
+    answers = iter(["Verified the private report.",
+                    ref + " REQ-abcdef private evidence verified, no changes or outreach"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+    result = run_cli("authorize-private", ref)
+    assert result.code == 0, result.output
+
+
+def test_lookup_requires_human_and_current_evidence(lookup, run_cli, monkeypatch):
+    q, ref, root, row = lookup
+    q.comment(ref, "Private evidence for REQ-abcdef. Verified.", by="worker")
+    check = run_cli("authorize-private", ref, "--check")
+    assert check.code == 0 and "Current close basis: none" in check.output
+    with monkeypatch.context() as m:
+        m.setenv("WT_WORKER_ID", "worker")
+        assert run_cli("authorize-private", ref).code != 0
+    with pytest.raises(ValueError, match="missing confirmed private"):
+        q.close(ref, force=True)
+    approve_lookup(run_cli, monkeypatch, ref)
+    store = q._db_path()
+    t = q.get(ref)
+    assert eve.close_basis(store, t) == "internal-private"
+    for kind in ("answer", "comment", "edit", "block", "reopen"):
+        assert not eve.close_basis(store, dict(t, history=t["history"] + [dict(event=kind)]))
+    assert not eve.close_basis(store, dict(t, text=t["text"] + " Follow up"))
+    path = root / "requests.jsonl"
+    path.write_text(json.dumps(dict(row, createdAt="2001-01-01T00:00:00Z")))
+    with pytest.raises(ValueError, match="missing confirmed private"):
+        q.close(ref, force=True)
+    path.write_text(json.dumps(row))
+    assert q.close(ref, resolution="Private evidence verified")["status"] == "closed"
+
+
+def test_lookup_rejects_spoofs_and_conflicting_intake(lookup):
+    q, ref, root, row = lookup
+    t = q.get(ref)
+    policy = q._db_path().with_suffix(".eve-delivery.json")
+    for change in (dict(submitter="other"), dict(dedupe_key="ordinary"),
+                   dict(text=t["text"].replace("Is this live?", "Send a message")),
+                   dict(history=t["history"][1:]), dict(source="other")):
+        assert eve.internal_review(policy, dict(t, **change)) is None
+    path = root / "requests.jsonl"
+    path.write_text("")
+    assert eve.internal_review(policy, t) is None
+    for change in (dict(tenantId="wrong"), dict(ticketRef="TEST-3"), dict(kind="change"),
+                   dict(chatId="456"), dict(fromTeam=True), dict(id="REQ-000000"),
+                   dict(idempotencyKey="ordinary"), dict(details="Please send a reply")):
+        path.write_text(json.dumps(dict(row, **change)))
+        assert eve.internal_review(policy, t) is None
+    other = dict(row, idempotencyKey="ordinary", ticketRef=ref + ":slug")
+    path.write_text(json.dumps(row) + "\n" + json.dumps(other))
+    assert eve.internal_review(policy, t) is None
+    path.write_text(json.dumps(row))
+    (root / "intake-seeds").mkdir()
+    (root / "intake-seeds/sample.json").write_text(json.dumps(dict(requests=[other])))
+    assert eve.internal_review(policy, t) is None

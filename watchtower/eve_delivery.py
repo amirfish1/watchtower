@@ -117,7 +117,7 @@ def _basis(policy, ticket):
     if not requests and seed.exists():
         requests = [r for r in json.loads(seed.read_text())["requests"]
                     if r.get("tenantId") == tenant and (r.get("ticketRef") or "").split(":")[0] == ref]
-    if not requests and _internal_authorized(ticket, policy):
+    if _internal_authorized(ticket, policy):
         return "internal-private"
     if not requests and _scheduled_receipt(data, ticket):
         return "receipt"
@@ -229,15 +229,70 @@ def _build_evidence(data, ticket, ref, requests):
     return dict(original=ref, request=request["id"], message=mid, digest=digest)
 
 
+_LOOKUP = ("Check current records and report evidence privately. "
+           "No changes or outreach authorized. Client question follows.\n")
+
+
+def _lookup_review(data, ticket, key):
+    """Match gateway/live-question.mjs against native Eve data, never prose alone."""
+    filed = (ticket.get("history") or [{}])[0]
+    if not (ticket.get("source") == filed.get("source") == "wt"
+            and ticket.get("submitter_explicit") is True
+            and ticket.get("submitter") == filed.get("submitter") == "site-agent-pilot"
+            and filed.get("event") == "filed" and _kind(filed) == "system"
+            and filed.get("project") == ticket.get("project")
+            and filed.get("at") == ticket.get("created_at")):
+        return None
+
+    def matches(row):
+        return ((row.get("ticketRef") or "").split(":")[0] == ticket["ref"]
+                or row.get("idempotencyKey") == key)
+
+    rows = [r for r in _rows(data / "requests.jsonl") if matches(r)]
+    if len(rows) != 1 or any(matches(r) for path in (data / "intake-seeds").glob("*.json")
+                             for r in json.loads(path.read_text())["requests"]):
+        return None
+    row = rows[0]
+    # Fail closed on a new producer schema (e.g. an explicit delivery promise).
+    if set(row) != {"id", "tenantId", "transport", "chatId", "title", "details", "kind",
+                    "idempotencyKey", "ticketRef", "status", "createdAt"}:
+        return None
+    rid = row.get("id") or ""
+    title = "Verify current operation for " + rid
+    details = row.get("details") or ""
+    if not (row.get("tenantId") == ticket["client_id"] and row.get("ticketRef") == ticket["ref"]
+            and row.get("idempotencyKey") == key and re.fullmatch(r"REQ-[0-9a-f]{6}", rid)
+            and row["kind"] == "other" and row["createdAt"] and row["status"] == "open"
+            and row.get("title") == ticket.get("title") == ticket.get("note") == title
+            and row.get("transport") and row.get("chatId") and _route(data, ticket, row)
+            and details.startswith(_LOOKUP) and details[len(_LOOKUP):].strip()
+            and not _owner_claim(ticket, row)):
+        return None
+    header, _, body = (ticket.get("text") or "").partition("\n\nRequest\n")
+    if not (re.fullmatch(r"Request from .+ at .+ \(kind: other\), filed by their assistant\.", header)
+            and body.startswith(details + "\n\n")
+            and body[len(details):].startswith(("\n\nWorker instructions\n",
+                                               "\n\nWhat the client has already been told in this chat\n"))
+            and body.endswith("\n\nRequest: " + rid)):
+        return None
+    digest = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()
+    return {"lookup": rid, "digest": digest}
+
+
 def internal_review(policy, ticket):
     """Return the linked evidence, {} for coordinator tracking, or None if ineligible."""
     ref = _build_link(ticket)
-    if not ref and not _internal_tracking(ticket):
+    key = ticket.get("dedupe_key") or ""
+    lookup = re.fullmatch(r"live-check:[0-9a-f]{64}", key)
+    if not lookup and not ref and not _internal_tracking(ticket):
         return None
     config = json.loads(policy.read_text())
     if ticket.get("client_id") not in config["clients"]:
         return None
     data = Path(config["data"])
+
+    if lookup:
+        return _lookup_review(data, ticket, key)
 
     def records():
         yield from _rows(data / "requests.jsonl")

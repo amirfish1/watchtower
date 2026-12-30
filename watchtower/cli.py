@@ -4258,7 +4258,12 @@ def cmd_authorize_private(args: argparse.Namespace) -> int:
         return 1
     ref = item["ref"]
     print(f"{ref} {item['client_id']} {item['title']!r}\n{item['text']!r}")
-    if link:
+    if "lookup" in link:
+        print(f"Private lookup {link['lookup']}. Verify evidence and later instructions. No changes or outreach.")
+        for event in item["history"]:
+            if event.get("event") in ("answer", "comment", "block", "edit", "reopen"):
+                print(repr(event))
+    elif link:
         print(f"Earlier reply for {link['original']} ({link['request']}), message {link['message']}.")
         print("Verify the quoted result and the no-send scope:", next(
             h["text"] for h in reversed(item["history"]) if h.get("event") == "answer"))
@@ -4272,7 +4277,9 @@ def cmd_authorize_private(args: argparse.Namespace) -> int:
     try:
         reason = input("What evidence verifies that the internal task is resolved? ").strip()
         phrase = f"{ref} internal only, no customer request, no outreach"
-        if link:
+        if "lookup" in link:
+            phrase = f"{ref} {link['lookup']} private evidence verified, no changes or outreach"
+        elif link:
             phrase = f"{ref} internal build only, {link['original']} answered, no outreach"
         if not reason or input(f"Confirm private resolution by typing '{phrase}': ") != phrase:
             return 1
@@ -9029,7 +9036,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true", help="JSON is always emitted")
     s.set_defaults(func=cmd_answer_receipt)
 
-    s = sub.add_parser("authorize-private", help="human approval for resolved internal tracking or linked builds")
+    s = sub.add_parser("authorize-private", help="human approval for resolved internal tracking, linked builds or private lookups")
     s.add_argument("ref")
     s.add_argument("--check", action="store_true", help="read-only eligibility and current basis")
     s.set_defaults(func=cmd_authorize_private)

@@ -56,3 +56,18 @@ stage hold in force. Once released, use the ordinary stage workflow for
 an in-review ticket. An escalated verifier can use `wt stages retry REF
 --expected-cycle N` with the current retry cycle from `wt stages show REF
 --json`. This preserves the audited answer. Never force acceptance.
+
+## Private Eve record lookups (WT-211)
+
+Run `wt authorize-private REF --check` for a machine-filed private lookup.
+WatchTower checks the original filing, the unique native Eve request, its
+live-check key, tenant, linked chat, question and private instructions.
+Conflicting intake or an unfamiliar request format prevents this review.
+
+Review the private findings, later instructions and outstanding commitments.
+Generic delivery instructions do not authorize outreach. If the lookup alone
+is complete and no customer reply is owed, the owner can use the interactive
+command in step 2 and confirm the displayed request ID and private scope.
+The holder must recheck for `internal-private` before ordinary closure.
+Changes to the Eve record, route or ticket scope invalidate the decision.
+This records no customer delivery and grants no permission to make changes.
