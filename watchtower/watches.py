@@ -508,9 +508,40 @@ def _document_probes(evidence):
     return probes if isinstance(probes, dict) else {}
 
 
-def _boot_digest(evidence):
+def _slow_boot_rows(evidence, group, rows):
+    """Only warm/cold rankings mix in passing samples. Keep unknowns."""
+    def budget(name):
+        section = evidence.get(name)
+        value = section.get("p95_budget_ms") if isinstance(section, dict) else None
+        return value if type(value) in (float, int) and value > 0 else None
+
+    limits = [budget("all")]
+    if group == "warm":
+        limits.append(budget("warm"))
+    limits = [limit for limit in limits if limit is not None]
+    if not limits:
+        return rows
+
+    def passing(row):
+        if not isinstance(row, dict) or type(row.get("ms")) not in (float, int):
+            return False
+        recent = row.get("recent_sessions_ms")
+        return row["ms"] <= min(limits) and (
+            recent is None or (type(recent) in (float, int)
+                               and recent <= (budget("recent_sessions") or 0)))
+
+    return sorted((row for row in rows if not passing(row)),
+                  key=lambda row: str(row.get("boot_id")) if isinstance(row, dict) else "")
+
+
+def _boot_digest(evidence, *, include_passing=False):
     """Keep a comparison key before the note cap, without editing the receipt."""
     diagnostic = copy.deepcopy(evidence)
+    if not include_passing and isinstance(diagnostic, dict):
+        for group in ("warm", "cold"):
+            section = diagnostic.get(group)
+            if isinstance(section, dict) and isinstance(section.get("slowest"), list):
+                section["slowest"] = _slow_boot_rows(diagnostic, group, section["slowest"])
     for probe in _document_probes(diagnostic).values():
         if not isinstance(probe, dict) or probe.get("status") != "pass":
             continue
@@ -528,6 +559,30 @@ def _boot_digest(evidence):
 _PASS_PAIR = re.compile(
     r"'status': 'pass', 'pair': \{'initial': \{[^{}]*(?:\}, 'repeated': \{[^{}]*)?")
 _ETAG = re.compile(r"'etag': '(?:\\.|[^'\\])*(?:'|$)")
+
+
+# The original digest included the whole ranking. Recover complete lists
+# even when the note was clipped later, then verify the *entire* old hash
+# with just the equivalent rankings restored (including unseen probes).
+_BOOT_RANKING = re.compile(r"'(warm|cold)': \{[^{}]*?'slowest': (\[[^\]]*\])")
+
+
+def _restore_boot_rankings(filed, evidence):
+    restored = copy.deepcopy(evidence)
+    for match in _BOOT_RANKING.finditer(filed):
+        group = match[1]
+        section = restored.get(group)
+        if not isinstance(section, dict) or not isinstance(section.get("slowest"), list):
+            continue
+        try:
+            old = ast.literal_eval(match[2])
+        except (SyntaxError, ValueError, RecursionError):
+            continue
+        current = section["slowest"]
+        if (_mask_volatile(str(_slow_boot_rows(evidence, group, old))) ==
+                _mask_volatile(str(_slow_boot_rows(evidence, group, current)))):
+            section["slowest"] = old
+    return restored
 
 
 def _legacy_boot_text(text):
@@ -550,9 +605,14 @@ def _material_change(previous, evidence):
     _, marker, filed = previous.get("note", "").partition("\nEvidence: ")
     if not marker:
         return False
-    key = re.search(r"^Boot diagnostic: ([0-9a-f]{64})$", previous["note"], re.M)
+    key = re.search(r"^Boot diagnostic: (v2:)?([0-9a-f]{64})$", previous["note"], re.M)
     if key:
-        return key[1] != _boot_digest(evidence)
+        if key[1]:
+            return key[2] != _boot_digest(evidence)
+        if not isinstance(evidence, dict):
+            return True
+        restored = _restore_boot_rankings(filed, evidence)
+        return key[2] != _boot_digest(restored, include_passing=True)
     if probes := _document_probes(evidence):
         clipped = filed.endswith("…")
         # A legacy prefix cannot establish coverage of a failure past the cut.
@@ -561,7 +621,7 @@ def _material_change(previous, evidence):
                            for name, probe in probes.items()):
             return True
         filed = _legacy_boot_text(filed.removesuffix("…")) + ("…" if clipped else "")
-        evidence = _legacy_boot_text(str(evidence))
+        evidence = _legacy_boot_text(str(_restore_boot_rankings(filed, evidence)))
     evidence = _mask_volatile(str(evidence).strip())
     if filed.endswith("…"):  # Drop the clipped token: a cut number masks differently.
         prefix = re.sub(r"[\w.:+-]*$", "", filed[:-1])
@@ -1178,7 +1238,7 @@ def _record(peers, group, spec, result, by_ref, receipts, q, related, incident_k
                 cover = None
         if not cover:
             if _document_probes(evidence):
-                evidence_quality += f"Boot diagnostic: {_boot_digest(evidence)}\n"
+                evidence_quality += f"Boot diagnostic: v2:{_boot_digest(evidence)}\n"
             failure = q.enqueue(project=spec["queue"], source="wt-watch",
                                 dedupe_key=dedupe_key, dedupe_while_active=predecessor,
                                 title=f"Watch {spec['name']} failed ({spec['origin']})",

@@ -284,6 +284,48 @@ def test_boot_legacy_note_compares_only_diagnostic_etags():
     assert watches._material_change(dict(note="x\nEvidence: {'etag': 'old'}"), dict(etag="new"))
 
 
+@pytest.mark.parametrize("format_", ["legacy", "original_digest", "digest"])
+def test_boot_rankings_rearm_only_for_material_changes(format_):
+    def receipt(sample):
+        slow = dict(ms=4239, boot_id="z407o7")
+        passing = dict(ms=sample, boot_id=f"passing-{sample}")
+        return dict(all=dict(p95_budget_ms=3000, p95_ms=4239),
+                    warm=dict(p95_budget_ms=3000, slowest=[slow, passing]),
+                    cold=dict(slowest=[passing]),
+                    reasons=["CCC-attributable boot p95 4239 ms > 3000"],
+                    documents=boot_receipt(str(sample))["documents"],
+                    network_bound=dict(boots=[dict(ms=500, boot_id="net")]),
+                    service_worker=dict(slowest=[dict(ms=500, sw_ms=80, boot_id="sw")]))
+
+    old = receipt(389)
+    header = "Check: boot"
+    if format_ != "legacy":
+        digest = watches._boot_digest(old, include_passing=format_ == "original_digest")
+        version = "v2:" if format_ == "digest" else ""
+        header += f"\nBoot diagnostic: {version}{digest}"
+    body = str(old)
+    if format_ != "legacy":
+        body = body[:body.index("loopback")] + "…"
+    prior = dict(note=header + "\nEvidence: " + body, status="closed")
+    current = receipt(617)
+    assert not watches._should_rearm(prior, current, True, {})
+    assert current == receipt(617)
+    for group in ("warm", "cold"):
+        changed = receipt(617)
+        changed[group]["slowest"][-1] = dict(ms=3001, boot_id="another")
+        assert watches._material_change(prior, changed)
+    changed = receipt(617)
+    changed["warm"]["slowest"][0]["boot_id"] = "replacement"
+    assert watches._material_change(prior, changed)
+    assert watches._material_change(prior, dict(current, reasons=["different failure"]))
+    for group, key in (("network_bound", "boots"), ("service_worker", "slowest")):
+        changed = receipt(617)
+        changed[group][key][0]["boot_id"] = "new"
+        assert watches._material_change(prior, changed)
+    current["documents"]["probes"]["tailnet"]["status"] = "fail"
+    assert watches._material_change(prior, current)
+
+
 def test_boot_rearm_uses_full_filed_diagnostic_beyond_clip(env, tmp_path):
     q, *_ = env
     receipt = check(tmp_path)
