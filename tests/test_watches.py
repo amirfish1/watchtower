@@ -260,6 +260,55 @@ def test_material_change_ignores_volatile_numbers_and_clipped_tokens():
     assert watches._material_change(clipped, long.replace("rows ", "cols "))
 
 
+def boot_receipt(tag, status="pass"):
+    pair = dict(initial=dict(status=200, etag=tag), repeated=dict(status=304, etag=tag))
+    probes = dict(loopback=dict(status=status, pair=pair), tailnet=dict(status="pass", pair=pair))
+    return dict(reasons=["boot p95 over budget"], warm=dict(boot_id="z407o7"),
+                documents=dict(probes=probes))
+
+
+def test_boot_legacy_note_compares_only_diagnostic_etags():
+    old = str(boot_receipt('"p-old-br"'))
+    current = boot_receipt('"p-new-br"')
+    for filed in (old + watches._FAILURE_FOOTER, old[:old.index("tailnet")] + "…",
+                  old[:old.index("old") + 1] + "…"):
+        prior = dict(note="Check: boot\nEvidence: " + filed, status="closed")
+        assert not watches._should_rearm(prior, current, True, {})
+        assert watches._material_change(prior, boot_receipt("new", "fail"))
+        assert watches._material_change(prior, dict(current, reasons=["other failure"]))
+        assert watches._material_change(prior, dict(current, warm=dict(boot_id="another")))
+    current["documents"]["probes"]["tailnet"]["status"] = "fail"
+    assert watches._material_change(prior, current)
+    failed = dict(note="Check: boot\nEvidence: " + str(boot_receipt("old", "fail")))
+    assert watches._material_change(failed, boot_receipt("new", "fail"))
+    assert watches._material_change(dict(note="x\nEvidence: {'etag': 'old'}"), dict(etag="new"))
+
+
+def test_boot_rearm_uses_full_filed_diagnostic_beyond_clip(env, tmp_path):
+    q, *_ = env
+    receipt = check(tmp_path)
+    ref = close(env, tmp_path)
+
+    def run(evidence):
+        receipt.write_text(json.dumps(dict(status="fail", real_data=True, evidence=evidence)))
+        result = watches.run("natural-check", items=[q.get(ref)])[0]
+        assert result["evidence"] == evidence
+        return result["failure_ref"]
+
+    old = dict(padding="x" * 4100, **boot_receipt("old"))
+    first = run(old)
+    assert "z407o7" not in q.get(first)["note"]
+    q.close(first, resolution="Investigated slow boot")
+    current = dict(padding=old["padding"], **boot_receipt("new"))
+    assert run(current) == first
+    current["documents"]["probes"]["tailnet"]["status"] = "fail"
+    second = run(current)
+    assert second != first
+    q.close(second, resolution="Investigated failed probe")
+    current["warm"]["boot_id"] = "another"
+    assert run(current) != second
+
+
 def test_startup_watch_realerts_only_for_new_failed_launches(env, tmp_path, monkeypatch):
     q, *_ = env
     check(tmp_path)

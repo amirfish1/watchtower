@@ -7,6 +7,7 @@ The scheduler runs checks; no result reopens the original ticket.
 from __future__ import annotations
 
 import ast
+import copy
 import datetime as dt
 import hashlib
 import json
@@ -501,6 +502,44 @@ def _mask_volatile(text):
     return _VOLATILE_NUMBER.sub("#", _VOLATILE_TIME.sub("@", text))
 
 
+def _document_probes(evidence):
+    documents = evidence.get("documents") if isinstance(evidence, dict) else None
+    probes = documents.get("probes") if isinstance(documents, dict) else None
+    return probes if isinstance(probes, dict) else {}
+
+
+def _boot_digest(evidence):
+    """Keep a comparison key before the note cap, without editing the receipt."""
+    diagnostic = copy.deepcopy(evidence)
+    for probe in _document_probes(diagnostic).values():
+        if not isinstance(probe, dict) or probe.get("status") != "pass":
+            continue
+        pair = probe.get("pair")
+        if isinstance(pair, dict):
+            for key in ("initial", "repeated"):
+                response = pair.get(key)
+                if isinstance(response, dict) and isinstance(response.get("etag"), str):
+                    response["etag"] = "<etag>"
+    return hashlib.sha256(_mask_volatile(str(diagnostic)).encode()).hexdigest()
+
+
+# Old alerts contain only a (possibly truncated) Python repr. Limit matching
+# to the flat initial/repeated response records inside a passing probe pair.
+_PASS_PAIR = re.compile(
+    r"'status': 'pass', 'pair': \{'initial': \{[^{}]*(?:\}, 'repeated': \{[^{}]*)?")
+_ETAG = re.compile(r"'etag': '(?:\\.|[^'\\])*(?:'|$)")
+
+
+def _legacy_boot_text(text):
+    before, marker, rest = text.partition("'documents': {'probes': {")
+    if not marker:
+        return text
+    # Closing braces for the repeated response, pair, probe and probes map.
+    probes, end, after = rest.partition("}}}}")
+    probes = _PASS_PAIR.sub(lambda m: _ETAG.sub("'etag': '<etag>'", m[0]), probes)
+    return before + marker + probes + end + after
+
+
 def _material_change(previous, evidence):
     """New evidence for a closed alert, ignoring rolling counts and times.
 
@@ -511,6 +550,18 @@ def _material_change(previous, evidence):
     _, marker, filed = previous.get("note", "").partition("\nEvidence: ")
     if not marker:
         return False
+    key = re.search(r"^Boot diagnostic: ([0-9a-f]{64})$", previous["note"], re.M)
+    if key:
+        return key[1] != _boot_digest(evidence)
+    if probes := _document_probes(evidence):
+        clipped = filed.endswith("…")
+        # A legacy prefix cannot establish coverage of a failure past the cut.
+        if clipped and any(isinstance(probe, dict) and probe.get("status") == "fail"
+                           and f"{name!r}: {{'status': 'fail'" not in filed
+                           for name, probe in probes.items()):
+            return True
+        filed = _legacy_boot_text(filed.removesuffix("…")) + ("…" if clipped else "")
+        evidence = _legacy_boot_text(str(evidence))
     evidence = _mask_volatile(str(evidence).strip())
     if filed.endswith("…"):  # Drop the clipped token: a cut number masks differently.
         prefix = re.sub(r"[\w.:+-]*$", "", filed[:-1])
@@ -546,6 +597,8 @@ def _should_rearm(previous, evidence, pending_after_failure, startup_failures):
             # Healthy samples roll in and out, and a missing claim can arrive
             # late. Neither is evidence of another failed launch.
             return bool(startup_failures.keys() - prior_failures.keys())
+    if pending_after_failure and _document_probes(evidence):
+        return _material_change(previous, evidence)
     return ((pending_after_failure and _new_failure_evidence(previous, evidence)) or
             (previous.get("status") == "closed" and _material_change(previous, evidence)))
 
@@ -1124,6 +1177,8 @@ def _record(peers, group, spec, result, by_ref, receipts, q, related, incident_k
                 q._log("WATCH_CI_PAIR", f"{cover['ref']}: observation failed, filing: {str(exc)[:200]}")
                 cover = None
         if not cover:
+            if _document_probes(evidence):
+                evidence_quality += f"Boot diagnostic: {_boot_digest(evidence)}\n"
             failure = q.enqueue(project=spec["queue"], source="wt-watch",
                                 dedupe_key=dedupe_key, dedupe_while_active=predecessor,
                                 title=f"Watch {spec['name']} failed ({spec['origin']})",
