@@ -605,9 +605,19 @@ does not reach customers or money, and fits the owner's instructions and past
 decisions, choose it yourself. Record the reason and exact undo step in ticket
 progress (use `desk check` and `desk log` where available), then continue without
 `wt block`. This applies before a commit exists and when queue auto-approval is
-disabled. It grants no new authority: missing information, consequential
-preferences, customer sends, money, public posts, ad spend and irreversible
-actions still require the owner.
+disabled. This grants no new authority. Consequential preferences, customer
+sends, money, public posts, ad spend and irreversible actions still require
+the owner.
+
+Resolve missing evidence through authorized work before escalating. Identify
+the exact action a hold covers and keep that hold in force. Continue independent
+checks. For example, when imported visits show unpaid warnings, compare source
+usage, later adjustments and current reservations across the affected set.
+A free credit in the destination alone cannot prove an entitlement. Separate
+verified matches from conflicts and preview the effect on balances. Apply
+verified corrections only within existing authority. Record checks, gaps and
+any approval still required. If the source is inaccessible, pursue scoped
+access. Route only the remaining question to the person who can resolve it.
 
 The formal gate below handles proposals that still require approval. It runs
 when a worker submits proposal flags, not as a background sweep of old blocks.
