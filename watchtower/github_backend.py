@@ -4754,9 +4754,10 @@ class GitHubIssuesBackend:
                 "resolution_unresolved_ack",
                 "resolution_session_id", "resolution_engine",
                 "resolution_transcript_path", "resolution_machine", "resolution_superseded_by",
-                "needs_input", "block_question",
             ):
                 meta.pop(key, None)
+            _q._clear_block(meta)
+            meta.pop("parked", None)
             # WT-163: same rule as the local backend. Body meta outranks the
             # "needs shaping" label, so this also covers label-only readiness.
             if release_expect is not None and item.get("readiness") in UNCLAIMABLE_READINESS:

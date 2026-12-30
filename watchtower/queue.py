@@ -4976,11 +4976,7 @@ def update_status(
                     # still resume that context for a follow-up. A re-claim with a
                     # real session id overwrites it in claim_next.
                     # reopening drops any block — it's back in the pool
-                    it["needs_input"] = False
-                    it["block_question"] = ""
-                    it["block_kind"] = ""
-                    it["block_commit"] = ""
-                    it["blocked_at"] = None
+                    _clear_block(it)
                     it.pop("parked", None)
                     # WT-163: a release reopen is the live check of built
                     # work; an unready readiness would hide it from every claim.
@@ -10170,11 +10166,7 @@ def _release_claim_to_open_unlocked(it: Dict[str, Any], now: str, reason: str) -
     it["claimed_machine"] = None
     it["claimed_at"] = None
     _drop_claim_proc_unlocked(it)
-    it["needs_input"] = False
-    it["block_question"] = ""
-    it["block_kind"] = ""
-    it["block_commit"] = ""
-    it["blocked_at"] = None
+    _clear_block(it)
     it.pop("parked", None)
     _append_history(it, "reopen", by=_by("system"), at=now, reason=_clip(reason, 500))
 

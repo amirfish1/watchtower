@@ -450,9 +450,11 @@ def test_reopen_refuses_blocked_ticket_unless_force(wt):
     with pytest.raises(ValueError, match="wt answer"):
         wt.q.reopen(item["ref"])
 
+    assert wt.q.get(item["ref"]).get("wait")
     forced = wt.q.reopen(item["ref"], reason="block went stale", force=True)
     assert forced["status"] == "open"
     assert forced["needs_input"] is False
+    assert not forced.get("wait")
 
 
 def test_cli_reopen_closed_ticket(wt, capsys):

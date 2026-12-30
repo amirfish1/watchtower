@@ -5173,3 +5173,13 @@ def test_filing_hints_survive_github_creation(tmp_path, monkeypatch):
     assert len(hints) == 1
     assert hints[0]["kind"] == "duplicate" and hints[0]["refs"] == ["A-1", "B-2"]
     assert hints[0]["at"] and hints[0]["by"] == {"kind": "system"}
+
+
+def test_reopen_clears_stale_owner_wait(tmp_path, monkeypatch):
+    state, q, snap, expect = _orphan_snapshot(tmp_path, monkeypatch)
+    q.block("GHI-1", session_id="dead-local", question="which way?")
+    assert q.get("GHI-1").get("wait")
+    result = q.reopen("GHI-1", reason="obsolete question", force=True)
+    assert not result.get("wait")
+    assert not result.get("needs_input")
+    assert not result.get("answered_at")
