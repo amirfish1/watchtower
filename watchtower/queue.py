@@ -11329,7 +11329,7 @@ def direct_human_terminal() -> bool:
     ))
 
 
-def authorize_private(ref: str, snapshot: dict, reason: str) -> None:
+def authorize_private(ref: str, snapshot: dict, reason: str, *, link: Optional[dict] = None) -> None:
     """Record a local decision without answering, closing or dispatching."""
     from . import eve_delivery
     if not direct_human_terminal():
@@ -11341,11 +11341,11 @@ def authorize_private(ref: str, snapshot: dict, reason: str) -> None:
         if (not item or item.get("status") == "closed" or not reason.strip()
                 or item.get("history") != snapshot.get("history")
                 or eve_delivery.internal_scope(item) != eve_delivery.internal_scope(snapshot)
-                or not eve_delivery.internal_candidate(policy, item)):
+                or eve_delivery.internal_review(policy, item) != (link or {})):
             raise ValueError("Ticket changed or ineligible. Review it again.")
         now = _now_iso()
         _append_history(item, "authorize_private", by=_by("human"), at=now,
-                        text=reason.strip(), scope=eve_delivery.internal_scope(item))
+                        text=reason.strip(), scope=eve_delivery.internal_scope(item), link=link or {})
         item["updated_at"] = now
         _save_unlocked(data)
 

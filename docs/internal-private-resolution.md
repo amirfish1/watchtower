@@ -27,3 +27,32 @@ tenant and content. Comments, answer attribution flags and force closes cannot
 grant it. Like other local decisions this trusts the host and store. Terminal
 and agent environment checks prevent ordinary worker use and do not authenticate
 someone with unrestricted access to the same operating system account.
+
+## Internal build after a confirmed reply (WT-210)
+
+A later implementation ticket can use the same human review when the
+original WhatsApp request was already answered. The earlier reply remains
+credited only to the original request. A review never activates a feature.
+
+For new local filings use a dedupe key like `test9-disabled-build` for
+TEST-9 and put this declaration on its own line in the build brief.
+
+    Internal build for TEST-9. Already answered. No customer outreach.
+
+The latest audited answer must start with `Message <provider id> covers this ticket.`
+and name the original ref and quote the result verbatim in double quotes.
+Check the existing history first. An answer can restart a paused stage.
+Never add one just to retry a held verifier.
+
+Run `wt authorize-private REF --check`. The original intake, linked chat,
+single-tag outbox post and confirmed final delivery must agree. The build
+must have no intake. Review the quoted result against the actual request,
+build evidence and later directions. Only the owner can run the interactive
+approval in step 2. It records the original ref, request and message IDs
+and a digest of the evidence. Changes invalidate the approval.
+
+Recheck for `internal-private` before normal completion. Keep any separate
+stage hold in force. Once released, use the ordinary stage workflow for
+an in-review ticket. An escalated verifier can use `wt stages retry REF
+--expected-cycle N` with the current retry cycle from `wt stages show REF
+--json`. This preserves the audited answer. Never force acceptance.

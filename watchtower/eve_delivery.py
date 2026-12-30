@@ -117,7 +117,7 @@ def _basis(policy, ticket):
     if not requests and seed.exists():
         requests = [r for r in json.loads(seed.read_text())["requests"]
                     if r.get("tenantId") == tenant and (r.get("ticketRef") or "").split(":")[0] == ref]
-    if not requests and _internal_authorized(ticket) and internal_candidate(policy, ticket):
+    if not requests and _internal_authorized(ticket, policy):
         return "internal-private"
     if not requests and _scheduled_receipt(data, ticket):
         return "receipt"
@@ -130,8 +130,8 @@ def _basis(policy, ticket):
     return _request_basis(data, ticket, requests[0])
 
 
-def _internal_tracking(ticket):
-    """Only coordinator tracking with original local filing provenance."""
+def _local_filing(ticket):
+    """Require original local filing provenance and exclude scheduled outreach."""
     history = ticket.get("history") or []
     filed = history[0] if history else {}
     submitter = ticket.get("submitter") or ""
@@ -143,29 +143,119 @@ def _internal_tracking(ticket):
         and filed.get("source") == "wt" and filed.get("submitter") == submitter
         and filed.get("project") == ticket.get("project")
         and filed.get("at") == ticket.get("created_at")
-        and not ticket.get("dedupe_key")
-        and "Coordinator session owns this; no worker needed." in text
-        and not re.search(r"send one follow-up|origin:|REQ-|WT_TICKET_REF|PILOT_DELIVERY", text, re.I)
         and not _owner_claim(ticket, ticket)
+        and not re.search(r"send one follow-up|origin:|REQ-|WT_TICKET_REF|PILOT_DELIVERY", text, re.I)
     )
 
 
-def internal_candidate(policy, ticket):
-    """Check again at close, including conflicting tenant rows and late seeds."""
-    if not _internal_tracking(ticket):
-        return False
+def _internal_tracking(ticket):
+    text = ticket.get("text") or ""
+    return bool(
+        _local_filing(ticket) and not ticket.get("dedupe_key")
+        and "Coordinator session owns this; no worker needed." in text
+    )
+
+
+def _build_link(ticket):
+    """The original ref must agree in the filing key and explicit no-send brief."""
+    key = ticket.get("dedupe_key") or ""
+    project = ticket.get("project") or ""
+    match = re.fullmatch(re.escape(project.lower()) + r"([1-9]\d*)-[a-z0-9-]+", key)
+    if not match or not _local_filing(ticket):
+        return None
+    ref = project + "-" + match[1]
+    text = ticket["text"]
+    if ref == ticket["ref"]:
+        return None
+    if f"Internal build for {ref}. Already answered. No customer outreach." in text.splitlines():
+        return ref
+    # Legacy clinic briefs predate the explicit declaration.
+    if (not re.search(r"\bbuild\b", text, re.I)
+            or not re.search(r"(?<![\w-])" + re.escape(ref)
+                             + r", already answered; the clinic needs no further message\b", text)
+            or not re.search(r"(?im)^- No [^.\n]*\bclinic message\.", text)):
+        return None
+    return ref
+
+
+def _build_evidence(data, ticket, ref, requests):
+    """Prove an earlier result for review only. Never credit it as this build's delivery."""
+    if len(requests) != 1:
+        return None
+    request = requests[0]
+    tenant = ticket["client_id"]
+    chat = request.get("chatId")
+    if (not chat or request.get("tenantId") != tenant or request.get("fromTeam")
+            or request.get("transport") != "whatsapp" or not request.get("id")
+            or _route(data, ticket, request) != ("whatsapp", chat)):
+        return None
+    answer = next((h for h in reversed(ticket["history"]) if h.get("event") == "answer"), {})
+    text = answer.get("text") or ""
+    ids = set(_PROVIDER.findall(text))
+    if (_kind(answer) not in ("worker", "human") or len(ids) != 1
+            or not text.startswith(f"Message {min(ids)} covers this ticket.")):
+        return None
+    mid = min(ids)
+    outbox = data / "whatsapp-outbox.jsonl"
+    db_path = data / "worker-updates.sqlite"
+    if not outbox.exists() or not db_path.exists():
+        return None
+    posts = [r for r in _rows(outbox) if any(mid in (r.get(k) or []) for k in ("messageIds", "sentIds"))]
+    if len(posts) != 1:
+        return None
+    row = posts[0]
+    if (row.get("tenantId") != tenant or row.get("chatId") != chat or _tags(row) != {ref}
+            or row.get("messageIds") != [mid] or not row.get("receiptId")
+            or any(row.get(k) is not True for k in ("live", "delivery", "finalReply"))
+            or any(row.get(k) for k in ("handoff", "expectsAnswer", "delayNotice", "held"))
+            or not _names_and_quotes({ref}, row.get("publicText") or "", text)):
+        return None
+    at = _ms(row["at"])
+    if not _ms(request["createdAt"]) < at < _ms(ticket["created_at"]) <= _ms(answer["at"]):
+        return None
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        results = [json.loads(raw) for raw, in db.execute(
+            "SELECT result FROM worker_updates WHERE result LIKE ?", ("%" + mid + "%",))]
+    final = dict(tenantId=tenant, transport="whatsapp", ref=ref)
+    if len(results) != 1:
+        return None
+    result = results[0]
+    if (result.get("ok") is not True or result.get("live") is not True
+            or result.get("chatId") != chat or result.get("messageIds") != [mid]
+            or result.get("confirmedAt") != round(at) or result.get("finalDelivery") != final):
+        return None
+    digest = hashlib.sha256(json.dumps([request, row, result, answer, ticket["dedupe_key"]],
+                                       sort_keys=True).encode()).hexdigest()
+    return dict(original=ref, request=request["id"], message=mid, digest=digest)
+
+
+def internal_review(policy, ticket):
+    """Return the linked evidence, {} for coordinator tracking, or None if ineligible."""
+    ref = _build_link(ticket)
+    if not ref and not _internal_tracking(ticket):
+        return None
     config = json.loads(policy.read_text())
     if ticket.get("client_id") not in config["clients"]:
-        return False
+        return None
     data = Path(config["data"])
 
-    def matches(row):
-        return (row.get("ticketRef") or "").split(":")[0] == ticket["ref"]
+    def records():
+        yield from _rows(data / "requests.jsonl")
+        for path in (data / "intake-seeds").glob("*.json"):
+            yield from json.loads(path.read_text())["requests"]
 
-    if any(matches(r) for r in _rows(data / "requests.jsonl")):
-        return False
-    return not any(matches(r) for path in (data / "intake-seeds").glob("*.json")
-                   for r in json.loads(path.read_text())["requests"])
+    originals = []
+    for row in records():
+        key = (row.get("ticketRef") or "").split(":")[0]
+        if key == ticket["ref"]:
+            return None
+        if key == ref:
+            originals.append(row)
+    return _build_evidence(data, ticket, ref, originals) if ref else {}
+
+
+def internal_candidate(policy, ticket):
+    return internal_review(policy, ticket) is not None
 
 
 def internal_scope(ticket):
@@ -174,7 +264,7 @@ def internal_scope(ticket):
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def _internal_authorized(ticket):
+def _internal_authorized(ticket, policy):
     # A comment or answer can carry a caller-selected attribution. Only the
     # dedicated interactive action writes this event. Later directions win.
     for event in reversed(ticket.get("history") or []):
@@ -182,6 +272,8 @@ def _internal_authorized(ticket):
         if kind == "authorize_private":
             return (event.get("by") == {"kind": "human"} and bool(event.get("at"))
                     and event.get("scope") == internal_scope(ticket)
+                    and isinstance(event.get("link", {}), dict)
+                    and event.get("link", {}) == internal_review(policy, ticket)
                     and isinstance(event.get("text"), str) and bool(event["text"].strip()))
         if kind in (*_BOUNDARY, "answer", "comment", "block", "edit", "reject"):
             return False

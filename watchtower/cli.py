@@ -4253,11 +4253,15 @@ def cmd_authorize_private(args: argparse.Namespace) -> int:
     item = q.get(args.ref)
     policy = q._db_path().with_suffix(".eve-delivery.json")
     if (not item or item.get("status") == "closed" or not policy.exists()
-            or not eve_delivery.internal_candidate(policy, item)):
+            or (link := eve_delivery.internal_review(policy, item)) is None):
         print("Ineligible for internal private resolution.", file=sys.stderr)
         return 1
     ref = item["ref"]
     print(f"{ref} {item['client_id']} {item['title']!r}\n{item['text']!r}")
+    if link:
+        print(f"Earlier reply for {link['original']} ({link['request']}), message {link['message']}.")
+        print("Verify the quoted result and the no-send scope:", next(
+            h["text"] for h in reversed(item["history"]) if h.get("event") == "answer"))
     if args.check:
         print("Eligible for review. Current close basis:",
               eve_delivery.close_basis(q._db_path(), item) or "none")
@@ -4268,11 +4272,13 @@ def cmd_authorize_private(args: argparse.Namespace) -> int:
     try:
         reason = input("What evidence verifies that the internal task is resolved? ").strip()
         phrase = f"{ref} internal only, no customer request, no outreach"
+        if link:
+            phrase = f"{ref} internal build only, {link['original']} answered, no outreach"
         if not reason or input(f"Confirm private resolution by typing '{phrase}': ") != phrase:
             return 1
     except EOFError:
         return 1
-    q.authorize_private(ref, item, reason)
+    q.authorize_private(ref, item, reason, link=link)
     print("Private resolution authorized. The holder must still close the ticket.")
     return 0
 
@@ -9023,7 +9029,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true", help="JSON is always emitted")
     s.set_defaults(func=cmd_answer_receipt)
 
-    s = sub.add_parser("authorize-private", help="human approval for resolved internal coordinator tracking")
+    s = sub.add_parser("authorize-private", help="human approval for resolved internal tracking or linked builds")
     s.add_argument("ref")
     s.add_argument("--check", action="store_true", help="read-only eligibility and current basis")
     s.set_defaults(func=cmd_authorize_private)

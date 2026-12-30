@@ -89,3 +89,88 @@ def test_intake_after_approval(tracking, run_cli, seed):
     assert not eve.close_basis(q._db_path(), q.get(ref))
     with pytest.raises(ValueError, match="missing confirmed"):
         q.close(ref, force=True)
+
+
+@pytest.fixture
+def build(tracking):
+    import sqlite3
+
+    q, _, root = tracking
+    original = "TEST-1"
+    mid = "ABCDEF12345678901234"
+    result = "The automatic check is still switched off for everyone."
+    t = q.enqueue(project="TEST", title="Build", note="Build",
+                  text="Build (TEST-1, already answered; the clinic needs no further message).\n"
+                       "- No activation or clinic message.",
+                  dedupe_key="test1-disabled-build", client_id="sample",
+                  submitter="2cdb6244-4ff0-4521-b81a-829434c5d650")
+    q.answer(t["ref"], f'Message {mid} covers this ticket. TEST-1 (#1) says "{result}"',
+             by_kind="worker")
+    route = dict(tenantId="sample", chatId="chat", ticketRef=original)
+    (root / "whatsapp-links.json").write_text(json.dumps({"chat": "sample"}))
+    (root / "requests.jsonl").write_text(json.dumps(dict(
+        route, id="REQ-123456", transport="whatsapp", createdAt="2024-01-01T00:00:00Z")))
+    at = "2024-01-02T00:00:00Z"
+    post = dict(route, messageIds=[mid], receiptId="receipt", live=True, delivery=True,
+                finalReply=True, at=at, publicText=result)
+    (root / "whatsapp-outbox.jsonl").write_text(json.dumps(post))
+    receipt = dict(ok=True, live=True, chatId="chat", confirmedAt=eve._ms(at), messageIds=[mid],
+                   finalDelivery=dict(tenantId="sample", transport="whatsapp", ref=original))
+    with sqlite3.connect(root / "worker-updates.sqlite") as db:
+        db.execute("CREATE TABLE worker_updates(result TEXT)")
+        db.execute("INSERT INTO worker_updates VALUES (?)", (json.dumps(receipt),))
+    db.close()
+    return q, t["ref"], root
+
+
+def test_linked_build_human_only(build, run_cli, monkeypatch):
+    q, ref, root = build
+    assert run_cli("authorize-private", ref, "--check").code == 0
+    with pytest.raises(ValueError, match="missing confirmed private"):
+        q.close(ref, force=True)
+    with monkeypatch.context() as m:
+        m.setenv("WT_WORKER_ID", "agent")
+        assert run_cli("authorize-private", ref).code != 0
+    replies = iter(["Reviewed original reply and disabled implementation.",
+                    f"{ref} internal build only, TEST-1 answered, no outreach"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(replies))
+    assert run_cli("authorize-private", ref).code == 0
+    t = q.get(ref)
+    assert t["history"][-1]["link"]["original"] == "TEST-1"
+    assert eve.close_basis(q._db_path(), t) == "internal-private"
+    path = root / "whatsapp-outbox.jsonl"
+    raw = path.read_text()
+    path.write_text(json.dumps(dict(json.loads(raw), receiptId="other")))
+    assert not eve.close_basis(q._db_path(), t)
+    path.write_text(raw)
+    assert q.close(ref, resolution="Verified build")["status"] == "closed"
+
+
+def test_linked_build_rejects_unrelated_evidence(build):
+    q, ref, root = build
+    policy = q._db_path().with_suffix(".eve-delivery.json")
+    t = q.get(ref)
+    assert eve.internal_candidate(policy, dict(t, text=(
+        "Internal build for TEST-1. Already answered. No customer outreach.")))
+    for change in (dict(dedupe_key="test9-disabled-build"), dict(submitter_explicit=True),
+                   dict(text="Send ONE follow-up " + t["text"]), dict(text="Build TEST-1")):
+        assert not eve.internal_candidate(policy, dict(t, **change))
+    for word in ("TEST-1", "automatic", "ABCDEF"):
+        answer = t["history"][-1]
+        bad = dict(answer, text=answer["text"].replace(word, "wrong"))
+        assert not eve.internal_candidate(policy, dict(t, history=t["history"][:-1] + [bad]))
+    for filename, changes in [
+        ("requests", [dict(fromTeam=True), dict(tenantId="other"), dict(chatId="other")]),
+        ("whatsapp-outbox", [dict(held=True), dict(ticketRef="TEST-9"), dict(finalReply=False),
+                             dict(chatId="other"), dict(at="2099-01-01T00:00:00Z")]),
+    ]:
+        path = root / (filename + ".jsonl")
+        raw = path.read_text()
+        for change in changes:
+            path.write_text(json.dumps(dict(json.loads(raw), **change)))
+            assert not eve.internal_candidate(policy, t)
+        path.write_text(raw + "\n" + raw)
+        assert not eve.internal_candidate(policy, t)
+        path.write_text(raw)
+    (root / "worker-updates.sqlite").unlink()
+    assert not eve.internal_candidate(policy, t)
