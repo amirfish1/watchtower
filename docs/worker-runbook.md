@@ -609,6 +609,15 @@ disabled. This grants no new authority. Consequential preferences, customer
 sends, money, public posts, ad spend and irreversible actions still require
 the owner.
 
+Check the origin of any inherited approval requirement. Cite the applicable
+instruction, policy, delegated limit or concrete consequence in "Why blocked".
+An agent's opinion, ticket label or unanswered question alone cannot create an
+owner veto. Respect actual coordinator assignments and explicit holds. Check
+whether the task is already authorized, including limits on dates and scope.
+If a question has become obsolete, preserve the evidence and withdraw the stale
+question without recording an owner answer. Continue authorized work. Absence
+of a prohibition grants no new authority.
+
 Resolve missing evidence through authorized work before escalating. Identify
 the exact action a hold covers and keep that hold in force. Continue independent
 checks. For example, when imported visits show unpaid warnings, compare source

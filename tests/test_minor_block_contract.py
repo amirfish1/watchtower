@@ -16,6 +16,9 @@ class MinorBlockContractTest(unittest.TestCase):
             self.assertIn("finish all authorized checks before escalating", goal)
             self.assertIn("compare source usage with current records", goal)
             self.assertIn("within existing authority", goal)
+            self.assertIn("Trace inherited approval requirements", goal)
+            self.assertIn("without answering for the owner", goal)
+            self.assertIn("cite the source and scope", goal)
             self.assertIn("An explicit hold stays in force", goal)
 
     def test_contract_in_both_worker_prompts(self):
