@@ -206,3 +206,25 @@ def test_live_check_reports_split_and_joined_runs(ci):
     assert receipt([guard, dict(alert, duplicate_of="GHI-9")], {}, since)["status"] == "pending"
     bound = {"k": dict(failure_ref="GHI-9", last=dict(at=since + 1))}
     assert receipt([guard], bound, since)["status"] == "pass"
+    observed = {alert["dedupe_key"]: dict(at=since + 1, ref=guard["ref"])}
+    assert receipt([], {}, since, observed)["status"] == "pass"
+    assert receipt([alert], {}, since, observed)["status"] == "fail"
+    assert receipt([], {}, since + 2, observed)["status"] == "pending"
+
+
+def test_recorded_attempt_survives_guard_cache_gap(ci, monkeypatch):
+    guard = ci.guard()
+    assert ci.watch() == guard
+    assert ci.q.claim_by_ref(guard, "g1")
+    ci.q.close(guard, "g1", resolution=dict(summary="Fixed on next"))
+    inventory = ci.inventory
+    monkeypatch.setattr(ci, "inventory", lambda: [i for i in inventory() if i["ref"] != guard])
+    # The previous receipt can already have been cleared or replaced.
+    assert not ci.watch(status="pass")
+    assert ci.watch() == guard
+    assert not ci.alerts()
+    assert ci.watch(attempt=2) != guard
+    assert ci.watch(url=URL + "42") != guard
+    assert ci.watch(url=EVIDENCE["url"].replace("test-owner", "other")) != guard
+    assert len(ci.alerts()) == 3
+    assert len(_comments(ci.q, guard)) == 1

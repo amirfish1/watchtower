@@ -1083,7 +1083,10 @@ def run(name="", *, now=None, items=None, limit=1, workers=1):
                 if not name:
                     _pair_ci_tickets(q, items)
             batch_at = clock()
-            due = _due_groups(_load(), by_ref, name, batch_at, chunk)
+            registry = _load()
+            observations = registry.get("ci_observations", {})
+            due = _due_groups(registry, by_ref, name, batch_at, chunk)
+            del registry
             receipts = []
             flushed_at = time.monotonic()
             try:
@@ -1095,11 +1098,24 @@ def run(name="", *, now=None, items=None, limit=1, workers=1):
                         legacy_ci_keys = _legacy_ci_keys(items)
                     incident_key = legacy_ci_keys.get((spec["queue"], incident), incident) if incident else ""
                     # An alert already filed for this run stays its investigation.
-                    cover = (_next_ci_cover(items, result["evidence"]) if incident and not any(
+                    already_filed = incident and any(
                         i.get("dedupe_key") == incident_key and i.get("project") == spec["queue"]
-                        and not i.get("duplicate_of") for i in items) else None)
-                    _record(peers, group, spec, dict(result, at=batch_at), by_ref, receipts, q, related,
-                            incident_key, cover)
+                        and not i.get("duplicate_of") for i in items)
+                    cover = (_next_ci_cover(items, result["evidence"])
+                             if incident and not already_filed else None)
+                    remembered = observations.get(incident) if incident and not already_filed else None
+                    receipt = dict(result, at=batch_at)
+                    _record(peers, group, spec, receipt, by_ref, receipts, q, related,
+                            incident_key, cover, remembered)
+                    # Open and closed issue lists refresh independently. Keep proof
+                    # across gaps, other watch groups and changes to the last receipt.
+                    if cover and not remembered and receipt.get("failure_ref") == cover["ref"]:
+                        observation = dict(ref=cover["ref"], at=batch_at)
+                        with _lock():
+                            current = _load()
+                            current.setdefault("ci_observations", {})[incident] = observation
+                            _save(current)
+                        observations[incident] = observation
                     if time.monotonic() - flushed_at >= RECEIPT_FLUSH_S:
                         _save_receipts(receipts, results)
                         flushed_at = time.monotonic()
@@ -1213,7 +1229,7 @@ def _save_receipts(receipts, results):
     receipts.clear()
 
 
-def _record(peers, group, spec, result, by_ref, receipts, q, related, incident_key, cover=None):
+def _record(peers, group, spec, result, by_ref, receipts, q, related, incident_key, cover=None, remembered=None):
     _, representative, _ = max(peers, key=lambda row: (
         row[1].get("episode", 0), row[1].get("last", {}).get("at", 0)))
     episode = representative.get("episode", 0)
@@ -1232,7 +1248,12 @@ def _record(peers, group, spec, result, by_ref, receipts, q, related, incident_k
         # Recorded; the next run decides (WT-181).
         result.update(retry_timeout=True, timeout_since=timeout_since)
     elif result["status"] in ("fail", "error"):
-        previous = (by_ref.get(failure_ref) or q.get(failure_ref)) if failure_ref else None
+        if remembered and (not cover or cover["ref"] == remembered["ref"]):
+            cover = {"ref": remembered["ref"]}
+            repeated = True
+        previous = by_ref.get(failure_ref)
+        if not previous and failure_ref and not repeated:
+            previous = q.get(failure_ref)
         evidence = result["evidence"]
         startup_failures = (_startup_failures(evidence)
                             if result.get("real_data") is True and _STARTUP_COMMAND.search(spec["command"])
@@ -1283,7 +1304,7 @@ def _record(peers, group, spec, result, by_ref, receipts, q, related, incident_k
             evidence = json.dumps(dict(slow_or_unclaimed=list(startup_failures.values())), sort_keys=True)
         if cover:
             seen = _hosted_ci_run(representative.get("last", {}).get("evidence"))
-            repeated = failure_ref == cover["ref"] and seen == _hosted_ci_run(evidence)
+            repeated = repeated or (failure_ref == cover["ref"] and seen == _hosted_ci_run(evidence))
             try:
                 failure = cover if repeated else _record_ci_observation(q, cover, evidence, names)
             except Exception as exc:  # noqa: BLE001 - file here rather than lose the failure
