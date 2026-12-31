@@ -509,14 +509,14 @@ def _document_probes(evidence):
 
 
 def _slow_boot_rows(evidence, group, rows):
-    """Only warm/cold rankings mix in passing samples. Keep unknowns."""
+    """Keep slow samples and unknowns in mixed diagnostic rankings."""
     def budget(name):
         section = evidence.get(name)
         value = section.get("p95_budget_ms") if isinstance(section, dict) else None
         return value if type(value) in (float, int) and value > 0 else None
 
     limits = [budget("all")]
-    if group == "warm":
+    if group in ("warm", "documents", "service_worker"):
         limits.append(budget("warm"))
     limits = [limit for limit in limits if limit is not None]
     if not limits:
@@ -525,6 +525,12 @@ def _slow_boot_rows(evidence, group, rows):
     def passing(row):
         if not isinstance(row, dict) or type(row.get("ms")) not in (float, int):
             return False
+        if group == "service_worker":
+            threshold = evidence[group].get("delay_threshold_ms")
+            sw = row.get("sw_ms")
+            if (type(threshold) not in (int, float) or type(sw) not in (int, float)
+                    or not 0 <= sw < threshold):
+                return False
         recent = row.get("recent_sessions_ms")
         return row["ms"] <= min(limits) and (
             recent is None or (type(recent) in (float, int)
@@ -534,14 +540,21 @@ def _slow_boot_rows(evidence, group, rows):
                   key=lambda row: str(row.get("boot_id")) if isinstance(row, dict) else "")
 
 
-def _boot_digest(evidence, *, include_passing=False):
+def _boot_digest(evidence, *, include_passing=False, version=3):
     """Keep a comparison key before the note cap, without editing the receipt."""
     diagnostic = copy.deepcopy(evidence)
     if not include_passing and isinstance(diagnostic, dict):
-        for group in ("warm", "cold"):
+        rankings = {"warm": "slowest", "cold": "slowest"}
+        if version >= 3:
+            # Every network_bound.boots row counts toward the failure share.
+            rankings.update(documents="large_transfers", service_worker="slowest")
+        for group, field in rankings.items():
             section = diagnostic.get(group)
-            if isinstance(section, dict) and isinstance(section.get("slowest"), list):
-                section["slowest"] = _slow_boot_rows(diagnostic, group, section["slowest"])
+            if isinstance(section, dict) and isinstance(section.get(field), list):
+                section[field] = _slow_boot_rows(diagnostic, group, section[field])
+                # The last passing navigation expiring changes max_ms to None.
+                if group == "service_worker" and not section[field] and "max_ms" in section:
+                    section["max_ms"] = None
     for probe in _document_probes(diagnostic).values():
         if not isinstance(probe, dict) or probe.get("status") != "pass":
             continue
@@ -605,10 +618,21 @@ def _material_change(previous, evidence):
     _, marker, filed = previous.get("note", "").partition("\nEvidence: ")
     if not marker:
         return False
-    key = re.search(r"^Boot diagnostic: (v2:)?([0-9a-f]{64})$", previous["note"], re.M)
+    key = re.search(r"^Boot diagnostic: (v[23]:)?([0-9a-f]{64})$", previous["note"], re.M)
     if key:
-        if key[1]:
+        if key[1] == "v3:":
             return key[2] != _boot_digest(evidence)
+        if key[1] == "v2:":
+            # The clipped note often ends before the transfer list. Only
+            # migrate a full ticket body that reproduces the filed v2 key.
+            body = (previous.get("text") or previous["note"]).partition("\nEvidence: ")[2]
+            try:
+                old = ast.literal_eval(body.partition("\n")[0])
+            except (SyntaxError, ValueError, RecursionError):
+                old = None
+            if isinstance(old, dict) and _boot_digest(old, version=2) == key[2]:
+                return _boot_digest(old) != _boot_digest(evidence)
+            return key[2] != _boot_digest(evidence, version=2)
         if not isinstance(evidence, dict):
             return True
         restored = _restore_boot_rankings(filed, evidence)
@@ -1238,7 +1262,7 @@ def _record(peers, group, spec, result, by_ref, receipts, q, related, incident_k
                 cover = None
         if not cover:
             if _document_probes(evidence):
-                evidence_quality += f"Boot diagnostic: v2:{_boot_digest(evidence)}\n"
+                evidence_quality += f"Boot diagnostic: v3:{_boot_digest(evidence)}\n"
             failure = q.enqueue(project=spec["queue"], source="wt-watch",
                                 dedupe_key=dedupe_key, dedupe_while_active=predecessor,
                                 title=f"Watch {spec['name']} failed ({spec['origin']})",

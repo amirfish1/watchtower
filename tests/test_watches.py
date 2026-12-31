@@ -300,7 +300,7 @@ def test_boot_rankings_rearm_only_for_material_changes(format_):
     old = receipt(389)
     header = "Check: boot"
     if format_ != "legacy":
-        digest = watches._boot_digest(old, include_passing=format_ == "original_digest")
+        digest = watches._boot_digest(old, include_passing=format_ == "original_digest", version=2)
         version = "v2:" if format_ == "digest" else ""
         header += f"\nBoot diagnostic: {version}{digest}"
     body = str(old)
@@ -324,6 +324,41 @@ def test_boot_rankings_rearm_only_for_material_changes(format_):
         assert watches._material_change(prior, changed)
     current["documents"]["probes"]["tailnet"]["status"] = "fail"
     assert watches._material_change(prior, current)
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_boot_passing_diagnostics_expire_without_rearming(version):
+    def receipt():
+        data = boot_receipt("tag")
+        data["all"] = dict(p95_budget_ms=3000, p95_ms=4239)
+        data["warm"]["full_page_boots"] = 0
+        data["documents"]["large_transfers"] = []
+        data["service_worker"] = dict(delay_threshold_ms=50, max_ms=None, slowest=[])
+        return data
+
+    old = receipt()
+    old["warm"]["full_page_boots"] = 1
+    old["documents"]["large_transfers"].append(dict(ms=315, boot_id="kidxx5"))
+    old["service_worker"].update(max_ms=49, slowest=[dict(ms=500, sw_ms=49, boot_id="fast")])
+    before = str(old)
+    digest = watches._boot_digest(old, version=version)
+    header = f"Boot diagnostic: v{version}:{digest}\nEvidence: "
+    prior = dict(note=header + before.split("large_transfers")[0] + "…", status="closed")
+    if version == 2:
+        assert watches._material_change(prior, receipt())  # unverifiable clipped body
+        prior["text"] = header + before + "\nInvestigate this regression"
+    assert not watches._should_rearm(prior, receipt(), True, {})
+    assert str(old) == before
+    for row in (dict(ms=3001), dict(ms=315, recent_sessions_ms=4000), dict(ms=None)):
+        changed = receipt()
+        changed["documents"]["large_transfers"].append(dict(row, boot_id="new"))
+        assert watches._material_change(prior, changed)
+    changed = receipt()
+    changed["service_worker"]["slowest"].append(dict(ms=500, sw_ms=50, boot_id="delay"))
+    assert watches._material_change(prior, changed)
+    changed = receipt()
+    changed["documents"]["probes"]["tailnet"]["status"] = "fail"
+    assert watches._material_change(prior, changed)
 
 
 def test_boot_rearm_uses_full_filed_diagnostic_beyond_clip(env, tmp_path):
