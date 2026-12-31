@@ -80,6 +80,7 @@ The file holds ``{"counter": <int>, "items": [<item>, ...]}``.
 
 from __future__ import annotations
 
+from . import topics
 from .refs import canonical_ref, display_ref, slug_of, ticket_slug
 from .dependencies import local_snapshot as _dependency_snapshot
 from .dependencies import replacement as _replacement, supersession_ref as _supersession_ref
@@ -2886,14 +2887,16 @@ def enqueue(
             gates=gates, accept_line=accept_line, assessment_origin=assessment_origin,
             placement=placement, depth=depth, budget_min=budget_min,
             dependency_items=dependencies, blocked_by_until_closed=blocked_by_until_closed)
-        _append_filing_hints(saved, filing_hints)
         saved["client_id"] = client_id
+        peers = topics.matches(saved, data["items"])
+        _append_filing_hints(saved, topics.hints(filing_hints, peers))
         if dedupe_key:
             saved["dedupe_key"] = dedupe_key
         if grouped:
             # Raising here leaves the store untouched (nothing saved yet).
             _group_enqueue_unlocked(data, saved, group_parent, group, list(children or []))
         _save_unlocked(data)
+    topics.steer(saved, peers)
     _config.restore_queue_for_ticket(saved)
     _log("ENQUEUE", f"{saved.get('ref', '?')} — {saved.get('title') or saved.get('note', '')[:60]}", queue=saved.get('project', ''))
     if group_parent and children:
@@ -3892,6 +3895,7 @@ def _claim_candidates(
     candidates = [it for it in items if (not project or it.get("project") == project)
                   and it.get("status") == "open" and not it.get("duplicate_of") and not supervision_owns(it)
                   and not config.is_tracker(it.get("project", ""))]
+    candidates = topics.available(candidates, items)
     if requested_only:
         # OPS-1492: a dispatcher on a manually drained queue only wants what
         # a human pressed ▶ on (``run_requested``), not the whole open pool.
@@ -4003,6 +4007,10 @@ def _indexed_local_candidates(
         try:
             conn.execute("BEGIN")
             items = _sqlite_open_items(conn, project)
+            if items:
+                items.extend(json.loads(row[0]) for row in conn.execute(
+                    "SELECT item_json FROM items WHERE project = ? AND status = 'in_progress'",
+                    (project,)))
             related_refs = {ref for item in items for ref in item.get("blocked_by") or []}
             related_refs.update(filter(None, (group_parent_ref(item) for item in items)))
             if any(config.backend(_project_from_ident(ref)) == "github"
@@ -4410,7 +4418,7 @@ def _claim_next_locked(
         item, "claimed",
         actor=(item.get("claimed_by"), item.get("claimed_session_id")),
     )
-    return item
+    return topics.claim_context(item, data["items"])
 
 
 def _handback_unlocked(data: Dict[str, Any], it: Dict[str, Any]) -> Dict[str, Any]:
@@ -4493,6 +4501,7 @@ def _claim_by_ref_locked(ref: str, session_id: str, session_uuid: str) -> Option
         if item.get("duplicate_of"):   # WT-49: an open follower is not work
             raise ValueError(f"{ref} follows duplicate original {item['duplicate_of']}; "
                              "clear the link before independent work")
+        topics.check_claim(item, data["items"])
         state, bref = blocker_verdict(item, _refs_index(data["items"] + dependencies))
         if state != "ok":
             raise ValueError(f"{ref} waits on {bref} ({state})")
@@ -4525,7 +4534,7 @@ def _claim_by_ref_locked(ref: str, session_id: str, session_uuid: str) -> Option
         item, "claimed",
         actor=(item.get("claimed_by"), item.get("claimed_session_id")),
     )
-    return item
+    return topics.claim_context(item, data["items"])
 
 
 def peek_next(
@@ -4872,6 +4881,7 @@ def update_status(
                         f"plan and integration (`wt group show {it.get('ref')}`)")
                 if status == "in_progress":
                     config.require_work_queue(it.get("project", ""))
+                    topics.check_claim(it, data["items"])
                     _group_claim_check_unlocked(data["items"], it)
                 if it.get("duplicate_of"):
                     raise ValueError(f"{it.get('ref', ident)} follows duplicate original {it['duplicate_of']}; clear the link before changing status")

@@ -27,7 +27,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from . import body_trust
+from . import body_trust, topics
 from . import github_history_archive as gha
 from . import github_rest_reads
 from . import issue_trust
@@ -3713,7 +3713,14 @@ class GitHubIssuesBackend:
         # The filing host's CCC node: workers on OTHER hosts block/close this
         # issue too, and need it to reach a bare submitter id (WATCHTOWER-42).
         from .queue import _append_filing_hints, _local_submitter_node
-        _append_filing_hints(meta, filing_hints)
+        filing = dict(project=self.queue, title=title, note=note, text=text, client_id=client_id)
+        peers = []
+        if len(topics.subject(filing)) >= 3:
+            try:
+                peers = topics.matches(filing, self.list_items(status="active", fresh=True))
+            except GitHubBackendError:
+                pass  # Filing stays available. Claims check again under the repo lock.
+        _append_filing_hints(meta, topics.hints(filing_hints, peers))
         submitter_node = _local_submitter_node(submitter)
         if submitter_node:
             meta["submitter_node"] = submitter_node
@@ -3743,6 +3750,7 @@ class GitHubIssuesBackend:
             item = self.get(ref)
         except GitHubBackendError as exc:
             raise GitHubBackendError(f"Created {named}, but could not finish filing: {exc}") from exc
+        topics.steer(dict(filing, ref=ref), peers)
         return item or {
             "number": int(match.group(1)),
             "project": self.queue,
@@ -3882,7 +3890,8 @@ class GitHubIssuesBackend:
             # Two or more queues share this repo: each shows only its own
             # slice, because nothing but the legacy label can tell them apart.
             items = [it for it in items if it.get("watchtower_runnable")]
-        if status:
+        # "active" includes open work and its potential holders in one open-issue read.
+        if status and status != "active":
             items = [it for it in items if it.get("status") == status]
         if lane:
             items = [it for it in items if it.get("lane") == lane]
@@ -4474,10 +4483,11 @@ class GitHubIssuesBackend:
             eligibility = "auto_eligible"
         elif manual_only or requested_only:
             eligibility = "manual_eligible"
-        candidates = [
-            it for it in self.list_items(status="open", lane=lane, fresh=fresh)
-            if it.get(eligibility, False)
-        ]
+        active = self.list_items(status="active", fresh=fresh)
+        candidates = topics.available([
+            it for it in active if it.get(eligibility, False)
+            and (not lane or it.get("lane") == lane)
+        ], active)
         from . import queue as _q
         now_ts = time.time()
         # WT-40: an answer reserved for its parked worker (affinity) is claimable
@@ -4614,6 +4624,9 @@ class GitHubIssuesBackend:
                 if not trusted:
                     raise ValueError(f"{ref} is not eligible to run: {why}; "
                                      f"run `wt run {ref}` to work it anyway")
+            active = (self.list_items(status="active", fresh=True)
+                      if len(topics.subject(item)) >= 3 else [])
+            topics.check_claim(item, active)
             number = str(item["number"])
             body, meta = _split_body(item.get("_github_body") or item.get("text", ""))
             # A fresh claim on an issue reopened outside wt drops the ended
@@ -4665,7 +4678,7 @@ class GitHubIssuesBackend:
                     f"{persisted.get('claimed_by') or 'none'}); not claimed")
             if write_error is not None:
                 _invalidate_list_cache(self.repo)
-            return claimed
+            return topics.claim_context(claimed, active)
 
     @_serialized_body_write
     def update_status(

@@ -5183,3 +5183,23 @@ def test_reopen_clears_stale_owner_wait(tmp_path, monkeypatch):
     assert not result.get("wait")
     assert not result.get("needs_input")
     assert not result.get("answered_at")
+
+
+def test_same_topic_across_lanes(tmp_path, monkeypatch):
+    from watchtower import messages
+    _install_fake_gh(tmp_path, monkeypatch)
+    config, q = _reload_isolated(tmp_path, monkeypatch)
+    config.set_backend("GHI", "github")
+    config.set_github_repo("GHI", "test-owner/test-repo")
+    _drainable(config)
+    sent = []
+    monkeypatch.setattr(messages, "deliver_message",
+                        lambda *a, **kw: sent.append(a) or {"ok": True})
+    a = q.enqueue(project="GHI", title="Archive cancelled WordPress hosting", note="From GHI-527")
+    q.claim_by_ref(a["ref"], "one")
+    b = q.enqueue(project="GHI", title="Urgent cancelled WordPress hosting recovery (#527)",
+                  note="New evidence", lane="express")
+    assert sent and b["ref"] in sent[-1][1]
+    assert q.claim_next("two", project="GHI", lane="express") is None
+    with pytest.raises(ValueError, match="overlaps active"):
+        q.claim_by_ref(b["ref"], "two")

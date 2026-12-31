@@ -7782,6 +7782,15 @@ def dispatch_after_enqueue(queue: str, ref: str = "") -> str:
             reason = f"no action — {ref} is {item.get('status')}"
             _log("DISPATCH", f"{ref} — {reason}", queue=queue)
             return reason
+        if item and item.get("status") == "open":
+            from . import topics
+            peers = topics.matches(item, dispatch_items, held_only=True)
+            if peers:
+                # The filing path may already have sent this. The per-claim
+                # delivery key deduplicates retries and covers a racing claim.
+                reason = "overlapping work — " + ", ".join(topics.steer(item, peers))
+                _log("DISPATCH", f"{ref} — {reason}", queue=queue)
+                return reason
         if item and _q.plan_pending(item):
             # Plan-gated (WT-22): plan first; no worker until it is accepted
             # (cmd_plan's accept verdict dispatches again).

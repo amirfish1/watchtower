@@ -2453,3 +2453,19 @@ def test_concurrent_large_fifo_frames_remain_distinct(wt):
         sent = [pool.submit(wt.workers.write_to_worker_fifo, recipient["fifo"], text) for text in texts]
         assert all(result.result(timeout=6) for result in sent)
         assert sorted(received.result(timeout=6)) == texts
+
+
+def test_topic_followup_reaches_claimant_fifo_once(wt):
+    rec = _live_worker(wt, "GUT", session_id=SID_D)
+    wt.config.set_auto_drain("GUT", True)
+    first = wt.q.enqueue(project="GUT", title="Archive cancelled WordPress hosting", note="From GUT-527")
+    wt.q.claim_by_ref(first["ref"], rec["worker_id"], session_uuid=SID_D)
+    second = wt.q.enqueue(project="GUT", title="URGENT cancelled WordPress hosting recovery (#527)",
+                          note="Private client text")
+    assert "overlapping work" in wt.workers.dispatch_after_enqueue("GUT", second["ref"])
+    msg = _read_fifo_msg(wt)
+    text = msg["message"]["content"][0]["text"]
+    assert first["ref"] in text and f"wt find {second['ref']} --json" in text
+    assert "Private client text" not in text
+    assert not select.select([wt._readers[-1]], [], [], 0)[0]
+    assert not wt.messages.outbox_list()

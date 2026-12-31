@@ -1238,6 +1238,9 @@ def _cmd_add(args: argparse.Namespace) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 1
     args._created_ref = item["ref"]
+    for event in item.get("history") or []:
+        if event.get("event") == "filing_hint" and event.get("kind") == "topic":
+            print("Related work in this queue: " + ", ".join(event["refs"]), file=sys.stderr)
     if args._queue_scope_warning:
         print(args._queue_scope_warning, file=sys.stderr)
     try:
@@ -1612,6 +1615,8 @@ def cmd_claim(args: argparse.Namespace) -> int:
         else:
             print(f"CLAIMED: {_display_ref(item)} -> {worker}")
         print(item.get("text") or item.get("note") or "")
+        for peer in item.get("topic_followups", []):
+            print(f"Related work {peer['ref']} — {peer['action']}")
         print("\n" + related_cli.render(recall))
         if fb:
             print(f"\nSENT BACK by {fb['by']} {fb['age']}m ago: {fb['reason']}")

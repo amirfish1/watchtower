@@ -14,6 +14,20 @@ With `--json`, matches also appear in `related_warnings` as objects with
 latest indexed GitHub snapshot. It skips the archive refresh and Jev.
 An unavailable search leaves filing and exact `--dedupe-key` reuse intact.
 
+A separate same-queue check (WT-217) records matching open and claimed refs
+in a `filing_hint` with kind `topic`. It requires three shared meaningful
+title words plus a direct or common reference, or the same title terms and
+reference set. It treats `#527` and the queue's full reference alike even if
+the parent has closed. Different known client IDs exclude a match.
+
+While one ticket is in progress, claim selection skips overlapping tickets
+across lanes. Explicit claims check the same rule. A new filing steers the
+holder to read the new ref immediately. See `TOPIC_STEER` in the activity log
+for the transport result. If both were open first, the winning claim lists
+`topic_followups`. The other ticket keeps its own acceptance and becomes
+eligible again when the active claim ends. To correct a false match, clarify
+the titles or references. Claim checks recompute from current text.
+
 On final close, WatchTower checks the current claim's search results and
 confirmed links for questions still awaiting an answer or owner decision.
 A system comment with `recheck: true` and `related_close` identifies the
