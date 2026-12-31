@@ -608,6 +608,34 @@ def _legacy_boot_text(text):
     return before + marker + probes + end + after
 
 
+def _without_expired_network_boots(old, current):
+    """Compare directionally. A digest alone cannot distinguish expiry from replacement."""
+    def complete_group(receipt):
+        group = receipt.get("network_bound") if isinstance(receipt, dict) else None
+        if not isinstance(group, dict):
+            return None
+        rows, n = group.get("boots"), group.get("n")
+        total, share = group.get("of"), group.get("fail_share")
+        # CCC reports only the top five. Never infer expiry from a partial
+        # ranking or suppress changes on either side of a network failure.
+        if (not isinstance(rows, list) or type(n) is not int or n != len(rows)
+                or type(total) is not int or total <= 0 or n > total
+                or type(share) not in (int, float) or not 0 < share <= 1
+                or (n >= 3 and n > share * total)
+                or any(not isinstance(row, dict) or not row.get("boot_id") for row in rows)):
+            return None
+        return group
+
+    before, after = complete_group(old), complete_group(current)
+    if not before or not after or before["n"] <= after["n"]:
+        return old
+    expired = [row for row in before["boots"] if row not in after["boots"]]
+    retained = [row for row in before["boots"] if row in after["boots"]]
+    if retained != after["boots"] or _slow_boot_rows(old, "network_bound", expired):
+        return old
+    return dict(old, network_bound=dict(before, boots=after["boots"]))
+
+
 def _material_change(previous, evidence):
     """New evidence for a closed alert, ignoring rolling counts and times.
 
@@ -620,19 +648,20 @@ def _material_change(previous, evidence):
         return False
     key = re.search(r"^Boot diagnostic: (v[23]:)?([0-9a-f]{64})$", previous["note"], re.M)
     if key:
-        if key[1] == "v3:":
-            return key[2] != _boot_digest(evidence)
-        if key[1] == "v2:":
-            # The clipped note often ends before the transfer list. Only
-            # migrate a full ticket body that reproduces the filed v2 key.
+        if key[1]:
+            version = int(key[1][1])
+            if key[2] == _boot_digest(evidence, version=version):
+                return False
+            # Only migrate or discount expiry when the full body verifies
+            # against its original version, even if the note was clipped.
             body = (previous.get("text") or previous["note"]).partition("\nEvidence: ")[2]
             try:
                 old = ast.literal_eval(body.partition("\n")[0])
             except (SyntaxError, ValueError, RecursionError):
                 old = None
-            if isinstance(old, dict) and _boot_digest(old, version=2) == key[2]:
-                return _boot_digest(old) != _boot_digest(evidence)
-            return key[2] != _boot_digest(evidence, version=2)
+            if not isinstance(old, dict) or _boot_digest(old, version=version) != key[2]:
+                return True
+            return _boot_digest(_without_expired_network_boots(old, evidence)) != _boot_digest(evidence)
         if not isinstance(evidence, dict):
             return True
         restored = _restore_boot_rankings(filed, evidence)

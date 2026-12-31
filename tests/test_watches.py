@@ -361,6 +361,40 @@ def test_boot_passing_diagnostics_expire_without_rearming(version):
     assert watches._material_change(prior, changed)
 
 
+@pytest.mark.parametrize("version", [2, 3])
+def test_boot_only_verified_passing_network_expiry_is_ignored(version):
+    def receipt(*rows, total=15):
+        data = boot_receipt("tag")
+        data["all"] = dict(p95_budget_ms=3000, p95_ms=4239)
+        data["network_bound"] = dict(n=len(rows), of=total, fail_share=0.25, boots=list(rows))
+        return data
+
+    def filed(data):
+        key = watches._boot_digest(data, version=version)
+        header = f"Boot diagnostic: v{version}:{key}\nEvidence: "
+        return dict(note=header + "…", text=header + str(data), status="closed")
+
+    fast = dict(boot_id="ewg8r1", ms=1249)
+    other = dict(boot_id="other", ms=1100)
+    prior = filed(receipt(fast))
+    current = receipt()
+    before = str((prior, current))
+    assert not watches._should_rearm(prior, current, True, {})
+    assert str((prior, current)) == before
+    assert not watches._material_change(filed(receipt(fast, other)), receipt(other))
+    assert watches._material_change(dict(prior, text=""), current)
+    assert watches._material_change(dict(prior, text=prior["text"].replace("ewg8r1", "x")), current)
+    assert watches._material_change(prior, receipt(other))
+    assert watches._material_change(filed(current), receipt(fast))
+    assert watches._material_change(filed(receipt(dict(fast, ms=3001))), current)
+    third = dict(boot_id="third", ms=1050)
+    assert watches._material_change(filed(receipt(fast, other, third, total=10)), current)
+    four = receipt(fast, other, third, dict(boot_id="four", ms=1020), total=16)
+    assert watches._material_change(filed(four), receipt(other, third, four["network_bound"]["boots"][-1], total=10))
+    current["documents"]["probes"]["tailnet"]["status"] = "fail"
+    assert watches._material_change(prior, current)
+
+
 def test_boot_rearm_uses_full_filed_diagnostic_beyond_clip(env, tmp_path):
     q, *_ = env
     receipt = check(tmp_path)
