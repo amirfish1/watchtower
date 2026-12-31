@@ -6819,3 +6819,27 @@ def test_run_once_sweep_collects_zombies_inherited_across_reexec(wt, monkeypatch
     wt.workers._collect_ended_run_once_children()
     assert proc.pid not in wt.workers._INHERITED_CHILDREN
     assert not os.path.exists(f"/proc/{proc.pid}")
+
+
+def test_eve_ready_request_preempts_internal_work_and_gets_one_overflow_slot(wt):
+    wt.config.set_auto_drain("Q", True)
+    wt.config.set_desired_workers("Q", 2)
+    for i in range(2):
+        worker = _live_worker(wt, "Q", with_fifo=True)
+        held = wt.q.enqueue(project="Q", note=f"held {i}")
+        wt.q.claim_by_ref(held["ref"], worker["worker_id"])
+    wt.q.enqueue(project="Q", note="internal", lane="express")
+    def file(key, **options):
+        return wt.q.enqueue(project="Q", note=key, client_id="example",
+                            submitter="site-agent-pilot", dedupe_key="site-request:example:" + key,
+                            **options)
+    def planned():
+        return [s["queue"] for s in wt.workers.reconcile_once(dry_run=True)["spawned"]]
+    file("held", readiness="needs-spec")
+    file("staff", text="Request from Amir (team) in a chat")
+    assert planned() == []
+    request = file("client")
+    assert planned() == ["Q"]
+    extra = _live_worker(wt, "Q", with_fifo=True)
+    assert planned() == []
+    assert wt.q.claim_next(project="Q", session_id=extra["worker_id"])["ref"] == request["ref"]

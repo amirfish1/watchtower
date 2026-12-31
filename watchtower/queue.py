@@ -3847,6 +3847,15 @@ def type_allows(it: Dict[str, Any], item_types: Optional[Iterable[str]]) -> bool
             or effective_type(it) in item_types)
 
 
+def eve_request(item):
+    """Eve's file_request path, excluding team, onboarding and practice work."""
+    client = item.get("client_id")
+    return bool(client and item.get("submitter") == "site-agent-pilot"
+                and str(item.get("dedupe_key") or "").startswith(f"site-request:{client}:")
+                and not item.get("no_auto_drain")
+                and not str(item.get("text") or "").startswith("Request from Amir (team)"))
+
+
 def _claim_candidates(
     items: List[Dict[str, Any]],
     *,
@@ -3936,6 +3945,7 @@ def _claim_candidates(
             candidates,
             key=lambda it: (
                 _own(it),
+                0 if eve_request(it) else 1,
                 0 if it.get("lane") == "express" else 1,
                 _prio_rank(it),
                 0 if it.get("sent_back_released") else 1,  # WT-34
@@ -4017,6 +4027,7 @@ def count_claimable(
     item_types: Optional[List[str]] = None,
     worker_model: Optional[str] = None,
     client_only: bool = False,
+    eve_only: bool = False,
 ) -> int:
     """How many tickets claim_next() would currently pick from for ``project``,
     in default (non-shaping) mode. Used by the reconciler to decide whether a
@@ -4031,6 +4042,8 @@ def count_claimable(
         return 0
     backend = _github_backend_for_project(project)
     if backend is not None:
+        if eve_only:  # Eve files local tickets.
+            return 0
         if client_only:
             return backend.count_claimable(lane=lane, item_types=item_types, client_only=True)
         return backend.count_claimable(lane=lane, item_types=item_types)
@@ -4039,7 +4052,8 @@ def count_claimable(
         proj, lane=lane, item_types=item_types, worker_model=worker_model,
     )
     if candidates is not None:
-        return sum(1 for it in candidates if it.get("client_id") or not client_only)
+        return sum(1 for it in candidates if (not client_only or it.get("client_id"))
+                   and (not eve_only or eve_request(it)))
     dependencies = _dependency_snapshot(project=proj, fresh=False)
     with _FileLock(_lock_path()):
         data = _load_unlocked(readonly=True)
@@ -4048,7 +4062,8 @@ def count_claimable(
             project=proj, lane=lane, item_types=item_types,
             worker_model=worker_model,
         )
-        return sum(1 for it in candidates if it.get("client_id") or not client_only)
+        return sum(1 for it in candidates if (not client_only or it.get("client_id"))
+                   and (not eve_only or eve_request(it)))
 
 
 def count_manual_eligible(

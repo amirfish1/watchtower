@@ -9487,6 +9487,15 @@ def _reconcile_staffing_locked(dry_run, only_queue, result, reconcile_id, staffi
                 depth_fn=((lambda qn=q_name: _claimable_depth(qn)[0])
                           if auto else None))
 
+        # One bounded overflow slot for a ready Eve request when every
+        # configured drain slot is mid-claim. A starting worker is already
+        # capacity. Keep the normal pacing, placement and fleet limits.
+        if (auto and desired > 0 and staffed == desired
+                and sum(w.get("worker_id") in busy_ids_here for w in live) == staffed
+                and any(_q.eve_request(it) for it in _open_items_by_q.get(q_name, ()))
+                and _q.count_claimable(project=q_name, item_types=config.claim_types(q_name) or None,
+                                       worker_model=config.queue_model_id(q_name), eve_only=True)):
+            desired += 1
         if staffed < desired:
             # Never spawn more workers than unclaimed tickets. Don't assume a live
             # worker will fail to claim: cap at (depth - staffed) to avoid overspawning
