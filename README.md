@@ -128,6 +128,18 @@ rationale (why a skill, not just a repo convention or an MCP server).
 
 ## Testing
 
+Use a Python 3.12 or newer interpreter with pytest 7 or newer available.
+Run `python3 -m pytest --version` to check the interpreter on your PATH.
+On ami, when Homebrew's default `python3` cannot import pytest, select the
+installed Python 3.14 for the test command:
+
+```bash
+PATH="/opt/homebrew/opt/python@3.14/bin:$PATH" python3 -m pytest -q tests/test_smoke.py
+```
+
+Use the same PATH prefix for `git push` if the pre-push hook cannot find pytest.
+The hook checks `.venv/bin/python3` first, then the Python interpreters on PATH.
+
 Use the focused, host-independent spawn suite when changing worker launch or
 CCC integration behavior. It stubs engine binaries and does not start an agent:
 

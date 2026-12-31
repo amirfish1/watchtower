@@ -47,6 +47,9 @@ force-push `main`.
 
 ## Tests
 
+Check `python3 -m pytest --version` before running the suite. On ami, follow the
+[test interpreter instructions](README.md#testing) if the default Python lacks pytest.
+
 ```bash
 python3 -m pytest tests -q              # full suite (~100 s)
 python3 -m pytest tests/test_queue.py   # one file
