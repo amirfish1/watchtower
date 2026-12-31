@@ -30,7 +30,7 @@ def park(env, repo, cmd="true", *, timeout=None, **extra):
     q, _cli, _a, _ov, name, r = env
     ref = _ticket(q, name)
     kwargs = dict(repo=repo["path"], commit=repo["merged"], branch="origin/next",
-                  target="ccc:dashboard", reason="merged fix; awaiting adoption",
+                  target=extra.pop("target", "ccc:dashboard"), reason="merged fix; awaiting adoption",
                   summary="Fixed the reported problem.", verified="focused test passed",
                   check_cmd=cmd, **extra)
     if timeout is not None:
@@ -234,6 +234,70 @@ def test_reconcile_runs_the_fallback(env, repo, monkeypatch):
     monkeypatch.setattr(r, "probe", lambda t: probed.append(t) or ("", ""))
     assert r.reconcile(force=True) == [dict(ref=ref, status="open", sweep="fallback")]
     assert probed == []  # sweep-pending waits need no probe
+
+
+def test_local_release_check_stays_on_its_service_host(env, repo, monkeypatch):
+    q, *_rest, r = env
+    monkeypatch.setattr(r.messages, "local_node_ids", lambda: ("service-host",))
+    ref = park(env, repo, "echo live-local")
+    assert q.get(ref)["release_wait"]["target_node"] == "service-host"
+
+    monkeypatch.setattr(r.messages, "local_node_ids", lambda: ("other-host",))
+    monkeypatch.setattr(r, "probe", lambda _: pytest.fail("probed the wrong host"))
+    assert r.reconcile(force=True) == []
+    assert release(env, repo) == []
+
+    monkeypatch.setattr(r.messages, "local_node_ids", lambda: ("service-host",))
+    assert release(env, repo)
+
+    monkeypatch.setattr(r.messages, "local_node_ids", lambda: ("other-host",))
+    assert r.sweep(log=lambda _: None)["results"] == []
+    assert r.reopen_stale_sweeps(now=datetime.now(timezone.utc) + timedelta(hours=3)) == []
+    assert q.get(ref)["release_sweep"]["state"] == "pending"
+
+    monkeypatch.setattr(r.messages, "local_node_ids", lambda: ("current-id", "service-host"))
+    assert r.sweep(log=lambda _: None)["results"][0]["outcome"] == "passed"
+    assert "live-local" in q.get(ref)["resolution"]["summary"]
+
+
+def test_local_runner_leaves_shared_target_for_general_runner(env, repo, capsys):
+    q, cli, *_rest, r = env
+    target = "https://example.test/api/version"
+    shared = park(env, repo, "echo shared", target=target)
+    local = park(env, repo, "echo loopback", target="http://[::1]:8090/api/version")
+    for deployment in (target, "http://[::1]:8090/api/version"):
+        assert r.observe(deployment, repo["merged"], evidence="version report")
+    assert "target_node" not in q.get(shared)["release_wait"]
+
+    assert cli.main(["release-sweep", "--local-targets-only", "--json"]) == 0
+    assert [row["ref"] for row in json.loads(capsys.readouterr().out)["results"]] == [local]
+    assert q.get(local)["status"] == "closed"
+    assert q.get(shared)["release_sweep"]["state"] == "pending"
+    assert [row["ref"] for row in r.sweep(log=lambda _: None)["results"]] == [shared]
+
+
+def test_legacy_local_sweep_needs_a_host_on_shared_store(env, repo):
+    q, *_rest, name, r = env
+    wait = dict(q.get(park(env, repo))["release_wait"])
+    del wait["target_node"]
+    unobserved = _ticket(q, name)
+    q.await_release(unobserved, "w1", wait)
+    pending = _ticket(q, name)
+    q.await_release(pending, "w1", wait)
+    q.mark_release_sweep(pending, wait, event={"build": repo["merged"], "wait": wait},
+                         sweep={"state": "pending", "since": q._now_iso()})
+    release(env, repo)
+    assert q.get(unobserved)["release_sweep"]["target_node"] in r.messages.local_node_ids()
+    assert q.get(unobserved)["release_wait"] == wait
+
+    swept = {row["ref"] for row in r.sweep(log=lambda _: None)["results"]}
+    assert unobserved in swept
+    if name == "GHI":
+        assert pending not in swept
+        assert r.reopen_stale_sweeps(now=datetime.now(timezone.utc) + timedelta(hours=3)) == [
+            dict(ref=pending, status="open", sweep="fallback")]
+    else:
+        assert pending in swept
 
 
 def test_cli_release_sweep(env, repo, capsys):

@@ -6,6 +6,7 @@ recorded patch in the ticket's repository; an unrelated deployment cannot wake i
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ import urllib.request
 import urllib.parse
 from datetime import datetime, timezone
 
-from . import config, queue as q, release_wait
+from . import config, messages, queue as q, release_wait
 
 STATUS = "awaiting_release"
 DEFAULT_CHECK_TIMEOUT = 1200
@@ -28,6 +29,36 @@ CCC_PORT_FILE = Path.home() / ".claude" / "command-center" / "port.txt"
 _SHA = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _GITHUB = re.compile(r"^github:([\w.-]+/[\w.-]+):([^:\r\n]+)$")
 _BYM_APP_TARGET = "github:amirfish1/BYM-Finie:Production – bookyourmat-app"
+_LOCAL_TARGETS = ("ccc:dashboard", "watchtower:local")
+
+
+def _local_target(target):
+    if target in _LOCAL_TARGETS:
+        return True
+    try:
+        host = urllib.parse.urlparse(target).hostname
+        if host in ("localhost", "localhost."):
+            return True
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _local_node():
+    nodes = messages.local_node_ids()
+    if not nodes:
+        raise ValueError("cannot identify this host for a local release target")
+    return nodes[0]
+
+
+def _release_node(item):
+    return ((item.get("release_wait") or {}).get("target_node")
+            or (item.get("release_sweep") or {}).get("target_node"))
+
+
+def _on_release_host(item):
+    node = _release_node(item)
+    return not node or node in messages.local_node_ids()
 
 
 def _canonical_target(target):
@@ -81,7 +112,7 @@ def require_parkable(item, worker, expected_defer=None):
 
 
 def validate_target(target):
-    if target in ("ccc:dashboard", "watchtower:local") or _GITHUB.fullmatch(target):
+    if target in _LOCAL_TARGETS or _GITHUB.fullmatch(target):
         return target
     # Explicit version endpoint for other services/hosts. These are read-only
     # build reports with code_rev/sha; no executable probe commands in tickets.
@@ -166,6 +197,8 @@ def park(ref, worker, *, repo, commit, branch, target, reason, summary="", verif
     wait = dict(commit=full, branch=branch, repo=repo, target=target,
                 reason=reason, entered_at=q._now_iso(), live_check=live_check,
                 summary=summary, verified=verified, worker=worker, branch_proof=proof["tag"])
+    if _local_target(target):
+        wait["target_node"] = _local_node()
     if check_cmd is not None:
         wait.update(check_cmd=str(check_cmd).strip(), check_timeout=check_timeout)
     if expected_defer is not None:
@@ -206,7 +239,7 @@ def observe(target, build, *, evidence, items=None):
         if item.get("release_sweep"):
             continue  # already observed; the sweep (or its fallback) owns it now
         wait = item.get("release_wait") or {}
-        if _stored_target(wait.get("target")) != target:
+        if _stored_target(wait.get("target")) != target or not _on_release_host(item):
             continue
         # Refresh remote tracking once per repo/event. A new deployment often
         # names a merge created after the ticket was parked. Never treat failed
@@ -235,6 +268,10 @@ def observe(target, build, *, evidence, items=None):
             # Saved check: stay awaiting_release (never claimable) until the
             # single release sweep runs it; see sweep() and the 2 h fallback.
             sweep_state = dict(state="pending", since=q._now_iso())
+            if _local_target(target) and not wait.get("target_node"):
+                # Older waits lacked an origin. Keep their saved wait intact
+                # and route the check to the host that actually saw the build.
+                sweep_state["target_node"] = _local_node()
             updated = q.mark_release_sweep(item["ref"], wait, event=event, sweep=sweep_state)
             if updated:
                 q._log("RELEASE_OBSERVED", f"{item['ref']} {target} {build} -> sweep pending",
@@ -360,7 +397,8 @@ def reconcile(*, force=False):
     items = q.list_items(status=STATUS)
     out = reopen_stale_sweeps(items)
     targets = sorted({_stored_target((i.get("release_wait") or {}).get("target", "")) for i in items
-                      if not config.ticket_is_archived(i) and not i.get("release_sweep")})
+                      if not config.ticket_is_archived(i) and not i.get("release_sweep")
+                      and _on_release_host(i)})
     for target in targets:
         try:
             build, evidence = probe(target)
@@ -493,7 +531,8 @@ def sweep_running():
 def _pending(item):
     return (item.get("status") == STATUS and not config.ticket_is_archived(item)
             and (item.get("release_sweep") or {}).get("state") == "pending"
-            and bool((item.get("release_wait") or {}).get("check_cmd")))
+            and bool((item.get("release_wait") or {}).get("check_cmd"))
+            and _on_release_host(item))
 
 
 def _age_s(stamp, now=None):
@@ -573,7 +612,17 @@ def _fence(text):
     return "```\n" + text.replace("```", "``\u200b`").rstrip() + "\n```"
 
 
-def sweep(*, dry_run=False, queue=None, log=print):
+def _eligible_for_sweep(item, *, local_targets_only):
+    if not _pending(item):
+        return False
+    if not _local_target(item["release_wait"].get("target", "")):
+        return not local_targets_only
+    # A legacy pending check on GitHub may have been observed elsewhere. If
+    # nobody recorded its host, let the stale fallback hand it to a worker.
+    return bool(_release_node(item)) or config.backend(item["project"]) == "file"
+
+
+def sweep(*, dry_run=False, queue=None, local_targets_only=False, log=print):
     """Run every pending saved live check, one at a time.
 
     Pass -> close with the wait's commit and summary plus the check evidence.
@@ -586,7 +635,8 @@ def sweep(*, dry_run=False, queue=None, log=print):
             report["skipped"] = True
             log("release-sweep: another sweep holds the lock; skipping")
             return report
-        items = [i for i in q.list_items(status=STATUS, project=queue) if _pending(i)]
+        items = [i for i in q.list_items(status=STATUS, project=queue)
+                 if _eligible_for_sweep(i, local_targets_only=local_targets_only)]
         items.sort(key=lambda i: str((i.get("release_sweep") or {}).get("since") or ""))
         for item in items:
             ref = item["ref"]
@@ -609,7 +659,8 @@ def _sweep_one(item):
     ref = item["ref"]
     # Re-read: the ticket may have moved (fallback, manual reopen) since the list.
     fresh = q.get(ref) or {}
-    if not _pending(fresh) or fresh.get("release_wait") != item.get("release_wait"):
+    if (not _eligible_for_sweep(fresh, local_targets_only=False)
+            or fresh.get("release_wait") != item.get("release_wait")):
         return dict(ref=ref, outcome="changed")
     wait = fresh["release_wait"]
     event = fresh.get("release_event") or {}

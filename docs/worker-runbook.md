@@ -278,9 +278,17 @@ The command must be self-contained and read-only: it runs later with
 must exit 0 only when the live behaviour is correct (non-zero otherwise). Do
 not send, charge or write production data from it, and do not print secrets.
 When the release is observed the ticket stays `awaiting_release` with
-`release_sweep: pending` (no worker claims it). `wt release-sweep` (systemd
-user timer `wt-release-sweep.timer`, every 5 min on Hermes) runs pending checks
-one at a time with the timeout (default 1200 s). Exit 0 closes the ticket with
+`release_sweep: pending` (no worker claims it). `wt release-sweep` runs pending
+checks one at a time with the timeout (default 1200 s). The Hermes systemd user
+timer `wt-release-sweep.timer` runs the general sweep every five minutes. Ami
+runs `wt release-sweep --local-targets-only` on the same interval through
+`ai.watchtower.release-sweep`. For `ccc:dashboard`, `watchtower:local`, and
+loopback version URLs, park the wait from the machine serving the release.
+WatchTower uses that node for observation, the saved check and the stale fallback.
+Older unbound waits get a sweep host when the build is observed. An already
+pending shared ticket with no recorded host goes through the stale fallback.
+
+Exit 0 closes the ticket with
 the wait's commit and `--summary` plus "Live check passed after release
 BUILD" and the output tail. A non-zero exit, timeout or launch error reopens
 the ticket for a worker exactly like the default live check, with a comment
@@ -289,6 +297,19 @@ sweep runs within 2 h of the release, the daemon reopens the ticket for a
 worker the old way. `--check-cmd` cannot be combined with `--close-on-release`;
 tickets without one, or with required gates, still get a worker.
 `wt release-sweep --dry-run` lists what would run.
+
+On ami, install the LaunchAgent from the deployed WatchTower checkout. If it is
+already loaded and you are replacing the plist, boot it out before bootstrapping
+the updated copy. macOS runs the job on load and after each interval while awake.
+
+```bash
+install -m 644 ~/.ccc/watchtower/contrib/launchd/ai.watchtower.release-sweep.plist ~/Library/LaunchAgents/
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/ai.watchtower.release-sweep.plist
+launchctl print "gui/$(id -u)/ai.watchtower.release-sweep"
+```
+
+The job writes to `~/.watchtower/release-sweep.log`. To unload it, use
+`launchctl bootout "gui/$(id -u)/ai.watchtower.release-sweep"`.
 
 Observer failures, unknown SHAs, unrelated builds and commits no longer on the
 release branch leave the ticket parked. `wt ls --status awaiting_release` lists

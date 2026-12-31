@@ -3814,7 +3814,7 @@ def cmd_release_observe(args: argparse.Namespace) -> int:
 
 def cmd_release_sweep(args: argparse.Namespace) -> int:
     from . import releases
-    report = releases.sweep(dry_run=args.dry_run, queue=args.queue,
+    report = releases.sweep(dry_run=args.dry_run, queue=args.queue, local_targets_only=args.local_targets_only,
                             log=(lambda _line: None) if args.json else print)
     if args.json:
         print(json.dumps(report, indent=2))
@@ -8896,6 +8896,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="run saved --check-cmd live checks for released tickets, one at a time")
     s.add_argument("--dry-run", action="store_true", help="list what would run; run nothing")
     s.add_argument("-q", "--queue", default=None, help="only this queue")
+    s.add_argument("--local-targets-only", action="store_true",
+                   help="only this host's dashboard, WatchTower daemon and loopback HTTP targets")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_release_sweep)
 
