@@ -407,6 +407,9 @@ def test_enqueue_with_flag_shaped_queue_label_reaches_gh(gh, monkeypatch, label,
 def test_flag_shaped_label_failure_diagnostics_stay_private(gh, monkeypatch, label):
     backend = github_backend.GitHubIssuesBackend("BODY", repo=REPO, queue_label=label)
     monkeypatch.setattr(backend, "_ensure_labels", lambda: None)
+    # Three title words trigger a peer search. Keep the simulated 422
+    # specific to issue creation, regardless of the peer cache state.
+    monkeypatch.setattr(backend, "list_items", lambda **kwargs: [])
     monkeypatch.setenv("FAKE_GH_MODE", "fail")
     with pytest.raises(github_backend.GitHubBackendError) as exc:
         backend.enqueue(title=_SENTINEL, note=f"{_SENTINEL} note", text=f"{_SENTINEL} body")
