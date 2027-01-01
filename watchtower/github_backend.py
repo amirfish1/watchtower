@@ -2888,9 +2888,7 @@ class GitHubIssuesBackend:
             "fbca04",
             "Claimed by a WatchTower worker",
         )
-        # Created even though nothing here adds them automatically: they are
-        # the user's controls, and GitHub only offers labels that already
-        # exist in the repo's picker.
+        # GitHub only offers labels that already exist in its picker.
         self._ensure_label(
             self.no_auto_drain_label,
             "b60205",
@@ -3062,22 +3060,24 @@ class GitHubIssuesBackend:
         #   auto_eligible   = auto_drain AND NOT no-auto-drain AND age >= grace_s
         #                     AND (anyone's issues allowed OR this one trusted)
         #   manual_eligible = run_requested   (play beats all three of them)
-        #   work_it         = auto_eligible OR manual_eligible
+        #   work_it         = auto_eligible OR manual_eligible, for pool work only
         no_auto_drain = self.no_auto_drain_label in labels
         run_requested = self.run_requested_label in labels
+        claim_for = str(meta.get("claim_for") or "")
         # Explicit gates survive across hosts; legacy timer fields have no
         # admission semantics and cannot wake a ticket when a clock passes.
         workable = (queue_member and status == "open"
                     and not meta.get("needs_input")
                     and not meta.get("duplicate_of") and not meta.get("pipeline_hold"))
+        pool_eligible = workable and not claim_for
         auto_eligible = bool(
-            workable
+            pool_eligible
             and self.auto_drain
             and not no_auto_drain
             and _age_seconds(created_at) >= self.grace_s
             and (not self.maintainers_only or bool(trust and trust[0]))
         )
-        manual_eligible = bool(workable and run_requested)
+        manual_eligible = bool(pool_eligible and run_requested)
         work_it = auto_eligible or manual_eligible
 
         resolution = _normalize_resolution({
@@ -3188,6 +3188,8 @@ class GitHubIssuesBackend:
         }
         if trust is not None and status == "open":
             item["auto_drain_trust"] = {"trusted": trust[0], "reason": trust[1]}
+        if claim_for:
+            item["claim_for"] = claim_for
         if left_out:
             item["comments_left_out"] = left_out
         if status == "closed":
@@ -3908,6 +3910,7 @@ class GitHubIssuesBackend:
         )
         return items
 
+    @_serialized_body_write
     def mark_runnable(self, ident: Any) -> Optional[Dict[str, Any]]:
         """Request a run for this ticket (the ▶ / ``wt run`` path).
 
@@ -3923,6 +3926,9 @@ class GitHubIssuesBackend:
             return None
         if item.get("status") == "closed":
             raise ValueError(f"{item.get('ref', ident)} is closed")
+        if item.get("claim_for"):
+            raise ValueError(f"{item['ref']} is reserved for session {item['claim_for']}; "
+                             "claim it by ref from that session or clear --claim-for first")
         self._ensure_labels()
         add_labels = ["--add-label", self.run_requested_label]
         if self.partition_by_label and not self.catch_all:
@@ -4577,7 +4583,7 @@ class GitHubIssuesBackend:
         for candidate in candidates:
             try:
                 item = self.claim_by_ref(
-                    candidate["ref"], session_id, session_uuid=session_uuid
+                    candidate["ref"], session_id, session_uuid=session_uuid, direct=False
                 )
             except ValueError:
                 continue
@@ -4590,6 +4596,8 @@ class GitHubIssuesBackend:
         ref: str,
         session_id: str,
         session_uuid: str = "",
+        *,
+        direct: bool = True,
     ) -> Optional[Dict[str, Any]]:
         if not session_id:
             raise ValueError("session_id is required")
@@ -4602,10 +4610,18 @@ class GitHubIssuesBackend:
                 raise ValueError(f"{ref} is not open (status={status})")
             if item.get("needs_input"):
                 raise ValueError(f"{ref} is waiting for input; use `wt answer {ref}` first")
-            # No whitelist to fail any more: the only way to be ineligible is
-            # to be opted out, inside the grace period, or on a queue that is
-            # not draining. `wt run` (run_requested) overrides all three.
-            if not item.get("work_it", False):
+            claim_for = item.get("claim_for")
+            if claim_for:
+                from .queue import plan_pending
+                if not direct or session_uuid.lower() != claim_for.lower():
+                    raise ValueError(f"{ref} is reserved for session {claim_for}; "
+                                     "claim it by ref from that session")
+                if (not item.get("watchtower_runnable") or item.get("duplicate_of")
+                        or item.get("pipeline_hold") or item.get("pipeline_foreign")
+                        or item.get("pipeline_missing") or plan_pending(item)
+                        or item.get("readiness") in UNCLAIMABLE_READINESS):
+                    raise ValueError(f"{ref} is not ready for the reserved session to claim")
+            elif not item.get("work_it", False):
                 raise ValueError(
                     f"{ref} is not eligible to run "
                     f"(auto_drain={'on' if self.auto_drain else 'off'}, "
@@ -4776,12 +4792,17 @@ class GitHubIssuesBackend:
             if release_expect is not None and item.get("readiness") in UNCLAIMABLE_READINESS:
                 meta["readiness"] = "ready"
             self._usage_history(meta, number, "reopen", reason=reason)
-            release_labels = (["--add-label", self.run_requested_label]
-                              if release_expect is not None and (extras or {}).get("run_requested") else [])
-            if release_labels and self.maintainers_only and not self._confirm_trust(number)[0]:
+            request_run = (not item.get("claim_for") and release_expect is not None
+                           and (extras or {}).get("run_requested"))
+            if request_run and self.maintainers_only and not self._confirm_trust(number)[0]:
                 # The wait lives in the issue body, which its author can write.
                 # Reopen it, but leave the go to a human (WT-200).
-                release_labels = []
+                request_run = False
+            release_labels = []
+            if request_run:
+                release_labels = ["--add-label", self.run_requested_label]
+            elif item.get("claim_for") and item.get("run_requested"):
+                release_labels = ["--remove-label", self.run_requested_label]
             self._edit_body(item, body, meta, "--remove-label", self.in_progress_label, *release_labels)
             if release_expect is not None and not self._release_edit_matches(number, extras):
                 return None
@@ -5509,6 +5530,16 @@ class GitHubIssuesBackend:
         body, meta = _split_body(item.get("_github_body") or item.get("text", ""))
         title = item.get("title", "")
         meta.setdefault("slug", slug_of(item))
+        claim_for = fields.pop("claim_for", None)
+        if claim_for is not None:
+            from .queue import _coerce_session_uuid
+            claim_for = str(claim_for).strip()
+            if claim_for and _coerce_session_uuid(claim_for) != claim_for:
+                raise ValueError("--claim-for requires a full session UUID (or an empty value to clear it)")
+            if claim_for:
+                meta["claim_for"] = claim_for
+            else:
+                meta.pop("claim_for", None)
         dependency_wait = bool(fields.pop("_dependency_wait", False))
         if dependency_wait:
             from . import queue as _q
@@ -5596,9 +5627,22 @@ class GitHubIssuesBackend:
             _q._dependency_wait_unlocked(meta, _now_iso(),
                                          worker_done=item.get("status") == "in_progress")
             extra_args = ["--remove-label", self.in_progress_label]
+        if claim_for:
+            # Preserve the opt-out for hosts that have not upgraded yet.
+            if not item.get("no_auto_drain"):
+                self._ensure_labels()
+                extra_args += ["--add-label", self.no_auto_drain_label]
+            if item.get("run_requested"):
+                extra_args += ["--remove-label", self.run_requested_label]
         named = display_ref(dict(item, slug=meta["slug"]))
         self._edit_body(item, body, meta, "--title", _Text(_clip(f"{named} {title}", 256)), *extra_args)
-        return self.get(ident)
+        saved = self.get(ident)
+        if claim_for is not None:
+            reservation_saved = saved and (saved.get("claim_for") or "") == claim_for
+            labels_saved = not claim_for or (saved and saved.get("no_auto_drain") and not saved.get("run_requested"))
+            if not reservation_saved or not labels_saved:
+                raise GitHubBackendError(f"{item['ref']} reservation could not be verified; recheck with wt find")
+        return saved
 
     def peek_next(
         self,

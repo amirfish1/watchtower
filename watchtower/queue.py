@@ -3502,6 +3502,8 @@ def update(ident: Any, **fields: Any) -> Optional[Dict[str, Any]]:
                 saved = backend.get(ident)
             _supersede_outbox(ident)
         return saved
+    if "claim_for" in fields:
+        raise ValueError("--claim-for is only supported for GitHub-backed queues")
     dependency_wait = bool(fields.pop("_dependency_wait", False))
     ALLOWED = frozenset({
         "item_type", "type", "readiness", "priority", "value", "confidence",

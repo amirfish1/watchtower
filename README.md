@@ -386,6 +386,15 @@ policy for other tickets. Dependencies, readiness, planning gates, model
 requirements and worker capacity still apply, and a new worker needs time to
 start. `--run` cannot be combined with `--claim` or `--group-parent`.
 
+For a coordinator-only GitHub ticket, use `wt edit MYAPP-123 --claim-for
+SESSION_UUID` with the coordinator's full session ID. This withdraws any
+pending run request, applies `watchtower:no-auto-drain`, and leaves the
+reservation in place across claim release and lease recovery. From the named
+session, run `wt claim -q MYAPP MYAPP-123` to claim it directly. The normal
+dependency and planning checks still apply. To return the ticket to the pool,
+run `wt edit MYAPP-123 --claim-for ''`, then `wt run MYAPP-123` or remove the
+`watchtower:no-auto-drain` label if the queue should pick it up automatically.
+
 On a public repo anyone can file an issue, so set `--auto-drain-from
 maintainers` before turning drain on. Workers then start only issues filed by a
 repo owner, member or collaborator, or issues where such a person put the

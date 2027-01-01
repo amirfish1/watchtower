@@ -949,6 +949,8 @@ def cmd_find(args: argparse.Namespace) -> int:
     if worker:
         you = " (you)" if item_with_timeline.get("claimed_by_you") else ""
         print(f"  claimed_by: {worker}{you}")
+    if item.get("claim_for"):
+        print(f"  claim_for: {item['claim_for']} (explicit claim by ref)")
     closed_by = q.with_machine(item.get("closed_by"), item.get("closed_machine"))
     if closed_by:
         you = " (you)" if item_with_timeline.get("closed_by_you") else ""
@@ -1044,7 +1046,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "title", "slug", "note", "text", "url", "type", "readiness", "priority",
         "value", "confidence", "model_floor", "planner_model", "verifier_model",
         "selector", "screenshot_path", "repo_path", "accept", "placement",
-        "depth", "budget_min", "client_id",
+        "depth", "budget_min", "client_id", "claim_for",
     ):
         value = getattr(args, name, None)
         if value is not None:
@@ -1078,7 +1080,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
             "--title/--slug/--note/--text/--url/--type/--readiness/--priority/"
             "--value/--confidence/--model-floor/--selector/"
             "--screenshot-path/--repo-path/--queue/--after/--after-close/--clear-after/--gate/--clear-gates/--accept/"
-            "--depth/--budget-min/--client-id/--subscribe/--no-subscribe",
+            "--depth/--budget-min/--client-id/--claim-for/--subscribe/--no-subscribe",
             file=sys.stderr,
         )
         return 1
@@ -8347,6 +8349,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("edit")
     s.add_argument("--client-id", default=None, help="opaque client correlation identifier (exact match)")
+    s.add_argument("--claim-for", default=None, metavar="SESSION_UUID",
+                   help="reserve a GitHub-backed ticket for an explicit claim by this session; empty clears")
     s.add_argument("ref", help="ticket ref (e.g. WT-48) or bare number")
     s.add_argument("--title", default=None)
     s.add_argument("--slug", default=None, help="short ticket name (up to four words / 30 characters)")

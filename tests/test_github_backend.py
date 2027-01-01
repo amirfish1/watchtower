@@ -2091,6 +2091,66 @@ def test_github_backend_refuses_direct_claim_until_a_run_is_requested(tmp_path, 
     assert claimed["status"] == "in_progress"
 
 
+def test_github_coordinator_reservation_survives_legacy_lease_recovery(tmp_path, monkeypatch):
+    state = _install_fake_gh(tmp_path, monkeypatch)
+    config, q = _reload_isolated(tmp_path, monkeypatch)
+    from watchtower import liveness as lv
+    from watchtower.cli import main
+
+    config.set_backend("GHI", "github")
+    config.set_github_repo("GHI", "test-owner/test-repo")
+    _drainable(config)
+    _write_fake_issues(state, [_fake_issue(1, "Coordinator only", labels=["watchtower:play"])])
+    ref = "GHI-1"
+    coordinator = "a1d16cf8-5ca7-4d35-92bd-9871d3426245"
+    backend = q._github_backend_for_project("GHI")
+    legacy = q.claim_by_ref(ref, "builder")
+    assert not legacy.get("claim_proc")
+    assert main(["edit", ref, "--claim-for", "a1d16cf8"]) == 1
+    assert main(["edit", ref, "--claim-for", coordinator]) == 0
+    reserved = q.get(ref)
+    assert reserved["claimed_by"] == "builder"
+    assert reserved["claim_for"] == coordinator
+    assert reserved["no_auto_drain"] and not reserved["run_requested"]
+
+    # An older client or GitHub's label picker can reintroduce play.
+    backend._run(["issue", "edit", "1", *backend._repo_args(), "--add-label", "watchtower:play"])
+    current = q.get(ref)
+    monkeypatch.setattr(lv, "_store_activity", lambda item: 0)
+    monkeypatch.setattr(lv, "_file_activity", lambda item, ctx: 0)
+    monkeypatch.setattr(lv.ResolverContext, "ps", lambda ctx: [])
+    monkeypatch.setattr(lv, "claim_owner", lambda item, ctx: lv.Verdict("unproven", "", "legacy", None))
+    reopened = q.recover_claim(ref, expect=lv._expect(current, {ref: current}),
+                               action="reopen", reason="legacy claim lease expired")
+    assert reopened["status"] == "open"
+    assert reopened["claim_for"] == coordinator
+    assert reopened["no_auto_drain"] and not reopened["run_requested"]
+
+    backend._run(["issue", "edit", "1", *backend._repo_args(), "--add-label", "watchtower:play"])
+    assert q.count_claimable(project="GHI") == q.count_manual_eligible(project="GHI") == 0
+    assert q.claim_next("other", project="GHI") is None
+    assert q.claim_next("coordinator", project="GHI", session_uuid=coordinator) is None
+    with pytest.raises(ValueError, match="reserved for session"):
+        q.mark_runnable(ref)
+    with pytest.raises(ValueError, match="reserved for session"):
+        q.claim_by_ref(ref, coordinator)  # A worker label is not a session ID.
+    assert q.claim_by_ref(ref, "coordinator", session_uuid=coordinator)["claimed_by"] == "coordinator"
+
+    assert q.release(ref, session_id="coordinator")["claim_for"] == coordinator
+    wait = {"commit": "a" * 40, "target": "github:test-owner/test-repo:Production", "live_check": True}
+    assert backend.await_release(ref, session_id="coordinator", wait=wait)["status"] == "awaiting_release"
+    event = {"wait": wait, "build": "b" * 40}
+    observed = backend.update_status(ref, "open", require_status="awaiting_release", release_expect=wait,
+                                     extras={"release_event": event, "run_requested": True})
+    assert observed["release_event"] == event
+    assert observed["claim_for"] == coordinator and not observed["run_requested"]
+
+    assert main(["edit", ref, "--claim-for", ""]) == 0
+    assert not q.get(ref).get("claim_for")
+    assert q.mark_runnable(ref)["run_requested"]
+    assert q.claim_next("other", project="GHI")["ref"] == ref
+
+
 @pytest.mark.parametrize("requested", [False, True])
 def test_input_wait_is_never_claimable_before_an_answer(tmp_path, monkeypatch, requested):
     state = _install_fake_gh(tmp_path, monkeypatch)
