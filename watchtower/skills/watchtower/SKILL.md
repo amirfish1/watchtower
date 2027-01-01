@@ -62,6 +62,7 @@ A queue is "stuck" when it has open tickets and none has closed in the last
 wt ls -q WT --json                          # tickets in one queue (needs -q)
 wt add -q WT --title "..." --type bug       # file a ticket
 wt claim -q WT --worker <id> --type bug --json   # claim the next open one
+wt claim -q WT <ref> --agent <name> --json        # you are a subagent: claim as yourself, then use claimed_by as --worker
 wt close <ref> --worker <id> --commit <sha> --summary "..."  # code change
 wt close <ref> --worker <id> --no-code --summary "..."       # no code changed
 wt reopen <ref> --reason "..."               # reopen a closed ticket back to open

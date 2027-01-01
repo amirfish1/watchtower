@@ -1166,3 +1166,24 @@ on stale list entries.
 3. Add `module.function` to `VERIFIED_SENDERS`. A new purpose needs a handler,
    and if it moves an answer, a declared edge with `sweep_deliveries` as its
    caller.
+
+## Agents inside one session (WT-219)
+
+Subagents run with their parent's environment, including its session ID, and the
+harness gives `wt` nothing that tells them apart. An agent that wants its own
+ticket says who it is:
+
+```bash
+wt claim -q MYAPP MYAPP-12 --agent reviewer --json    # claimed_by: agent-reviewer-<session tail>
+wt close MYAPP-12 --worker agent-reviewer-<session tail> --summary "..." --commit <SHA>
+```
+
+- Use one fixed name per agent. Pass the returned `claimed_by` as `--worker` to
+  every later command.
+- Each named agent holds at most one ticket per queue. It cannot close or block a
+  sibling's ticket. The parent session still can close one.
+- The claim records the parent's session ID, so it stays while that session is
+  alive, even if the agent itself has finished. After the session ends it is
+  released by the ordinary stall window (30 minutes idle).
+- The name is declared, not verified. Taking a second name to hold a second ticket
+  breaks the one-ticket rule.

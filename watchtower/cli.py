@@ -310,10 +310,14 @@ def _mark_self(item: dict, worker: str, session: str) -> dict:
     worker id or session id. Close events record only a worker id, so once
     the claim is established as yours (e.g. via session id), any event by
     that same claimed worker id is also yours — worker ids are per-run,
-    never shared between live processes.
+    never shared between live processes. A caller named as one agent of the
+    session (`wt claim --agent`) matches by worker id only: the session id is
+    its siblings' too (WT-219).
     """
     if not worker and not session:
         return item
+    if q.is_session_agent(worker, session):
+        session = ""
 
     def mine(w: Any, s: Any = None) -> bool:
         return bool(
@@ -1447,6 +1451,12 @@ def cmd_claim(args: argparse.Namespace) -> int:
     )
     codex_thread_id = os.environ.get("CODEX_THREAD_ID", "").strip()
     claude_session_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
+    if getattr(args, "agent", ""):
+        try:
+            worker = q.agent_worker_id(args.agent, session_uuid)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
     continuation = (
         ("codex", codex_thread_id)
         if codex_thread_id
@@ -8447,7 +8457,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("-q", "--queue", required=True)
     s.add_argument("ref", nargs="?", default="",
                    help="claim a specific ticket by ref (e.g. CCC-42); omit to claim next")
-    s.add_argument("--worker", default="")
+    who = s.add_mutually_exclusive_group()
+    who.add_argument("--worker", default="")
+    who.add_argument("--agent", default="", metavar="NAME",
+                     help="claim as one named agent inside this session, so agents sharing a "
+                          "session can each hold a ticket; keep one fixed name per agent, and "
+                          "pass the printed worker id as --worker to close/block/comment")
     s.add_argument("--oldest", action="store_true",
                    help="FIFO: claim oldest ticket regardless of priority")
     s.add_argument("--type", action="append", default=None,

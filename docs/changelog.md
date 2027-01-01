@@ -1,5 +1,14 @@
 # Changelog
 
+## 2027-01-01 — agents in one session can each claim a ticket (WT-219)
+
+- Agents started inside one session share its session ID, so one agent's claim
+  refused all its siblings. `wt claim --agent NAME` claims as a named agent of the
+  session. Each agent still holds one ticket, and its claim lasts as long as the
+  parent session does. See
+  [worker lifecycle](worker-lifecycle.md#agents-inside-one-session-wt-219).
+- Plain `--worker` claims are unchanged: one ticket per session.
+
 ## 2026-12-27 — workers find `~/.local/bin` whoever starts them
 
 - A worker started by a service with a narrow PATH (the EVE gateway filing a

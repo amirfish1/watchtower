@@ -4471,6 +4471,11 @@ def _claim_by_ref_locked(ref: str, session_id: str, session_uuid: str) -> Option
 
     backend = _github_backend_for_project(_project_from_ident(ref))
     if backend is not None:
+        if is_session_agent(session_id, session_uuid):   # WT-219
+            held = [h for h in _reverify_held_claims(worker_active_claims(
+                session_id, _project_from_ident(ref))) if not h.get("sent_back")]
+            if held:
+                _raise_claim_refused(held, session_id)
         item = backend.claim_by_ref(ref, session_id, session_uuid=session_uuid)
         if item:
             _log("CLAIM", f"{item.get('ref', '?')} by {session_id[:16]} — {item.get('title') or item.get('note', '')[:60]}", queue=item.get('project', ''))
@@ -9242,6 +9247,49 @@ def _iso_ts(value: Any) -> float:
         return 0.0
 
 
+# --- Agents inside one session (WT-219) ---------------------------------------
+# Subagents run in their parent's process environment, so they all carry its
+# session id and nothing tells them apart. `wt claim --agent NAME` gives each a
+# worker id tied to that session. Such a claim keeps the session id, so its
+# liveness is the parent session's, but the session match below never makes one
+# agent the holder of another's ticket.
+_AGENT_NAME_RE = _re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")
+
+
+def _session_tail(session_id: Any) -> str:
+    # The tail, not the head: Codex ids (uuid v7) started close together share
+    # their leading digits.
+    return str(session_id or "").replace("-", "").lower()[-12:]
+
+
+def agent_worker_id(name: str, session_id: str) -> str:
+    """The worker id of agent ``name`` inside ``session_id``."""
+    name = str(name or "").strip()
+    if not _AGENT_NAME_RE.fullmatch(name):
+        raise ValueError("--agent needs a short name: letters, digits, '.', '_' or '-' (max 40)")
+    if not _coerce_session_uuid(session_id):
+        raise ValueError("--agent names an agent inside a session, and no session id was "
+                         "found in the environment; use --worker instead")
+    return f"agent-{name.lower()}-{_session_tail(session_id)}"
+
+
+def is_session_agent(worker_id: Any, session_id: Any) -> bool:
+    """True when ``worker_id`` is an ``agent_worker_id`` of ``session_id``."""
+    tail = _session_tail(session_id)
+    return bool(tail) and str(worker_id or "").startswith("agent-") \
+        and str(worker_id).endswith(f"-{tail}")
+
+
+def _same_claimer(holder: Any, holder_session: Any, worker_id: str, session_id: str) -> bool:
+    """Is the claim (``holder``, ``holder_session``) this caller's? Same worker
+    id, or same session with neither side being a named agent of it."""
+    if worker_id and str(holder or "") == worker_id:
+        return True
+    return bool(session_id and str(holder_session or "") == session_id
+                and not is_session_agent(holder, session_id)
+                and not is_session_agent(worker_id, session_id))
+
+
 def _raise_claim_refused(held: List[Dict[str, Any]], session_id: str,
                          sent_back: Optional[Dict[str, Any]] = None) -> None:
     refs = ", ".join(str(it.get("ref") or "?") for it in held)
@@ -9251,6 +9299,11 @@ def _raise_claim_refused(held: List[Dict[str, Any]], session_id: str,
         sb_tail = (f"\nthen fix {sent_back.get('ref')} (sent back "
                    f"{_age_min((sent_back.get('sent_back') or {}).get('at'))}m ago) "
                    "before anything new")
+    holder = str(held[0].get("claimed_by") or "")
+    if holder and holder != session_id:   # refused on the session match alone
+        sb_tail += (f"\n{ref0} is held by {holder} in this same session. If that is a "
+                    "different agent from you, claim as yourself: "
+                    "wt claim ... --agent <your-name> (one fixed name per agent)")
     raise ValueError(
         f"claim refused: you still hold {refs} in_progress on this queue. "
         "Committing a fix does not finish a ticket -- record its outcome "
@@ -9265,15 +9318,16 @@ def _raise_claim_refused(held: List[Dict[str, Any]], session_id: str,
 def _held_unlocked(items: List[Dict[str, Any]], worker_id: str, session_id: str = "",
                    project: Optional[str] = None) -> List[Dict[str, Any]]:
     """Active (non-blocked) in_progress claims held by this worker id or
-    session, evaluated on the in-lock item list."""
+    session (named agents of one session are separate holders, WT-219),
+    evaluated on the in-lock item list."""
     out = []
     for it in items:
         if it.get("status") != "in_progress" or it.get("needs_input"):
             continue
         if project and it.get("project") != project:
             continue
-        if ((worker_id and str(it.get("claimed_by") or "") == worker_id)
-                or (session_id and str(it.get("claimed_session_id") or "") == session_id)):
+        if _same_claimer(it.get("claimed_by"), it.get("claimed_session_id"),
+                         worker_id, session_id):
             out.append(it)
     return out
 
@@ -9303,9 +9357,8 @@ def _sent_back_held_unlocked(items: List[Dict[str, Any]], worker_id: str,
             continue
         if project and it.get("project") != project:
             continue
-        if ((worker_id and str(it.get("claimed_by") or "") == worker_id)
-                or (session_id and (str(it.get("claimed_session_id") or "") == session_id
-                                    or str(sb.get("session_id") or "") == session_id))):
+        if any(_same_claimer(it.get("claimed_by"), sid, worker_id, session_id)
+               for sid in (it.get("claimed_session_id"), sb.get("session_id"))):
             out.append(it)
     out.sort(key=lambda it: _iso_ts((it.get("sent_back") or {}).get("at")))
     return out
@@ -9483,7 +9536,9 @@ def _close_owner_guard_unlocked(it: Dict[str, Any], ident: Any, owner: str,
     # `wt find` marks a claim as yours by worker id OR session id; honour the
     # same session match here so a legacy claim made under another worker label
     # in the caller's own session is closable without --force (OPS-1329).
-    same_session = bool(real_sid and str(it.get("claimed_session_id") or "") == real_sid)
+    # A named agent acts only for itself (WT-219).
+    same_session = bool(real_sid and str(it.get("claimed_session_id") or "") == real_sid
+                        and not is_session_agent(owner, real_sid))
     if (status == "in_progress" and it.get("claimed_by")
             and str(it.get("claimed_by")) != owner and not same_session):
         raise ValueError(
