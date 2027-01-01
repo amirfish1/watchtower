@@ -805,6 +805,10 @@ def _owner_replied(data, ticket, _request, route):
             continue
         if (row.get("ticketRef") or "").split(":")[0] != ref:
             continue
+        # The gateway annotates word overlap for review even when the owner
+        # answered a different ticket. Preserve pre-basis ledger entries.
+        if "basis" in row and row["basis"] not in ("ref", "question", "quote", "current"):
+            continue
         text = row.get("text")
         if not isinstance(text, str) or not text.strip():
             continue

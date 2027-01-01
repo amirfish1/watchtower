@@ -1324,8 +1324,16 @@ def test_eve_reblocked_owner_match_needs_new_evidence(wt, tmp_path):
     with pytest.raises(ValueError, match="missing confirmed final customer delivery"):
         q.close(ref)
     assert q.get(ref)["status"] != "closed"
+    # A later message about a separate request in the same group can share
+    # enough words to get linked. It is a lead, not an answer to this wait.
     with log.open("a") as stream:
-        stream.write(json.dumps(dict(row, at="2099-01-01T10:03:00Z", text="I handled the fee list")) + "\n")
+        stream.write(json.dumps(dict(row, at="2099-01-01T10:02:30Z", basis="words",
+                                     text="Build the monthly challenge for this studio only")) + "\n")
+    assert close_basis(q._db_path(), q.get(ref)) == ""
+    with pytest.raises(ValueError, match="missing confirmed final customer delivery"):
+        q.close(ref)
+    with log.open("a") as stream:
+        stream.write(json.dumps(dict(row, at="2099-01-01T10:03:00Z", basis="question", text="I handled the fee list")) + "\n")
     assert close_basis(q._db_path(), q.get(ref)) == "owner-handled"
 
 
