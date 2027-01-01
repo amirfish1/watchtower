@@ -698,6 +698,24 @@ def _owner_replied(data, ticket, _request, route):
     tenant = ticket["client_id"]
     ref = ticket["ref"]
     since = _since(ticket, data, transport, chat, honor_handoff=True)
+    # Eve's automatic answer asks the holder to verify a possible match.
+    # If the holder asks the owner again, the old match cannot settle that
+    # new question. Keep this boundary local to the inferred reply ledger:
+    # explicit receipts and later direct settlements have their own rules.
+    checking_match = False
+    for event in ticket.get("history") or []:
+        if not isinstance(event, dict):
+            continue
+        if event.get("event") == "answer":
+            by = event.get("by")
+            checking_match = isinstance(by, dict) and by.get("worker") == "eve-client-reply"
+        elif (checking_match and event.get("event") == "block" and _kind(event) == "worker"
+              and event.get("kind") == "input" and event.get("wait_on") == "owner"):
+            boundary = _timestamp_ms(event.get("at"))
+            if boundary is None:
+                return False
+            since = max(since, boundary)
+            checking_match = False
     for row in _rows(path):
         if (row.get("tenantId") != tenant or row.get("chatId") != chat
                 or row.get("transport") != transport):

@@ -1295,6 +1295,40 @@ def test_eve_owner_reply_log_unlocks_owner_handled_close_only_for_matched_ticket
     assert q.close(reopened_ref)["status"] == "closed"
 
 
+def test_eve_reblocked_owner_match_needs_new_evidence(wt, tmp_path):
+    from watchtower.eve_delivery import close_basis
+
+    q = wt.q
+    history = [
+        dict(event="answer", by=dict(kind="human", worker="eve-client-reply"),
+             at="2099-01-01T10:00:10Z", text="Owner replied directly in whatsapp chat:\nClass fixed"),
+        dict(event="reopen", by=dict(kind="system"), at="2099-01-01T10:01:00Z"),
+        dict(event="block", kind="input", wait_on="owner", by=dict(kind="worker"),
+             at="2099-01-01T10:02:00Z", question="Which channel for the fee list?"),
+        dict(event="park", by=dict(kind="worker"), at="2099-01-01T10:02:01Z"),
+    ]
+    ref, _ = _eve_fixture(q, tmp_path, title="Review fee list", history=history)
+    row = dict(tenantId="sample", chatId="group", transport="whatsapp", ticketRef=ref,
+               at="2099-01-01T10:00:00Z", text="Class fixed")
+    log = tmp_path / "owner-replies.jsonl"
+    log.write_text(json.dumps(row) + "\n")
+    item = q.get(ref)
+    # A system reopen alone doesn't dispute a reply. A new explicit wait does.
+    assert close_basis(q._db_path(), dict(item, history=history[:2])) == "owner-handled"
+    assert close_basis(q._db_path(), item) == ""
+    unrelated = [*history[:2], dict(history[2], wait_on="external")]
+    assert close_basis(q._db_path(), dict(item, history=unrelated)) == "owner-handled"
+    explicit = [*history, dict(event="answer", by=dict(kind="human"),
+                               text="Settle privately. Do not send.", at="2099-01-01T10:04:00Z")]
+    assert close_basis(q._db_path(), dict(item, history=explicit)) == "private"
+    with pytest.raises(ValueError, match="missing confirmed final customer delivery"):
+        q.close(ref)
+    assert q.get(ref)["status"] != "closed"
+    with log.open("a") as stream:
+        stream.write(json.dumps(dict(row, at="2099-01-01T10:03:00Z", text="I handled the fee list")) + "\n")
+    assert close_basis(q._db_path(), q.get(ref)) == "owner-handled"
+
+
 def test_eve_cited_team_message_closes_owner_handled(wt, tmp_path):
     """INTAKE-135: a direct team reply Eve did not link can be credited by message id."""
     import hashlib
