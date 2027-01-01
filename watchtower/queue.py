@@ -11356,12 +11356,35 @@ def direct_human_terminal() -> bool:
     ))
 
 
-def authorize_private(ref: str, snapshot: dict, reason: str, *, link: Optional[dict] = None) -> None:
-    """Record a local decision without answering, closing or dispatching."""
+def private_wait_ready(item: dict, link: dict) -> bool:
+    """Only a parked, local owner question. Linked builds depend on a prior answer."""
+    wait = current_wait(item) or {}
+    question = str(item.get("block_question") or "").strip().partition("\n")[0]
+    ref = _re.escape(item["ref"])
+    if not _re.fullmatch(
+            rf"(?:\[Q\d+:[a-z0-9-]+\] )?(?:Will you authorize|Authorize) private "
+            rf"(?:closure|completion) of {ref}(?: for the cancelled visit| without sending a reply)?\?",
+            question):
+        return False
+    if (item.get("answer_dispatch") or {}).get("state") in ("pending", "dispatching"):
+        return False
+    return bool(item.get("status") == PARKED_STATUS and item.get("parked")
+                and item.get("block_kind") == "input" and item.get("block_question")
+                and wait.get("on") == "owner" and wait.get("revision")
+                and not item.get("pending_answer") and "original" not in link
+                and not supervision_owns(item) and not group_role(item)
+                and not _plan_active_unlocked(item) and not item.get("pipeline_foreign"))
+
+
+def authorize_private(ref: str, snapshot: dict, reason: str, *, link: Optional[dict] = None,
+                      answer_wait: bool = False) -> None:
+    """Record a local decision. Optionally answer that exact wait in the same write."""
     from . import eve_delivery
     if not direct_human_terminal():
         raise ValueError("Requires a direct human terminal outside an agent session.")
-    with _FileLock(_lock_path()):
+    with _FileLock(_lock_path()) as lock:
+        if lock._fh is None:
+            raise ValueError("Private review requires the store lock.")
         data = _load_ticket_unlocked(ref, strict=True)
         item = next((i for i in data["items"] if i.get("ref") == ref), None)
         policy = _db_path().with_suffix(".eve-delivery.json")
@@ -11371,8 +11394,26 @@ def authorize_private(ref: str, snapshot: dict, reason: str, *, link: Optional[d
                 or eve_delivery.internal_review(policy, item) != (link or {})):
             raise ValueError("Ticket changed or ineligible. Review it again.")
         now = _now_iso()
+        if answer_wait:
+            from . import answer_dispatch
+            if (not private_wait_ready(item, link or {})
+                    or any(item.get(k) != snapshot.get(k) for k in
+                           ("needs_input", "wait", "blocked_at", "block_question", "parked"))):
+                raise ValueError("Owner wait changed or ineligible. Review it again.")
+            # Later answers invalidate private approval. Record the human's
+            # explicit decision first, without routing the private evidence.
+            text = ("Private review approved for this ticket only. Verify the current "
+                    "close basis before closing. No changes or outreach authorized. "
+                    "A comment, answer, block, edit or reopen invalidates this approval.")
+            item.update(needs_input=False, answered_at=now)
+            _append_history(item, "answer", by=_by("human"), at=now, text=text)
         _append_history(item, "authorize_private", by=_by("human"), at=now,
                         text=reason.strip(), scope=eve_delivery.internal_scope(item), link=link or {})
+        if answer_wait:
+            if eve_delivery.close_basis(_db_path(), item) != "internal-private":
+                raise ValueError("Private evidence changed. Review it again.")
+            _write_pending_answer_unlocked(item, text, now, by_kind="human")
+            answer_dispatch.record(item, text, "", "human", {})
         item["updated_at"] = now
         _save_unlocked(data)
 

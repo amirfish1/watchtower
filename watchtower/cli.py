@@ -4256,14 +4256,33 @@ def cmd_answer_receipt(args: argparse.Namespace) -> int:
 
 
 def cmd_authorize_private(args: argparse.Namespace) -> int:
+    result = 0
+    for ref in dict.fromkeys(map(canonical_ref, args.ref)):
+        try:
+            code = _review_private(ref, args.check, args.answer_wait)
+        except (ValueError, OSError) as exc:
+            print(f"{ref}: {exc}", file=sys.stderr)
+            code = 1
+        if code:
+            result = code
+            if not args.check:
+                print(f"Stopped at {ref}. Earlier confirmations remain recorded.", file=sys.stderr)
+                break
+    return result
+
+
+def _review_private(ref: str, check: bool, answer_wait: bool) -> int:
     from . import eve_delivery
-    item = q.get(args.ref)
+    item = q.get(ref)
     policy = q._db_path().with_suffix(".eve-delivery.json")
     if (not item or item.get("status") == "closed" or not policy.exists()
             or (link := eve_delivery.internal_review(policy, item)) is None):
-        print("Ineligible for internal private resolution.", file=sys.stderr)
+        print(f"Ineligible for internal private resolution. {ref}", file=sys.stderr)
         return 1
     ref = item["ref"]
+    if answer_wait and not q.private_wait_ready(item, link):
+        print(f"{ref} has no eligible parked owner question.", file=sys.stderr)
+        return 1
     print(f"{ref} {item['client_id']} {item['title']!r}\n{item['text']!r}")
     if "lookup" in link:
         print(f"Private lookup {link['lookup']}. Verify evidence and later instructions. No changes or outreach.")
@@ -4274,7 +4293,10 @@ def cmd_authorize_private(args: argparse.Namespace) -> int:
         print(f"Earlier reply for {link['original']} ({link['request']}), message {link['message']}.")
         print("Verify the quoted result and the no-send scope:", next(
             h["text"] for h in reversed(item["history"]) if h.get("event") == "answer"))
-    if args.check:
+    if answer_wait:
+        print(f"Owner question for {ref}: {item['block_question']!r}")
+        print("Confirming answers this wait and queues worker verification. No customer contact.")
+    if check:
         print("Eligible for review. Current close basis:",
               eve_delivery.close_basis(q._db_path(), item) or "none")
         return 0
@@ -4288,11 +4310,13 @@ def cmd_authorize_private(args: argparse.Namespace) -> int:
             phrase = f"{ref} {link['lookup']} private evidence verified, no changes or outreach"
         elif link:
             phrase = f"{ref} internal build only, {link['original']} answered, no outreach"
+        if answer_wait:
+            phrase += ", answer this wait"
         if not reason or input(f"Confirm private resolution by typing '{phrase}': ") != phrase:
             return 1
     except EOFError:
         return 1
-    q.authorize_private(ref, item, reason, link=link)
+    q.authorize_private(ref, item, reason, link=link, answer_wait=answer_wait)
     print("Private resolution authorized. The holder must still close the ticket.")
     return 0
 
@@ -9048,7 +9072,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_answer_receipt)
 
     s = sub.add_parser("authorize-private", help="human approval for resolved internal tracking, linked builds or private lookups")
-    s.add_argument("ref")
+    s.add_argument("ref", nargs="+", help="review in order, confirm each separately")
+    s.add_argument("--answer-wait", action="store_true",
+                   help="also answer the displayed parked owner question and queue verification")
     s.add_argument("--check", action="store_true", help="read-only eligibility and current basis")
     s.set_defaults(func=cmd_authorize_private)
 

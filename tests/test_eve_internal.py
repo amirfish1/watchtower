@@ -252,3 +252,112 @@ def test_lookup_rejects_spoofs_and_conflicting_intake(lookup):
     (root / "intake-seeds").mkdir()
     (root / "intake-seeds/sample.json").write_text(json.dumps(dict(requests=[other])))
     assert eve.internal_review(policy, t) is None
+
+
+def park_private(q, ref):
+    q.block(ref, session_id="worker-test", question=f"Authorize private closure of {ref}?",
+            origin="worker", wait_on="owner")
+    assert q.get(ref)["status"] == q.PARKED_STATUS
+
+
+def test_answer_wait_private_atomic(tracking, run_cli, monkeypatch):
+    q, ref, _ = tracking
+    park_private(q, ref)
+    assert run_cli("authorize-private", "--answer-wait", "--check", ref).code == 0
+    before = q.get(ref)
+    with monkeypatch.context() as m:
+        m.setenv("CODEX_THREAD_ID", "worker")
+        m.setattr("builtins.input", lambda prompt: pytest.fail("Agent prompted"))
+        assert run_cli("authorize-private", "--answer-wait", ref).code != 0
+    assert q.get(ref)["history"] == before["history"]
+    replies = iter(["Private cancellation proof.",
+                    ref + " internal only, no customer request, no outreach, answer this wait"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(replies))
+    result = run_cli("authorize-private", "--answer-wait", ref, ref.lower() + ":alias")
+    assert result.code == 0, result.output
+    item = q.get(ref)
+    assert [e["event"] for e in item["history"][-2:]] == ["answer", "authorize_private"]
+    assert not item["needs_input"] and item["status"] == q.PARKED_STATUS
+    assert item["answer_dispatch"]["state"] == "pending"
+    assert "cancellation proof" not in item["pending_answer"]["answer"]
+    assert eve.close_basis(q._db_path(), item) == "internal-private"
+    replay = run_cli("authorize-private", "--answer-wait", ref)
+    assert replay.code != 0 and "no eligible parked owner question" in replay.output
+    assert q.get(ref)["history"] == item["history"]
+    q.comment(ref, "Later instruction", by="human")
+    assert not eve.close_basis(q._db_path(), q.get(ref))
+
+
+def test_private_wait_refuses_changed_question(tracking):
+    q, ref, _ = tracking
+    park_private(q, ref)
+    snapshot = q.get(ref)
+    snapshot["block_question"] = "Not the current question"
+    with pytest.raises(ValueError, match="Owner wait changed"):
+        q.authorize_private(ref, snapshot, "evidence", answer_wait=True)
+    assert q.get(ref)["needs_input"]
+    assert not eve.close_basis(q._db_path(), q.get(ref))
+
+
+def test_each_private_wait_requires_own_confirmation(tracking, run_cli, monkeypatch):
+    q, ref, _ = tracking
+    second = q.enqueue(project="TEST", title="Second review", note="Second review",
+                       text="Coordinator session owns this; no worker needed. Check assignment.",
+                       client_id="sample", submitter="2cdb6244-4ff0-4521-b81a-829434c5d650")["ref"]
+    for current in (ref, second):
+        park_private(q, current)
+    phrase = ref + " internal only, no customer request, no outreach, answer this wait"
+    replies = iter(["Verified first.", phrase, "Second.", phrase])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(replies))
+    assert run_cli("authorize-private", "--answer-wait", ref, second).code != 0
+    assert eve.close_basis(q._db_path(), q.get(ref)) == "internal-private"
+    assert q.get(second)["needs_input"]
+    assert not eve.close_basis(q._db_path(), q.get(second))
+
+
+def test_lookup_answer_wait_keeps_link_and_route(lookup, run_cli, monkeypatch):
+    q, ref, _, _ = lookup
+    park_private(q, ref)
+    replies = iter(["Checked private result.",
+                    ref + " REQ-abcdef private evidence verified, no changes or outreach, answer this wait"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(replies))
+    result = run_cli("authorize-private", ref, "--answer-wait")
+    assert result.code == 0, result.output
+    item = q.get(ref)
+    assert item["history"][-1]["link"]["lookup"] == "REQ-abcdef"
+    assert item["answer_dispatch"]["text"] == item["pending_answer"]["answer"]
+    resumed = q.resume_claim(ref, item["pending_answer"]["gen"])
+    assert resumed and eve.close_basis(q._db_path(), resumed) == "internal-private"
+
+
+def test_private_answer_does_not_persist_if_final_check_fails(tracking, monkeypatch):
+    q, ref, _ = tracking
+    park_private(q, ref)
+    before = q.get(ref)
+    monkeypatch.setattr(eve, "close_basis", lambda *_: "")
+    with pytest.raises(ValueError, match="Private evidence changed"):
+        q.authorize_private(ref, before, "Checked", answer_wait=True)
+    assert q.get(ref) == before
+
+
+def test_private_answer_refuses_stale_revision_and_linked_build(tracking):
+    q, ref, _ = tracking
+    park_private(q, ref)
+    old = q.get(ref)
+    assert not q.private_wait_ready(old, {"original": "TEST-999"})
+    old["wait"]["revision"] = "superseded"
+    with pytest.raises(ValueError, match="Owner wait changed"):
+        q.authorize_private(ref, old, "Evidence", answer_wait=True)
+    assert q.get(ref)["needs_input"]
+
+
+def test_private_answer_ignores_other_decisions_and_inflight_dispatch(tracking):
+    q, ref, _ = tracking
+    park_private(q, ref)
+    item = q.get(ref)
+    assert q.private_wait_ready(item, {})
+    for state in ("pending", "dispatching"):
+        assert not q.private_wait_ready(dict(item, answer_dispatch={"state": state}), {})
+    for question in ("Send a message?", "Authorize private closure of TEST-999?",
+                     f"Authorize private closure of {ref} or contact staff?"):
+        assert not q.private_wait_ready(dict(item, block_question=question), {})

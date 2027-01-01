@@ -16,8 +16,9 @@ request or promised follow-up. Keep all outbound holds in place.
 3. The holder checks again for `internal-private`, then uses ordinary
    `wt close` with their worker ID, a summary of the verified resolution and
    `--no-code` for tracking alone. If approval is missing, use the normal
-   owner decision workflow. Resolve any existing wait separately before
-   approval. A later answer, comment, block, edit or reopen requires review
+   owner decision workflow. Resolve any existing wait before approval or
+   use the combined terminal flow below. A later answer, comment, block,
+   edit or reopen requires review
    again. A new intake restores ordinary customer delivery checks.
 
 This path requires the original local coordinator filing, the coordinator
@@ -27,6 +28,27 @@ tenant and content. Comments, answer attribution flags and force closes cannot
 grant it. Like other local decisions this trusts the host and store. Terminal
 and agent environment checks prevent ordinary worker use and do not authenticate
 someone with unrestricted access to the same operating system account.
+
+## Review several parked owner questions
+
+For internal tracking and private lookups, check the proposed set first.
+
+```sh
+wt authorize-private --answer-wait --check GUT-408 GUT-521 GUT-538
+```
+
+Only the owner in a personal terminal can repeat this without `--check`.
+Include only tickets whose displayed owner question is about private
+completion. Review each question and its evidence independently. Each
+requires a new explanation and a ticket-specific typed confirmation. A
+blank answer stops the review. Earlier confirmed tickets stay recorded.
+
+For each confirmation the same store write answers that exact wait, records
+private authorization and queues worker verification. The worker receives a
+fixed no-outreach instruction. The evidence stays in local ticket history.
+No ticket is closed by the command. Recheck the basis after routing, including
+after a handoff that reopens a ticket. Linked builds still require the
+separate workflow below because they depend on an earlier answer.
 
 ## Internal build after a confirmed reply (WT-210)
 
