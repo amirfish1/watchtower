@@ -244,7 +244,12 @@ def observe(session_id, engine='', *, persist=True, transcript=None):
                     kind = p.get('type')
                     if kind == 'task_started':
                         out['state'] = 'busy'
+                        out['active_turn'] = p.get('turn_id')
+                        out['active_since'] = _epoch(ev.get('timestamp'))
                     elif kind in ('task_complete', 'task_completed'):
+                        matching = p.get('turn_id') and p['turn_id'] == out.get('active_turn')
+                        out['turn_started_at'] = out.get('active_since', 0) if matching else 0
+                        out['turn_finished_at'] = _epoch(ev.get('timestamp'))
                         out.update(state='idle', completed_turn=str(p.get('turn_id') or hashlib.sha256(line).hexdigest()),
                                    footer=footer(p.get('last_agent_message') or pending))
                     elif kind in ('turn_aborted', 'error'):

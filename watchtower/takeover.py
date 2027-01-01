@@ -500,6 +500,21 @@ def _update(ref, generation, fn):
         return copy.deepcopy(it)
 
 
+def _answered_turn(it, obs):
+    """An explicit worker block owns its turn. Never replay its pre-answer footer."""
+    if obs.get('engine') != 'codex' or obs.get('source') != 'native':
+        return False
+    start = obs.get('turn_started_at') or 0
+    end = obs.get('turn_finished_at') or 0
+    answered = observations._epoch(it.get('answered_at'))
+    if not 0 < start <= end < answered:
+        return False
+    block = next((e for e in reversed(it.get('history', [])) if e.get('event') == 'block'), {})
+    by = block.get('by') or {}
+    return (by.get('kind') == 'worker' and by.get('session_id') == obs['session_id']
+            and start <= observations._epoch(block.get('at')) <= end)
+
+
 def _tick(it, obs, now):
     """Persist a transition before dispatch. Receipts never close a ticket."""
     s=it['supervision']
@@ -596,6 +611,8 @@ def _tick(it, obs, now):
     if fresh:
         s['processed_turn']=obs['completed_turn']
         f=obs.get('footer')
+        if f and not _no_user_step(f) and _answered_turn(it, obs):
+            f = None
         if _footer_wait(it, s, f, obs['completed_turn']):
             return
         if f:

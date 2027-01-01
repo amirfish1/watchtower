@@ -313,12 +313,13 @@ def test_native_incremental_codex(env,monkeypatch):
     root=o._roots()['codex']/'2026/10/31';root.mkdir(parents=True)
     p=root/f'rollout-{SID}.jsonl'
     events=[dict(type='session_meta',payload=dict(id=SID,cwd=str(env[0]))),
-            dict(type='event_msg',payload=dict(type='task_started',turn_id='a'))]
+            dict(timestamp='2026-10-31T10:00:00Z',type='event_msg',payload=dict(type='task_started',turn_id='a'))]
     p.write_text(''.join(json.dumps(e)+'\n' for e in events))
     assert o.observe(SID,'codex')['state']=='busy'
     with p.open('a') as f:
-        f.write(json.dumps(dict(type='event_msg',payload=dict(type='task_complete',turn_id='a',last_agent_message='done')))+'\n')
+        f.write(json.dumps(dict(timestamp='2026-10-31T10:02:00Z',type='event_msg',payload=dict(type='task_complete',turn_id='a',last_agent_message='done')))+'\n')
     a=o.observe(SID,'codex');assert a['completed_turn']=='a' and a['state']=='idle'
+    assert a['turn_finished_at'] - a['turn_started_at'] == 120
     original=Path.open
     def guarded(self,*args,**kwargs):
         assert self!=p,'unchanged native store reread'
@@ -1119,3 +1120,29 @@ def test_cancelled_supervision_holds_every_answer(env):
     q.answer(a['ticket'], 'Continue')
     held = t.status(SID)['supervision']['held_answer']
     assert held.splitlines() == ['Approve the release', 'Continue']
+
+
+@pytest.mark.parametrize('start,finish,author,blocked', [
+    (10, 30, SID, False),  # same turn explicitly blocked, then answered
+    (50, 60, SID, True),   # a later question can use identical wording
+    (10, 30, OTHER, True),
+    (10, 45, SID, True),   # a reply during the turn cannot settle its footer
+    (0, 0, SID, True),
+])
+def test_explicit_block_answer_before_unseen_footer(env, start, finish, author, blocked):
+    a = adopt(env)
+    item = q.get(a['ticket'])
+    s = item['supervision']
+    s['session']['engine'] = 'codex'
+    item['answered_at'] = '2026-12-28T05:55:40Z'
+    item['history'].append(dict(event='block', at='2026-12-28T05:55:20Z',
+                                by=dict(kind='worker', session_id=author)))
+    t.answer_unlocked(item, 'Keep local', item['answered_at'])
+    base = o._epoch('2026-12-28T05:55:00Z')
+    obs = dict(s['session'], source='native', state='idle', completed_turn='last',
+               activity_at=base+finish, turn_started_at=base+start if start else 0,
+               turn_finished_at=base+finish if finish else 0, footer=_footer('Local or hosted?'))
+    t._tick(item, obs, time.time())
+    assert item['needs_input'] is blocked
+    assert s['processed_turn'] == 'last'
+    assert s['intent']['kind'] == 'answer'
