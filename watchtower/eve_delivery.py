@@ -233,15 +233,19 @@ _LOOKUP = ("Check current records and report evidence privately. "
            "No changes or outreach authorized. Client question follows.\n")
 
 
-def _lookup_review(data, ticket, key):
-    """Match gateway/live-question.mjs against native Eve data, never prose alone."""
+def _pilot_filing(ticket):
     filed = (ticket.get("history") or [{}])[0]
-    if not (ticket.get("source") == filed.get("source") == "wt"
+    return (ticket.get("source") == filed.get("source") == "wt"
             and ticket.get("submitter_explicit") is True
             and ticket.get("submitter") == filed.get("submitter") == "site-agent-pilot"
             and filed.get("event") == "filed" and _kind(filed) == "system"
             and filed.get("project") == ticket.get("project")
-            and filed.get("at") == ticket.get("created_at")):
+            and filed.get("at") == ticket.get("created_at"))
+
+
+def _lookup_review(data, ticket, key):
+    """Match gateway/live-question.mjs against native Eve data, never prose alone."""
+    if not _pilot_filing(ticket):
         return None
 
     def matches(row):
@@ -481,6 +485,123 @@ def _worker_filed_receipt(data, ticket):
     return True
 
 
+def _hash_json(value):
+    raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _withdrawal_comment(ticket):
+    """Only a single unqualified follow-up in the original filing cycle."""
+    reply = claimant = None
+    for event in ticket.get("history", []):
+        name = event.get("event")
+        if name == "comment" and (event.get("by") or {}).get("worker") == "eve-client-reply":
+            if reply or _kind(event) != "human":
+                return None
+            body = event.get("text", "")
+            if not re.fullmatch(r"Client follow-up\n(?i:never mind\. i figured it out\.)", body):
+                return None
+            reply = event
+        elif name == "reopen" and _kind(event) == "system" and event.get("reason") == "waiting on ticket dependencies":
+            continue
+        elif name == "edit" and set(event.get("fields") or {}) <= {"blocked_by", "blocked_by_until_closed"}:
+            continue
+        elif name == "claim":
+            claimant = (event.get("by") or {}).get("worker")
+        elif name in ("filed", "filing_hint"):
+            continue
+        elif name == "comment":
+            # CLI progress comments can be labelled human with the claimant's worker ID.
+            worker = (event.get("by") or {}).get("worker", "")
+            if _kind(event) == "worker" or (worker and worker == claimant):
+                continue
+            return None
+        else:
+            return None
+    return reply
+
+
+def _withdrawn(data, ticket, request, route):
+    """Verify a silent WhatsApp handoff followed by the requester's own withdrawal."""
+    if route[0] != "whatsapp" or not (reply := _withdrawal_comment(ticket)):
+        return False
+    ref, tenant, chat = ticket["ref"], ticket["client_id"], route[1]
+    rid, key = request.get("id"), request.get("idempotencyKey")
+    details = request.get("details")
+    text = ticket.get("text") or ""
+    if not (request.get("transport") == "whatsapp" and request.get("chatId") == chat
+            and request.get("ticketRef") == ref and request.get("status") == "open"
+            and not request.get("fromTeam") and details and key and rid
+            and request.get("title") == ticket.get("title") == ticket.get("note")
+            and ("\n\nRequest\n" + details + "\n\n") in text and text.endswith("\n\nRequest: " + rid)
+            and _pilot_filing(ticket)):
+        return False
+
+    def matches(row):
+        return (row.get("id") == rid or row.get("idempotencyKey") == key
+                or (row.get("ticketRef") or "").split(":")[0] == ref)
+
+    if ([r for r in _rows(data / "requests.jsonl") if matches(r)] != [request]
+            or any(matches(r) for path in (data / "intake-seeds").glob("*.json")
+                   for r in json.loads(path.read_text())["requests"])):
+        return False
+    if not (data / "whatsapp-outbox.jsonl").is_file():
+        return False
+    acks = [r for r in _rows(data / "whatsapp-outbox.jsonl")
+            if ref == r.get("ticketRef") or ref in (r.get("ticketRefs") or [])
+            or ref in (r.get("handoffRefs") or [])]
+    if len(acks) != 1:
+        return False
+    ack = acks[0]
+    if not (ack.get("tenantId") == tenant and ack.get("chatId") == chat
+            and ack.get("ticketRefs") == ack.get("handoffRefs") == [ref]
+            and ack.get("silentAck") is True and ack.get("live") is False
+            and ack.get("handoff") == key.split(":")[0] and key.startswith("wrun_")):
+        return False
+
+    def read(path, sql, params):
+        if not path.is_file():
+            return []
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+            return db.execute(sql, params).fetchall()
+
+    filed = _ms(ticket["created_at"])
+    events = read(data / "whatsapp-seen.json.sqlite",
+                  "SELECT id, batch, received, tenant, phase FROM events WHERE chat=? AND received>=? "
+                  "ORDER BY received LIMIT 3", (chat, filed - 60000))
+    if len(events) != 2:
+        return False
+    original, cancel = events
+    at = _ms(reply["at"])
+    if not (original[2] <= filed <= _ms(request["createdAt"]) <= _ms(ack["at"]) < cancel[2]
+            <= at + 999 and at - cancel[2] <= 60000):
+        return False
+    # Eve durable-inbox single-message bursts and worker-notices routing key.
+    for event_id, batch, _, owner, phase in events:
+        if owner != tenant or phase != "done" or batch != _hash_json([event_id]):
+            return False
+    notice = _hash_json([ref, tenant, "whatsapp", chat, "burst:" + cancel[1]])
+    if not read(data / "worker-notices.sqlite",
+                "SELECT 1 FROM notices WHERE id=? AND ref=? AND state='wt_accepted' AND created BETWEEN ? AND ?",
+                (notice, ref, at, at + 60000)):
+        return False
+
+    # The seen ledger discards bodies. Independently check the bridge archive,
+    # including newer messages that the gateway may not have processed yet.
+    messages = read(Path.home() / ".local/share/becky-whatsapp/conversations.sqlite3",
+                    "SELECT message_id, ts, sender_id, body, kind, source, from_me FROM messages "
+                    "WHERE chat_id=? AND ts>=? AND NOT (kind IS 'reactionMessage' AND body='') "
+                    "ORDER BY ts LIMIT 3", (chat, (original[2] - 5000) / 1000))
+    if len(messages) != 2:
+        return False
+    for event, (mid, ts, sender, body, kind, source, mine) in zip(events, messages):
+        if not (json.loads(event[0]) == [chat, mid] and abs(ts * 1000 - event[2]) <= 5000
+                and sender and sender == messages[0][2] and body and kind == "conversation"
+                and source == "gcp-live" and mine == 0):
+            return False
+    return messages[0][1] < messages[1][1] and reply["text"] == "Client follow-up\n" + messages[1][3]
+
+
 def _request_basis(data, ticket, request):
     route = _route(data, ticket, request)
     # A subject the coordinator says was left out is never treated as covered
@@ -503,6 +624,8 @@ def _request_basis(data, ticket, request):
         return "owner-handled"
     if _private_resolution(ticket):
         return "private"
+    if route and _withdrawn(data, ticket, request, route):
+        return "withdrawn"
     return ""
 
 
