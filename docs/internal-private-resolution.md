@@ -1,4 +1,32 @@
-# A cancelled internal coordinator task (WT-208)
+# Completed private checks
+
+A worker may finish a verified, read-only lookup without a terminal approval.
+Check the source conversation for later instructions and promises. If the request
+was exploratory (for example, a suggestion to try a blog tool), the worker may
+record the findings privately when no reply or action is owed. The topic alone
+never establishes completion. Do not publish, send, install, or change anything.
+
+For a fresh, assigned lookup use the actual request ID and verified findings.
+
+```sh
+wt close REF --worker WORKER --no-code --summary 'Private check complete REQ-abcdef. No reply owed. Verified findings go here.'
+```
+
+The same completion statement in `--progress` on a single-purpose private
+closure block resolves the check before it asks the owner. A mixed question,
+another worker's claim, conflicting directions, a mismatched intake or a
+required delivery cannot use that shortcut.
+
+For an existing wait, inspect `wt find REF --json` and the original evidence.
+A reviewer may use `wt close REF --worker WORKER --private-review REVISION
+--no-code --summary FINDINGS` with the exact wait revision and the lookup ID
+in the summary. This also covers internal scheduling questions made moot by a
+verified cancellation, with cancellation evidence in progress and summary.
+Check for replacement bookings first. The review and close share one write.
+WatchTower records worker attribution and no human answer or delivery receipt.
+The separate interactive route below remains available for human decisions.
+
+## Optional human review of a cancelled coordinator task (WT-208)
 
 Use this route only for a verified, resolved internal question with no customer
 request or promised follow-up. Keep all outbound holds in place.

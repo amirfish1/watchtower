@@ -4744,6 +4744,7 @@ def update_status(
     expect: Optional[Dict[str, Any]] = None,
     close_contract: Optional[Dict[str, Any]] = None,
     release_expect: Optional[Dict[str, Any]] = None,
+    private_review: str = "",
 ) -> Optional[Dict[str, Any]]:
     """``close_contract``: a ``conditional_closes`` request for a close. Store
     identity, the observed question and the idempotency key are checked under
@@ -4879,9 +4880,19 @@ def update_status(
                 # a concurrent close by the fresh worker that re-drained the
                 # ticket after a reap, and with a replacement claim that lands
                 # while a failing gate runs (WT-34).
-                _close_owner_guard_unlocked(
-                    it, ident, close_owner or (expect_owner if status == "closed" else ""),
-                    str(real_sid or ""))
+                owner = close_owner or (expect_owner if status == "closed" else "")
+                if private_review:
+                    from . import eve_delivery
+                    if status_lock._fh is None or status != "closed" or hold_review or not owner:
+                        raise ValueError("Invalid private close transition.")
+                    proof = eve_delivery.worker_review(_db_path().with_suffix(".eve-delivery.json"),
+                                                       it, resolution, private_review, owner)
+                    # Only a verified private-completion wait may be settled
+                    # by a reviewer other than the parked worker.
+                    _append_history(it, "private_review", by=_by("worker", owner, str(real_sid or "")),
+                                    key=private_review, proof=proof)
+                if not private_review or it.get("status") != PARKED_STATUS:
+                    _close_owner_guard_unlocked(it, ident, owner, str(real_sid or ""))
                 if group_role(it) == "parent":
                     raise ValueError(
                         f"{it.get('ref')} is a group parent: its status moves only through its "
@@ -6811,6 +6822,7 @@ def close(
     ident: Any, session_id: str = "", resolution: Any = None, force: bool = False,
     declined: bool = False, session_uuid: str = "",
     close_contract: Optional[Dict[str, Any]] = None,
+    private_review: str = "",
 ) -> Optional[Dict[str, Any]]:
     """Close a ticket, optionally recording HOW it was fixed.
 
@@ -6832,6 +6844,9 @@ def close(
     bypasses the guard for a human deliberately force-closing someone's ticket."""
     replacement = _supersession_ref(resolution)
     cur = get(ident)
+    if private_review and (not cur or force or declined or close_contract or replacement
+                           or cur.get("github_repo") or effective_gates(cur)):
+        raise ValueError("Private review is only for ordinary local no-code closures.")
     if isinstance(resolution, dict) and resolution.get("watches"):
         from . import watches
         resolution = dict(resolution, watches=watches.snapshots(
@@ -6907,7 +6922,7 @@ def close(
     item = update_status(
         ident, "closed", session_id, session_uuid=session_uuid, resolution=resolution,
         expect_owner="" if force else str(session_id or ""),
-        hold_review=hold_review, extras=extras, close_contract=close_contract,
+        hold_review=hold_review, extras=extras, close_contract=close_contract, private_review=private_review,
     )
     if item and item.get("status") == "in_review":
         _notify_review(item, hold_review, session_id)
@@ -11411,15 +11426,19 @@ def direct_human_terminal() -> bool:
     ))
 
 
+def private_completion_question(ref: str, question: str) -> bool:
+    ref = _re.escape(ref)
+    return bool(_re.fullmatch(
+            rf"(?:\[Q\d+:[a-z0-9-]+\] )?(?:Will you authorize|Authorize) private "
+            rf"(?:closure|completion) of {ref}(?: for the cancelled visit| without sending a reply)?\?",
+            question))
+
+
 def private_wait_ready(item: dict, link: dict) -> bool:
     """Only a parked, local owner question. Linked builds depend on a prior answer."""
     wait = current_wait(item) or {}
     question = str(item.get("block_question") or "").strip().partition("\n")[0]
-    ref = _re.escape(item["ref"])
-    if not _re.fullmatch(
-            rf"(?:\[Q\d+:[a-z0-9-]+\] )?(?:Will you authorize|Authorize) private "
-            rf"(?:closure|completion) of {ref}(?: for the cancelled visit| without sending a reply)?\?",
-            question):
+    if not private_completion_question(item["ref"], question):
         return False
     if (item.get("answer_dispatch") or {}).get("state") in ("pending", "dispatching"):
         return False

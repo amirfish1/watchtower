@@ -53,13 +53,26 @@ def check_close(store, before, after):
     if not tenant or before.get("status") == "closed" or after.get("status") != "closed":
         return
     policy = store.with_suffix(".eve-delivery.json")
-    if not policy.exists():
-        return
     ref = before["ref"]
+    history = after.get("history") or []
+    fresh = history[len(before.get("history") or []):]
+    reviewing = bool(fresh and fresh[0].get("event") == "private_review")
+    if not policy.exists() and not reviewing:
+        return
     try:
-        if not _eve_managed(policy, tenant):
-            return
-        if _basis(policy, before):
+        # A worker review is valid only in the very write that closes it.
+        # Recompute against the persisted ticket and current intake, never
+        # credit a review copied from an earlier attempt or another ticket.
+        if reviewing:
+            review = fresh[0]
+            if (len(fresh) == 2 and fresh[1].get("event") == "close"
+                    and internal_scope(before) == internal_scope(after)
+                    and _kind(review) == "worker" and review.get("by", {}).get("worker") == after.get("closed_by")
+                    and review.get("proof") == worker_review(policy, before, after.get("resolution"),
+                                                            review.get("key"), after.get("closed_by"))):
+                return
+            raise ValueError("Private review changed before close.")
+        if not _eve_managed(policy, tenant) or _basis(policy, before):
             return
         internal = internal_candidate(policy, before)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error) as exc:
@@ -67,7 +80,7 @@ def check_close(store, before, after):
     if internal:
         raise ValueError(f"{ref}: missing confirmed private authorization. Do not send. "
                          f"Review with wt authorize-private {ref} --check. "
-                         "Only a human may authorize a verified internal resolution.")
+                         "For completed private checks use wt close --private-review with verified evidence.")
     raise ValueError(f"{ref}: missing confirmed final customer delivery. Check the original chat and "
                      "receipt before any send. Use --final only for an authorized, verified result. "
                      "If a sent message already gave that result, record it: "
@@ -311,6 +324,76 @@ def internal_review(policy, ticket):
         if key == ref:
             originals.append(row)
     return _build_evidence(data, ticket, ref, originals) if ref else {}
+
+
+def completed_lookup(summary):
+    """Worker attestation, not a keyword match against the customer's words."""
+    match = re.fullmatch(r"Private check complete (REQ-[0-9a-f]{6})[.] No reply owed[.] (\S.*)",
+                         summary or "", re.DOTALL)
+    return match[1] if match else ""
+
+
+def worker_review(policy, ticket, resolution, key, worker):
+    """An evidence-backed internal task, never a customer delivery receipt."""
+    from . import queue
+    if not policy.exists():
+        raise ValueError("Private review policy unavailable.")
+    link = internal_review(policy, ticket)
+    if link is None or "original" in link or not worker or not key:
+        raise ValueError("Not a private lookup or internal cancellation.")
+    res = resolution if isinstance(resolution, dict) else {}
+    if (not res.get("no_code") or not (res.get("summary") or "").strip()
+            or any(res.get(k) for k in ("commit", "unresolved", "watches", "follow_ups", "superseded_by"))
+            or ticket.get("duplicate_of") or queue.effective_gates(ticket)
+            or queue.group_role(ticket) or queue.supervision_owns(ticket)
+            or ticket.get("pipeline_foreign") or ticket.get("pending_answer")
+            or (ticket.get("answer_dispatch") or {}).get("state") in ("pending", "dispatching")):
+        raise ValueError("Private review requires completed, ungated, no-code work.")
+    lookup = link.get("lookup")
+    parked = queue.private_wait_ready(ticket, link)
+    if parked:
+        if key != ticket["wait"]["revision"]:
+            raise ValueError("Stale private review revision.")
+    elif (not lookup or key != lookup or ticket.get("status") != "in_progress"
+          or ticket.get("claimed_by") != worker or ticket.get("needs_input")
+          or ticket.get("parked") or queue.current_wait(ticket)):
+        raise ValueError("Not a private completion wait or the assigned lookup worker.")
+
+    if not parked:
+        if (completed_lookup(res["summary"]) != lookup
+                or any(h.get("event") in (*_BOUNDARY, "answer", "edit", "reject", "block")
+                       or (h.get("event") == "comment" and not h.get("recheck")
+                           and not str(h.get("text", "")).startswith("RELATED_LINK "))
+                       for h in ticket.get("history") or [])):
+            raise ValueError("A fresh lookup and a completed private check are required.")
+        return dict(scope=internal_scope(ticket), link=link, evidence="worker-summary")
+
+    # Require the worker report from immediately before this private block.
+    found_block = False
+    for event in reversed(ticket.get("history") or []):
+        kind = event.get("event")
+        if kind == "block" and not found_block:
+            found_block = True
+            continue
+        if kind == "comment" and event.get("recheck") and _kind(event) == "system":
+            continue
+        if kind in (*_BOUNDARY, "answer", "edit", "reject", "block", "comment"):
+            break
+        if not found_block or kind != "progress" or _kind(event) != "worker":
+            continue
+        evidence = event.get("text") or ""
+        if not evidence.strip():
+            break
+        if lookup:
+            if lookup not in evidence or lookup not in res["summary"]:
+                break
+        elif not (re.search(r"\bcancell?(?:ed|ation)\b", evidence, re.I)
+                  and "cancelled visit" in ticket.get("block_question", "").splitlines()[0]
+                  and "cancel" in res["summary"].lower()):
+            break
+        return dict(scope=internal_scope(ticket), link=link, evidence_at=event["at"],
+                    evidence_sha256=hashlib.sha256(evidence.encode()).hexdigest())
+    raise ValueError("Missing current worker progress evidence for private completion.")
 
 
 def internal_candidate(policy, ticket):

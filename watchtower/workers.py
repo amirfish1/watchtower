@@ -506,6 +506,11 @@ OWNER_BRIEF_GUIDANCE = (
 # Every `wt block` says who it waits on, so the owner's list holds only what
 # needs the owner. Wording only: it grants nothing. No braces (see above).
 WAIT_TARGET_CONTRACT = (
+    "For a machine-filed private live check only, verify the records and later directions. "
+    "If fully resolved with no reply, change or follow-up owed, including an exploratory suggestion, "
+    "use wt close REF --worker WORKER --no-code --summary 'Private check complete REQ-xxxxxx. "
+    "No reply owed. FINDINGS' with the real request ID and evidence. Do not ask for private closure. "
+    "Never use this for customer delivery or an unresolved commitment. "
     "WAIT TARGET: every `wt block` names who it waits on with `--wait-on`: "
     "`owner` for a decision only the owner can make; `external --wait-actor "
     "NAME` for a named human client, staff member or vendor. Worker waits "

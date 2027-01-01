@@ -361,3 +361,94 @@ def test_private_answer_ignores_other_decisions_and_inflight_dispatch(tracking):
     for question in ("Send a message?", "Authorize private closure of TEST-999?",
                      f"Authorize private closure of {ref} or contact staff?"):
         assert not q.private_wait_ready(dict(item, block_question=question), {})
+
+
+@pytest.mark.parametrize("as_block", [False, True])
+def test_worker_finishes_private_suggestion_without_owner(lookup, run_cli, as_block):
+    q, ref, _, row = lookup
+    q.claim_by_ref(ref, "reviewer")
+    result = "Private check complete REQ-abcdef. No reply owed. Blog is live, no changes requested."
+    if as_block:
+        out = run_cli("block", ref, "--worker", "reviewer", "--wait-on", "owner",
+                      "--progress", result, "--question", f"Authorize private closure of {ref}?")
+    else:
+        out = run_cli("close", ref, "--worker", "reviewer", "--no-code", "--summary", result)
+    assert out.code == 0, out.output
+    item = q.get(ref)
+    assert item["status"] == "closed" and not item.get("needs_input")
+    assert not item.get("answer_dispatch")
+    review = item["history"][-2]
+    assert review["event"] == "private_review" and review["by"]["kind"] == "worker"
+    assert review["proof"]["link"]["lookup"] == row["id"]
+
+
+def test_private_suggestion_rejects_mismatch_and_hold(lookup, run_cli):
+    q, ref, _, _ = lookup
+    q.claim_by_ref(ref, "reviewer")
+    def attempt(worker, rid):
+        return run_cli("close", ref, "--worker", worker, "--no-code", "--summary",
+                       f"Private check complete {rid}. No reply owed. Verified blog.")
+    assert attempt("stranger", "REQ-abcdef").code != 0
+    assert attempt("reviewer", "REQ-111111").code != 0
+    q.comment(ref, "Keep open for a promised response.", by="human")
+    assert attempt("reviewer", "REQ-abcdef").code != 0
+    assert q.get(ref)["status"] == "in_progress"
+
+
+def test_private_wait_reviewer_never_acts_as_human(lookup, run_cli):
+    q, ref, _, _ = lookup
+    q.block(ref, session_id="worker-test", question=f"Authorize private closure of {ref}?",
+            origin="worker", wait_on="owner", progress="Verified REQ-abcdef on the live site.")
+    revision = q.get(ref)["wait"]["revision"]
+    def attempt(key):
+        return run_cli("close", ref, "--worker", "reviewer", "--private-review", key,
+                       "--no-code", "--summary", "REQ-abcdef private check verified.")
+    assert attempt("stale").code != 0
+    assert q.get(ref)["needs_input"]
+    out = attempt(revision)
+    assert out.code == 0, out.output
+    item = q.get(ref)
+    assert item["status"] == "closed" and not item.get("wait")
+    assert not any(e["event"] in ("authorize_private", "answer") for e in item["history"])
+
+
+def test_private_cancel_only_after_evidence(tracking, run_cli):
+    q, ref, _ = tracking
+    q.block(ref, session_id="worker-test", question=f"Authorize private closure of {ref} for the cancelled visit?",
+            origin="worker", wait_on="owner", progress="Verified cancellation in clinic records.")
+    key = q.get(ref)["wait"]["revision"]
+    out = run_cli("close", ref, "--worker", "reviewer", "--private-review", key,
+                  "--no-code", "--summary", "Cancellation verified in records.")
+    assert out.code == 0, out.output
+    assert q.get(ref)["status"] == "closed"
+
+
+def test_private_review_rechecks_intake_at_write(lookup, monkeypatch):
+    q, ref, root, row = lookup
+    q.claim_by_ref(ref, "reviewer")
+    original = eve.check_close
+
+    def changed(store, before, after):
+        (root / "requests.jsonl").write_text(json.dumps(dict(row, status="changed")))
+        original(store, before, after)
+
+    monkeypatch.setattr(eve, "check_close", changed)
+    with pytest.raises(ValueError, match="cannot verify"):
+        q.close(ref, "reviewer", private_review=row["id"], resolution=dict(
+            summary="Private check complete REQ-abcdef. No reply owed. Confirmed blog page.", no_code=True))
+    item = q.get(ref)
+    assert item["status"] == "in_progress"
+    assert not any(h["event"] == "private_review" for h in item["history"])
+
+
+def test_private_wait_missing_evidence_or_new_instruction(lookup):
+    q, ref, _, _ = lookup
+    park_private(q, ref)
+    key = q.get(ref)["wait"]["revision"]
+    for instruction in ("", "Wait for an updated response."):
+        if instruction:
+            q.comment(ref, instruction, by="human")
+        with pytest.raises(ValueError, match="progress evidence"):
+            q.close(ref, "reviewer", private_review=key,
+                    resolution=dict(no_code=True, summary="REQ-abcdef checked"))
+    assert q.get(ref)["needs_input"]

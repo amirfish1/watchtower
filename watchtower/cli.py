@@ -2858,8 +2858,11 @@ def cmd_close(args: argparse.Namespace) -> int:
         session_uuid, engine = "", ""
     transcript_path = messages.locate_transcript(session_uuid, engine) if session_uuid else ""
     resolution = _resolution_from_args(args, engine=engine, transcript_path=transcript_path)
+    from . import eve_delivery
+    review = getattr(args, "private_review", "") or eve_delivery.completed_lookup(args.summary)
     try:
         item = q.close(args.ref, worker, resolution=resolution, session_uuid=session_uuid,
+                       private_review=review,
                        force=getattr(args, "force", False))
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
@@ -3708,6 +3711,19 @@ def cmd_block(args: argparse.Namespace) -> int:
             return 1
         commit = verified
     try:
+        # A finished private lookup can arrive as a proposed approval
+        # question. Only consume a single-purpose, explicit completion.
+        from . import eve_delivery
+        review = eve_delivery.completed_lookup(args.progress)
+        if (review and args.wait_on == "owner" and args.kind == "input"
+                and not commit and not args.force and not args.still_needs_owner
+                and q.private_completion_question(canonical_ref(args.ref), args.question.strip())):
+            closed = q.close(args.ref, args.worker, private_review=review,
+                             resolution={"summary": args.progress, "no_code": True})
+            if not closed or closed.get("status") != "closed":
+                raise ValueError("Private completion was not recorded.")
+            print(json.dumps(closed, indent=2) if args.json else f"CLOSED: {_display_ref(closed)} (private check)")
+            return 0
         _review_owner_block(args)
         item = q.block(
             args.ref, session_id=args.worker,
@@ -8501,6 +8517,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_duplicate)
 
     s = sub.add_parser("close")
+    s.add_argument("--private-review", default="", metavar="REQUEST_OR_WAIT",
+                   help="complete a verified no-outreach lookup by request ID or private wait by revision")
     s.add_argument("--watch", action="append", default=[], help="registered permanent check (repeatable)")
     s.add_argument("--related-feedback", choices=["useful", "not-useful", "unavailable"], default="",
                    help="whether claim-time related work helped resolve this ticket")
