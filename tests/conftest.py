@@ -18,13 +18,35 @@ from __future__ import annotations
 import importlib
 import io
 import os
+import shutil
+import site
 import stat
 import sys
+import tempfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+
+def pytest_configure(config):
+    """Run the whole suite, and every process it starts, under an empty HOME.
+
+    The operator's ~/.config/watchtower/before-owner-block judged test blocks
+    and could stop the daily release (OPS-2531). Patching the lookup covered
+    only in-process calls; a spawned `wt` resolves HOME for itself (WT-222).
+    This runs before any test module imports watchtower, so paths cached at
+    import time agree with what child processes see. Tests that set their own
+    HOME still win.
+    """
+    # The few tests that read the host on purpose use this, never HOME.
+    os.environ.setdefault("WT_TEST_HOST_HOME", str(Path.home()))
+    # pytest may live in the user site-packages, which Python finds via HOME.
+    os.environ.setdefault("PYTHONUSERBASE", site.getuserbase())
+    home = tempfile.mkdtemp(prefix="wt-test-home-")
+    config.add_cleanup(lambda: shutil.rmtree(home, ignore_errors=True))
+    os.environ["HOME"] = home
 
 
 @pytest.fixture(autouse=True)
@@ -100,6 +122,17 @@ def hermetic_no_autostart(monkeypatch):
     service. Tests of the autostart path itself delenv this explicitly.
     """
     monkeypatch.setenv("WT_NO_AUTOSTART", "1")
+
+
+@pytest.fixture(autouse=True)
+def hermetic_no_self_update(monkeypatch):
+    """A test's daemon loop must never pull the checkout under test.
+
+    When main moved during a run, `deploy.sync` fast-forwarded that checkout
+    and re-executed over pytest itself: exit 2, no summary (WT-222). Tests of
+    the update path delenv this and stub git or the re-exec.
+    """
+    monkeypatch.setenv("WT_NO_SELF_UPDATE", "1")
 
 
 @pytest.fixture(autouse=True)
@@ -601,18 +634,6 @@ def isolated_launch_failures(tmp_path, monkeypatch):
     path = tmp_path / "launch-failures.isolated.json"
     monkeypatch.setenv("WATCHTOWER_LAUNCH_FAILURES_FILE", str(path))
     monkeypatch.setattr(workers, "LAUNCH_FAILURES_FILE", path)
-
-
-@pytest.fixture(autouse=True)
-def no_operator_review_hook(tmp_path, monkeypatch):
-    """The operator's ~/.config/watchtower/before-owner-block never judges a
-    test's block (OPS-2531: it rejected short questions and would have stopped
-    the daily release). Hook tests point HOME at their own sandbox and still run
-    the hook they install there."""
-    from watchtower import owner_reason
-    installed, real = owner_reason.review_hook, owner_reason.review_hook()
-    monkeypatch.setattr(owner_reason, "review_hook",
-                        lambda: tmp_path / "no-review-hook" if installed() == real else installed())
 
 
 @pytest.fixture(autouse=True)

@@ -10,7 +10,9 @@ import pytest
 
 from watchtower import autodecide
 
-pytestmark = pytest.mark.skipif(not autodecide.DESK_SCRIPT.exists(), reason="decision_desk.py floor not on host")
+# The host's real rules are this file's subject; the suite's HOME is empty.
+DESK_SCRIPT = Path(os.environ["WT_TEST_HOST_HOME"]) / ".hermes" / "scripts" / "decision_desk.py"
+pytestmark = pytest.mark.skipif(not DESK_SCRIPT.exists(), reason="decision_desk.py floor not on host")
 
 ATT = "money=no,customer-sends=no,public-posts=no,ad-spend=no,irreversible=no"
 
@@ -21,6 +23,7 @@ def _git(repo, *a):
 
 @pytest.fixture
 def env(wt_env, tmp_path, monkeypatch):
+    monkeypatch.setattr(autodecide, "DESK_SCRIPT", DESK_SCRIPT)
     # Synthetic blocks must never invoke the host operator review hook.
     monkeypatch.setenv("HOME", str(tmp_path))
     repo = tmp_path / "repo"

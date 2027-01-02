@@ -170,6 +170,7 @@ def test_start_foreground_never_installs(start_env, monkeypatch):
     must never try to install, or a first boot would recurse forever."""
     cli, plist_path = start_env
     monkeypatch.setattr(cli, "_daemon_loop", lambda args: None)
+    monkeypatch.setenv("WATCHTOWER_DAEMON_PID", str(plist_path.with_name("daemon.pid")))
 
     class Args(_StartArgs):
         foreground = True

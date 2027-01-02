@@ -60,6 +60,7 @@ def test_custom_claude_catalog_normalizes_short_ids(catalogs):
 @pytest.mark.skipif(os.environ.get("WT_TEST_LIVE_CLAUDE") != "1",
                     reason="requires a logged-in Claude subscription")
 def test_live_approved_claude_models_run_in_ccc(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", os.environ["WT_TEST_HOST_HOME"])  # the logged-in account
     monkeypatch.setattr(models, "CLAUDE_MODELS_FILE",
                         Path.home() / ".claude/command-center/claude-models.json")
     monkeypatch.setattr(models, "USER_MODELS_FILE", Path.home() / ".watchtower/models.json")

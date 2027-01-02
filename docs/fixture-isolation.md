@@ -14,6 +14,10 @@ and initialize empty destinations so legacy migration cannot copy live data.
 Path settings cached at import time require a fresh interpreter. Pytest's
 autouse fixtures do not protect one-off `python3 -c` reproductions.
 
+`tests/conftest.py` runs the suite and every process it starts under an empty
+temporary `HOME`, with self-update off (WT-222). A test that reads the host on
+purpose uses `WT_TEST_HOST_HOME`.
+
 ## WT-72 provenance
 
 The Nov 16, 2026 SBQ leak came from the Antigravity security-review conversation
