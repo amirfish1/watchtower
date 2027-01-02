@@ -210,8 +210,7 @@ def _build_evidence(data, ticket, ref, requests):
         return None
     mid = min(ids)
     outbox = data / "whatsapp-outbox.jsonl"
-    db_path = data / "worker-updates.sqlite"
-    if not outbox.exists() or not db_path.exists():
+    if not outbox.exists():
         return None
     posts = [r for r in _rows(outbox) if any(mid in (r.get(k) or []) for k in ("messageIds", "sentIds"))]
     if len(posts) != 1:
@@ -226,20 +225,32 @@ def _build_evidence(data, ticket, ref, requests):
     at = _ms(row["at"])
     if not _ms(request["createdAt"]) < at < _ms(ticket["created_at"]) <= _ms(answer["at"]):
         return None
-    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
-        results = [json.loads(raw) for raw, in db.execute(
-            "SELECT result FROM worker_updates WHERE result LIKE ?", ("%" + mid + "%",))]
-    final = dict(tenantId=tenant, transport="whatsapp", ref=ref)
-    if len(results) != 1:
-        return None
-    result = results[0]
-    if (result.get("ok") is not True or result.get("live") is not True
-            or result.get("chatId") != chat or result.get("messageIds") != [mid]
-            or result.get("confirmedAt") != round(at) or result.get("finalDelivery") != final):
+    result = _final_receipt(data, row, "whatsapp", ref)
+    if result is None:
         return None
     digest = hashlib.sha256(json.dumps([request, row, result, answer, ticket["dedupe_key"]],
                                        sort_keys=True).encode()).hexdigest()
     return dict(original=ref, request=request["id"], message=mid, digest=digest)
+
+
+def _final_receipt(data, row, transport, ref):
+    """The gateway's only record of this one-message post, confirmed as ref's final delivery."""
+    path = data / "worker-updates.sqlite"
+    if not path.exists():
+        return None
+    mid, = row["messageIds"]
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        results = [json.loads(raw) for raw, in db.execute(
+            "SELECT result FROM worker_updates WHERE result LIKE ?", ("%" + mid + "%",))]
+    if len(results) != 1:
+        return None
+    result = results[0]
+    if (result.get("ok") is not True or result.get("live") is not True
+            or result.get("chatId") != row["chatId"] or result.get("messageIds") != [mid]
+            or result.get("confirmedAt") != round(_ms(row["at"]))
+            or result.get("finalDelivery") != dict(tenantId=row["tenantId"], transport=transport, ref=ref)):
+        return None
+    return result
 
 
 _LOOKUP = ("Check current records and report evidence privately. "
@@ -503,13 +514,35 @@ def _approved_followup(data, ticket, ref, number, chat, day):
     return False
 
 
+def _without_releases(ticket):
+    """History minus a worker giving up its own claim, which rejects no result."""
+    kept, claimant = [], None
+    for event in ticket.get("history") or []:
+        name, worker = event.get("event"), (event.get("by") or {}).get("worker")
+        if (name == "reopen" and event.get("reason") == "released" and _kind(event) == "worker"
+                and worker and worker == claimant):
+            claimant = None
+            continue
+        if name == "claim":
+            claimant = worker
+        elif name in (*_BOUNDARY, "accept", "reject"):
+            claimant = None
+        kept.append(event)
+    return kept
+
+
 def _worker_filed_receipt(data, ticket):
     """A client ticket a worker filed itself, answered by a combined final reply (WT-177).
 
-    It has no intake row to supply a route, so the tenant must have exactly one
-    linked chat, and the latest answer must cite one approved final reply there,
-    name every tag the post carries and quote the result. Each other tag must be
-    a genuine client request from that chat.
+    It has no intake row to supply a route. The latest answer must cite one final
+    reply, name every tag the post carries and quote the result. Each other tag
+    must be a genuine request from that chat.
+
+    WhatsApp: the tenant has exactly one linked chat and the post was approved on
+    a card. iMessage (WT-220): a tenant has several chats and sends without a card.
+    approvedOnCard only marks posts that were held for one, so its absence proves
+    nothing. The post must instead carry one other ticket's tag, in the chat that
+    ticket was requested in, with the gateway's receipt for its final delivery.
     """
     tenant, ref = ticket["client_id"], ticket["ref"]
     # Eve writes an intake row for everything it files, so a missing one is lost
@@ -525,9 +558,12 @@ def _worker_filed_receipt(data, ticket):
         if links.exists():
             routes.extend((channel, chat) for chat, owner in json.loads(links.read_text()).items()
                           if owner == tenant)
-    if len(routes) != 1 or routes[0][0] != "whatsapp":
+    channels = {channel for channel, _ in routes}
+    if channels != {"imessage"} and (channels != {"whatsapp"} or len(routes) != 1):
         return False
-    chat = routes[0][1]
+    transport = routes[0][0]
+    imessage = transport == "imessage"
+    chats = [chat for _, chat in routes]
     answers = [e for e in ticket.get("history") or [] if e.get("event") == "answer"]
     if not answers or _kind(answers[-1]) not in ("worker", "human"):
         return False
@@ -535,7 +571,7 @@ def _worker_filed_receipt(data, ticket):
     cited = set(_PROVIDER.findall(text))
     if len(cited) != 1 or not text.startswith(f"Message {min(cited)} covers this ticket."):
         return False
-    path = data / "whatsapp-outbox.jsonl"
+    path = data / (transport + "-outbox.jsonl")
     if not path.exists():
         return False
     posts = [row for row in _rows(path)
@@ -543,17 +579,23 @@ def _worker_filed_receipt(data, ticket):
     if len(posts) != 1:
         return False
     row = posts[0]
-    if (row.get("tenantId") != tenant or row.get("chatId") != chat
-            or any(row.get(key) is not True for key in ("live", "delivery", "approvedOnCard", "finalReply"))
+    if (row.get("tenantId") != tenant or row.get("chatId") not in chats
+            or any(row.get(key) is not True for key in ("live", "delivery", "finalReply"))
+            or (not imessage and row.get("approvedOnCard") is not True)
             or any(row.get(key) for key in ("handoff", "expectsAnswer", "delayNotice", "held"))
             or row.get("messageIds") != list(cited) or not row.get("receiptId")):
         return False
-    at = _ms(row["at"])
-    if (at <= _since(ticket, data, "whatsapp", chat, honor_handoff=True)
+    chat, at = row["chatId"], _ms(row["at"])
+    filed = dict(ticket, history=_without_releases(ticket)) if imessage else ticket
+    # A later handoff in any of the tenant's chats reopens the promise.
+    if (at <= max(_since(filed, data, transport, linked, honor_handoff=True) for linked in chats)
             or not answers[-1].get("at") or _ms(answers[-1]["at"]) < at):
         return False
     tags = _tags(row)
     if not tags or not _names_and_quotes(tags, row.get("publicText") or "", text):
+        return False
+    if imessage and (len(tags) != 1 or ref in tags
+                     or _final_receipt(data, row, transport, min(tags)) is None):
         return False
     requests = list(_rows(data / "requests.jsonl"))
     # _basis looked only at this tenant; a row anywhere else is a conflict.
@@ -561,8 +603,10 @@ def _worker_filed_receipt(data, ticket):
         return False
     for tag in tags - {ref}:
         found = [r for r in requests if (r.get("ticketRef") or "").split(":")[0] == tag]
-        if (len(found) != 1 or found[0].get("tenantId") != tenant or found[0].get("fromTeam")
-                or (found[0].get("transport"), found[0].get("chatId")) != ("whatsapp", chat)
+        if (len(found) != 1 or found[0].get("tenantId") != tenant
+                # The gateway receipt already proves a real reply to a team request.
+                or (found[0].get("fromTeam") and not imessage)
+                or (found[0].get("transport"), found[0].get("chatId")) != (transport, chat)
                 or not found[0].get("createdAt") or _ms(found[0]["createdAt"]) > at):
             return False
     return True
