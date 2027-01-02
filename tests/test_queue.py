@@ -160,16 +160,17 @@ def test_cli_block_json_returns_the_blocked_ticket(wt, capsys):
     item = wt.q.enqueue(project="BLOCK", note="needs a decision", source="test")
     wt.q.claim_by_ref(item["ref"], "worker-a")
 
+    question = "Approve the rollout?\nWhy it needs you: This changes the booking window for every studio."
     assert wt.cli.main([
         "block", item["ref"], "--worker", "worker-a",
-        "--question", "approve the rollout?", "--progress", "verified the options",
+        "--question", question, "--progress", "verified the options",
         "--json",
     ]) == 0
 
     blocked = json.loads(capsys.readouterr().out)
     assert blocked["ref"] == item["ref"]
     assert blocked["status"] == "awaiting_answer"  # WT-28: a worker block parks
-    assert blocked["block_question"] == "approve the rollout?"
+    assert blocked["block_question"] == question
 
 
 @pytest.mark.parametrize("author", ["human", "worker"])
