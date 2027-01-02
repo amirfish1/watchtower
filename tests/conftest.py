@@ -604,6 +604,18 @@ def isolated_launch_failures(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_operator_review_hook(tmp_path, monkeypatch):
+    """The operator's ~/.config/watchtower/before-owner-block never judges a
+    test's block (OPS-2531: it rejected short questions and would have stopped
+    the daily release). Hook tests point HOME at their own sandbox and still run
+    the hook they install there."""
+    from watchtower import owner_reason
+    installed, real = owner_reason.review_hook, owner_reason.review_hook()
+    monkeypatch.setattr(owner_reason, "review_hook",
+                        lambda: tmp_path / "no-review-hook" if installed() == real else installed())
+
+
+@pytest.fixture(autouse=True)
 def isolated_spawn_pacing(tmp_path, monkeypatch):
     """Host load and the host's cold-start ledger never defer test spawns.
 

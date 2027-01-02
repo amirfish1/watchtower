@@ -3664,7 +3664,8 @@ def _review_owner_block(args: argparse.Namespace) -> None:
     target = getattr(args, "wait_on", "")
     if target == "external" or (not target and getattr(args, "kind", "") == "awaiting-client"):
         return
-    hook = Path.home() / ".config" / "watchtower" / "before-owner-block"
+    from . import owner_reason
+    hook = owner_reason.review_hook()
     if not hook.exists():
         return
     reason = getattr(args, "still_needs_owner", "").strip()
@@ -3677,13 +3678,12 @@ def _review_owner_block(args: argparse.Namespace) -> None:
         raise ValueError(f"owner review unavailable: {exc}") from exc
     if result.returncode:
         raise ValueError(result.stderr.strip() or "owner review rejected the block")
-    from .owner_reason import explanation, needs_revision
     # Preserve the existing minor-action policy check and its hard-stop veto.
     from . import autodecide
     minor = (args.weight == "minor" and args.decision_class in autodecide.GLOBAL_POLICY["classes"]
              and args.recommend and args.undo and args.attest)
     detail = reason or getattr(args, "major_detail", "")
-    if not minor and needs_revision(explanation(args.question, detail)):
+    if not minor and owner_reason.needs_revision(owner_reason.explanation(args.question, detail)):
         raise ValueError(
             "Nothing queued. Finish authorized checks and decide routine reversible work. "
             "For a real hold, use --still-needs-owner to name the specific consequence, "

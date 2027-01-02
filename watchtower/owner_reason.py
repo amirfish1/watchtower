@@ -1,5 +1,6 @@
 """Check escalation explanations. Never infer authority from ticket text."""
 import re
+from pathlib import Path
 
 _LABEL = re.compile(
     r"^[ \t]*(Owner decision required|Reason for escalation|Why it needs you):[ \t]*(.*)$",
@@ -14,6 +15,11 @@ of ok on only or our owner owners permission please policy proceed requires requ
 review rule say should signoff the this ticket to us want we what whether will with
 you your amir amirs that still make call here agent worker continue
 """.split())
+
+
+def review_hook():
+    """The review an operator may install to run before any owner wait."""
+    return Path.home() / ".config" / "watchtower" / "before-owner-block"
 
 
 def explanation(question, supplied=""):
