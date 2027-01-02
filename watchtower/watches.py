@@ -721,9 +721,12 @@ def _execution_key(spec):
 
     Differently named registrations of one command are one check: they run
     once per tick and file one ticket per regression (WT-120: six identical
-    startup watches each re-filed the same already-fixed sample).
+    startup watches each re-filed the same already-fixed sample). ``where`` is
+    a label for people and ``every`` only sets the shared cadence, so neither
+    separates checks (WT-221: three wordings of one host filed one failed
+    release three times).
     """
-    return tuple(spec.get(k) for k in ("command", "cwd", "where", "queue", "every"))
+    return tuple(spec.get(k) for k in ("command", "cwd", "queue"))
 
 
 _ACTIONS_RUN = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/actions/runs/([1-9][0-9]*)",
@@ -1284,7 +1287,7 @@ def _record(peers, group, spec, result, by_ref, receipts, q, related, incident_k
         elif not failure_ref:
             cleared = _cleared_alert(q, representative, by_ref, anchor, episode)
             predecessor = cleared["ref"] if cleared else ""
-        origins = ", ".join(original["ref"] for _, _, original in group)
+        origins = ", ".join(dict.fromkeys(original["ref"] for _, _, original in group))
         names = ", ".join(dict.fromkeys(b["spec"]["name"] for _, b, _ in group))
         contributors = group
         if _is_shared(group):

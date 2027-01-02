@@ -1172,6 +1172,58 @@ def test_scheduled_pass_runs_every_due_check_not_one_per_tick(
     assert q.get(ref)["status"] == "closed"
 
 
+def test_one_command_described_differently_runs_once_and_files_one_ticket(env, tmp_path):
+    """Regression for WT-221: one failed release filed OPS-2531, OPS-2532 and OPS-2534."""
+    q, cli, _a, _ov, _name = env
+    runs, receipt = tmp_path / "runs.txt", tmp_path / "receipt.json"
+    runs.touch()
+    script = (f"from pathlib import Path; p = Path({str(runs)!r}); p.write_text(p.read_text() + 'x'); "
+              f"print(Path({str(receipt)!r}).read_text())")
+
+    def report(status, evidence):
+        runs.write_text("")
+        receipt.write_text(json.dumps(dict(status=status, real_data=True, evidence=evidence)))
+
+    report("pending", "No post-repair unit run")
+    described = {
+        "ops675": ("hermes-gcp; systemd properties and GitHub release ancestry", 900),
+        "ops978": ("hermes-gcp", 900),
+        "ops1108": ("hermes-gcp; systemd properties and GitHub GET release/ancestry", 900),
+        "ops1126": ("hermes-gcp", 3600),
+    }
+    origins = []
+    for check, (where, every) in described.items():
+        watches.register(check, command=shlex.join([sys.executable, "-c", script]), cwd=str(tmp_path),
+                         where=where, schedule=f"every {every} s", every=every, queue="WATCH-FAIL")
+        origins.append(_ticket(q, f"origin-{check}"))
+        # The last origin carries every watch, as tickets closed with several do.
+        attached = list(described) if check == "ops1126" else [check]
+        assert cli.main(["close", origins[-1], "--worker", "w1", "--no-code", "--summary", "Watching",
+                         *[arg for name in attached for arg in ("--watch", name)]]) == 0
+
+    def run(now):
+        return watches.run(items=[q.get(r) for r in origins] + q.list_items(project="WATCH-FAIL"),
+                           now=now, limit=None)
+
+    report("fail", dict(reason="A fresh daily release run failed", invocation_id="6a702621"))
+    start = time.time() + 10_000
+    assert {row["check"] for row in run(start)} == set(described)
+    assert runs.read_text() == "x"
+    [alert] = q.list_items(project="WATCH-FAIL")
+    lines = q.get(alert["ref"])["note"].splitlines()
+    assert set(lines[1].removeprefix("Check: ").split(", ")) == set(described)
+    listed = lines[0].removeprefix("Originals: ").split(", ")
+    assert sorted(listed) == sorted(origins)
+
+    # The shared check keeps the shortest interval and the same ticket.
+    runs.write_text("")
+    assert run(start + 600) == []
+    run(start + 901)
+    assert runs.read_text() == "x"
+    assert [i["ref"] for i in q.list_items(project="WATCH-FAIL")] == [alert["ref"]]
+    assert {b["failure_ref"] for b in watches._load()["bindings"].values()} == {alert["ref"]}
+
+
 def test_drain_runs_most_overdue_first_in_chunks_and_still_runs_every_due_check(env, tmp_path, monkeypatch):
     """Regression for OPS-1958: a 60 s check waited behind a ~150-check barrier batch."""
     q, cli, _a, _ov, name = env

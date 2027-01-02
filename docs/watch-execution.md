@@ -100,6 +100,11 @@ empty duplicate bindings also inherit the receipt in the projection. Overdue
 never-run detection uses the executing registry's registration or attachment time,
 regardless of which host displays it. Local registrations retain priority.
 
+Registrations with the same command, working directory and failure queue are one
+check, whatever their name, `--where` text or cadence. They run once per interval
+(the shortest registered) and file one ticket that lists every watch name.
+Different failure queues still get a ticket each.
+
 A close can attach an already running remote check with `--watch NAME`.
 When the name is absent locally, the close requires one configured available
 source with a run receipt for its current registered revision. An ambiguous
