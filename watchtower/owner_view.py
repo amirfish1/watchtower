@@ -112,6 +112,9 @@ def _row(item: Dict[str, Any], kind: str, now: datetime) -> Dict[str, Any]:
     if w.get("actor"):
         row["actor"] = str(w["actor"])
     if kind == "owner":
+        from .owner_reason import explanation, needs_revision
+        reason = explanation(item.get("block_question") or "")
+        row.update(owner_reason=reason, reason_needs_review=needs_revision(reason))
         decide_by = str(w.get("decide_by") or "")
         row.update(root=str(w.get("root") or ""), decide_by=decide_by,
                    lane=str(w.get("lane") or "decision"),
@@ -353,6 +356,10 @@ def render(view: Dict[str, Any]) -> str:
             extra = ""
             if r["wait"] == "owner":
                 extra = f"  decide by {r.get('decide_by') or '(not set)'}"
+                if r.get("reason_needs_review"):
+                    extra += "  agent review: clarify owner role"
+                elif r.get("owner_reason"):
+                    extra += "  why: " + r["owner_reason"][:160]
                 if r.get("note"):
                     # The current wait note can narrow or correct an older question.
                     extra += "  now: " + " ".join(r["note"].split())[:90]

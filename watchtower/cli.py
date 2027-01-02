@@ -3677,6 +3677,19 @@ def _review_owner_block(args: argparse.Namespace) -> None:
         raise ValueError(f"owner review unavailable: {exc}") from exc
     if result.returncode:
         raise ValueError(result.stderr.strip() or "owner review rejected the block")
+    from .owner_reason import explanation, needs_revision
+    # Preserve the existing minor-action policy check and its hard-stop veto.
+    from . import autodecide
+    minor = (args.weight == "minor" and args.decision_class in autodecide.GLOBAL_POLICY["classes"]
+             and args.recommend and args.undo and args.attest)
+    detail = reason or getattr(args, "major_detail", "")
+    if not minor and needs_revision(explanation(args.question, detail)):
+        raise ValueError(
+            "Nothing queued. Finish authorized checks and decide routine reversible work. "
+            "For a real hold, use --still-needs-owner to name the specific consequence, "
+            "tradeoff, missing fact or access only the owner can provide (six or more words). "
+            "Keep the hold in place. Use wt edit --after REF for work dependencies.")
+    reason = detail
     if reason and reason not in args.question:
         args.question += "\nReason for escalation: " + reason
 
@@ -8874,7 +8887,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="required with --weight major: one concrete sentence (>=40 chars) on what goes "
                         "wrong or what exactly only the owner can do; vague words are rejected")
     s.add_argument("--still-needs-owner", default="",
-                   help="evidence for escalating after local review of an owner block")
+                   help="specific consequence, choice or access only the owner can supply")
     s.add_argument("--wait-on", dest="wait_on", default="", choices=["owner", "external"],
                    help="who must decide: owner = a decision only the owner "
                         "can make (red 'needs you'); external = a client/studio/vendor "
