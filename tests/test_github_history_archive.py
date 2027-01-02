@@ -1064,9 +1064,11 @@ def test_31_local_items_are_untouched():
 # only miss a hold and refuse the close.
 # Its internal-tracking check reads history[0] as the filing event and requires
 # that event's time to equal created_at, so a tail-only view is refused.
+# check_close takes the entries this save added (two hits on one line): before and
+# after are the same local ticket inside that SQLite save.
 ALLOWED = {"usage.py": 1, "github_duplicates.py": 2, "queue.py": 5,
            "github_pipeline.py": 1, "owner_wait_init.py": 2,
-           "eve_delivery.py": 2}
+           "eve_delivery.py": 4}
 
 
 def test_32_no_unaudited_history_length_or_slice():
